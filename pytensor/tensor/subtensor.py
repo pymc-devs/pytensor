@@ -1446,8 +1446,8 @@ def vectorize_subtensor(op: Subtensor, node, batch_x, *batch_idxs):
 
 
 class SubtensorPrinter(Printer):
-    def process(self, r, pstate):
-        return self._process(r.owner.op.idx_list, r.owner.inputs, pstate)
+    def process(self, var, pstate):
+        return self._process(var.owner.op.idx_list, var.owner.inputs, pstate)
 
     def _process(self, idxs, op_inputs, pstate):
         inputs = list(op_inputs)
@@ -1863,15 +1863,15 @@ class IncSubtensor(BaseSubtensor, COp):
 
 
 class IncSubtensorPrinter(SubtensorPrinter):
-    def process(self, r, pstate):
-        x, y, *index_variables = r.owner.inputs
+    def process(self, var, pstate):
+        x, y, *index_variables = var.owner.inputs
 
-        res = self._process(r.owner.op.idx_list, [x, *index_variables], pstate)
+        res = self._process(var.owner.op.idx_list, [x, *index_variables], pstate)
 
         with set_precedence(pstate, 1000):
             y_str = pstate.pprinter.process(y, pstate)
 
-        if r.owner.op.set_instead_of_inc:
+        if var.owner.op.set_instead_of_inc:
             res = f"set_subtensor({res}, {y_str})"
         else:
             res = f"inc_subtensor({res}, {y_str})"
@@ -2287,8 +2287,8 @@ class AdvancedSubtensor(BaseSubtensor, COp):
 
 
 class AdvancedSubtensorPrinter(SubtensorPrinter):
-    def process(self, r, pstate):
-        return self._process(r.owner.op.idx_list, r.owner.inputs, pstate)
+    def process(self, var, pstate):
+        return self._process(var.owner.op.idx_list, var.owner.inputs, pstate)
 
 
 pprint.assign(AdvancedSubtensor, AdvancedSubtensorPrinter())
@@ -2684,15 +2684,15 @@ def advanced_set_subtensor(x, y, *args, **kwargs):
 
 
 class AdvancedIncSubtensorPrinter(SubtensorPrinter):
-    def process(self, r, pstate):
-        x, y, *index_variables = r.owner.inputs
+    def process(self, var, pstate):
+        x, y, *index_variables = var.owner.inputs
 
-        res = self._process(r.owner.op.idx_list, [x, *index_variables], pstate)
+        res = self._process(var.owner.op.idx_list, [x, *index_variables], pstate)
 
         with set_precedence(pstate, 1000):
             y_str = pstate.pprinter.process(y, pstate)
 
-        if r.owner.op.set_instead_of_inc:
+        if var.owner.op.set_instead_of_inc:
             res = f"set_subtensor({res}, {y_str})"
         else:
             res = f"inc_subtensor({res}, {y_str})"

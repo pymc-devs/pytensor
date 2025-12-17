@@ -1588,7 +1588,7 @@ class AlgebraicCanonizer(NodeRewriter):
             new = second(inp, new)
         return new
 
-    def transform(self, fgraph, node, enforce_tracks=True):
+    def transform(self, fgraph, node, enforce_tracks=True, *args, **kwargs):
         # Op checks test identity before (the much slower) equality, since
         # graphs are almost always built from the singleton mul/div/... ops.
         op = node.op
