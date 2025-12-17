@@ -2007,7 +2007,7 @@ class AdvancedSubtensor(BaseSubtensor, COp):
             return None
         return axis
 
-    def c_code(self, node, name, input_names, output_names, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         # A single integer-array index with every other axis taken in full is a
         # `np.take` along that axis, which `PyArray_TakeFrom` implements directly
         # (for an index of any dimensionality, on any axis). Every other pattern
@@ -2025,8 +2025,8 @@ class AdvancedSubtensor(BaseSubtensor, COp):
             # Indices are known valid ahead of time, so use a faster mode
             mode = "NPY_WRAP"  # This seems to be faster than NPY_CLIP
 
-        a_name, i_name = input_names[0], input_names[1]
-        out = output_names[0]
+        a_name, i_name = inputs[0], inputs[1]
+        out = outputs[0]
         fail = sub["fail"]
         return f"""
             Py_XDECREF({out});
@@ -2347,7 +2347,7 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
         return f"""(PyArrayObject*)PyArray_FromAny((PyObject*){x}, NULL, 0, 0,
                 NPY_ARRAY_ENSURECOPY, NULL)"""
 
-    def c_code(self, node, name, input_names, output_names, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         # The leading-axis integer-array update x[idx] (+)= y with 1-D x has a C
         # impl for an index of any dimensionality (y must match idx element-wise);
         # anything else falls back to `perform`.
@@ -2365,8 +2365,8 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
         ):
             raise NotImplementedError
 
-        x, y, idx = input_names
-        [out] = output_names
+        x, y, idx = inputs
+        [out] = outputs
         copy_of_x = self.copy_of_x(x)
         fail = sub["fail"]
 

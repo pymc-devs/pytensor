@@ -40,8 +40,8 @@ class CGemv(BaseBLAS, Gemv):
     def __init__(self, inplace):
         super().__init__(inplace)
 
-    def c_code(self, node, name, inp, out, sub):
-        return gemv_c_code(node, name, inp, out, sub)
+    def c_code(self, node, name, inputs, outputs, sub):
+        return gemv_c_code(node, name, inputs, outputs, sub)
 
     def c_code_cache_version(self):
         return (18, blas_header_version(), must_initialize_y_gemv())

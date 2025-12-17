@@ -93,13 +93,13 @@ class BatchedDot(COp):
     def c_header_dirs(self, **kwargs):
         return ldflags(libs=False, include_dir=True)
 
-    def c_code(self, node, name, inp, out, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         # Can only compile if linked to blas libraries
         if len(self.c_libraries()) <= 0:
             raise NotImplementedError()
 
-        _x, _y = inp
-        (_z,) = out
+        _x, _y = inputs
+        (_z,) = outputs
         fail = sub["fail"]
 
         # generate contiguity condition

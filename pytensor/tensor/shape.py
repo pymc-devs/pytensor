@@ -103,9 +103,9 @@ class Shape(COp):
     def pushforward(self, inputs, outputs, eval_points):
         return [disconnected_type()]
 
-    def c_code(self, node, name, inames, onames, sub):
-        (iname,) = inames
-        (oname,) = onames
+    def c_code(self, node, name, inputs, outputs, sub):
+        (iname,) = inputs
+        (oname,) = outputs
         fail = sub["fail"]
 
         itype = node.inputs[0].type.__class__
@@ -282,9 +282,9 @@ class Shape_i(COp):
 
         return tuple(version)
 
-    def c_code(self, node, name, inames, onames, sub):
-        (iname,) = inames
-        (oname,) = onames
+    def c_code(self, node, name, inputs, outputs, sub):
+        (iname,) = inputs
+        (oname,) = outputs
         fail = sub["fail"]
         # i is then 'params->i', not just 'params'.
         i = sub["params"] + "->i"
@@ -467,14 +467,14 @@ class SpecifyShape(COp):
             return [disconnected_type()]
         return self.make_node(eval_points[0], *inputs[1:]).outputs
 
-    def c_code(self, node, name, i_names, o_names, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         if not isinstance(node.inputs[0].type, DenseTensorType):
             raise NotImplementedError(
                 f"Specify_shape c_code not implemented for input type {node.inputs[0].type}"
             )
 
-        x_name, *shape_names = i_names
-        (o_name,) = o_names
+        x_name, *shape_names = inputs
+        (o_name,) = outputs
         fail = sub["fail"]
 
         code = dedent(
