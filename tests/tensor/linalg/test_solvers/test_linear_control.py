@@ -25,7 +25,7 @@ pytestmark = pytest.mark.filterwarnings("error:matrix_dot is deprecated:FutureWa
     [((5, 5), False), ((5, 5), True), ((5, 5, 5), False)],
     ids=["float", "complex", "batch_float"],
 )
-def test_solve_continuous_sylvester(shape: tuple[int], use_complex: bool):
+def test_solve_continuous_sylvester(shape: tuple[int, ...], use_complex: bool):
     rng = np.random.default_rng()
 
     dtype = config.floatX
@@ -66,7 +66,7 @@ def test_solve_continuous_sylvester(shape: tuple[int], use_complex: bool):
 
 @pytest.mark.parametrize("shape", [(5, 5), (5, 5, 5)], ids=["matrix", "batched"])
 @pytest.mark.parametrize("use_complex", [False, True], ids=["float", "complex"])
-def test_solve_continuous_sylvester_grad(shape: tuple[int], use_complex):
+def test_solve_continuous_sylvester_grad(shape: tuple[int, ...], use_complex):
     if config.floatX == "float32":
         pytest.skip(reason="Not enough precision in float32 to get a good gradient")
     if use_complex:
@@ -94,7 +94,7 @@ vec_recover_Q = np.vectorize(recover_Q, signature="(m,m),(m,m),()->(m,m)")
 @pytest.mark.parametrize("shape", [(5, 5), (5, 5, 5)], ids=["matrix", "batch"])
 @pytest.mark.parametrize("method", ["direct", "bilinear"])
 def test_solve_discrete_lyapunov(
-    use_complex, shape: tuple[int], method: Literal["direct", "bilinear"]
+    use_complex, shape: tuple[int, ...], method: Literal["direct", "bilinear"]
 ):
     rng = np.random.default_rng(utt.fetch_seed())
     dtype = config.floatX
@@ -131,7 +131,7 @@ def test_solve_discrete_lyapunov(
 @pytest.mark.parametrize("shape", [(5, 5), (5, 5, 5)], ids=["matrix", "batch"])
 @pytest.mark.parametrize("method", ["direct", "bilinear"])
 def test_solve_discrete_lyapunov_gradient(
-    use_complex, shape: tuple[int], method: Literal["direct", "bilinear"]
+    use_complex, shape: tuple[int, ...], method: Literal["direct", "bilinear"]
 ):
     if config.floatX == "float32":
         pytest.skip(reason="Not enough precision in float32 to get a good gradient")

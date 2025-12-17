@@ -121,7 +121,7 @@ def test_jax_cho_solve(b_shape, lower):
 @pytest.mark.parametrize("method", ["direct", "bilinear"])
 @pytest.mark.parametrize("shape", [(5, 5), (5, 5, 5)], ids=["matrix", "batch"])
 def test_jax_solve_discrete_lyapunov(
-    method: Literal["direct", "bilinear"], shape: tuple[int]
+    method: Literal["direct", "bilinear"], shape: tuple[int, ...]
 ):
     A = pt.tensor(name="A", shape=shape)
     B = pt.tensor(name="B", shape=shape)

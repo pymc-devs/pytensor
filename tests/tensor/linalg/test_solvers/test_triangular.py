@@ -52,7 +52,7 @@ class TestSolveTriangular(utt.InferShapeTester):
     @pytest.mark.parametrize("lower", [True, False])
     @pytest.mark.parametrize("trans", [0, 1, 2])
     @pytest.mark.parametrize("unit_diagonal", [True, False])
-    def test_correctness(self, b_shape: tuple[int], lower, trans, unit_diagonal):
+    def test_correctness(self, b_shape: tuple[int, ...], lower, trans, unit_diagonal):
         rng = np.random.default_rng(utt.fetch_seed())
         A = pt.tensor("A", shape=(5, 5))
         b = pt.tensor("b", shape=b_shape)
