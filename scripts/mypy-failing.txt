@@ -1,5 +1,4 @@
 pytensor/compile/builders.py
-pytensor/compile/debug/debugmode.py
 pytensor/compile/executor.py
 pytensor/compile/maker.py
 pytensor/compile/rebuild.py
