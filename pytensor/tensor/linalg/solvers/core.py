@@ -53,7 +53,7 @@ class SolveBase(Op):
             destroy_map[0] = [1]
         self.destroy_map = destroy_map
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         raise NotImplementedError(
             "SolveBase should be subclassed with an perform method"
         )

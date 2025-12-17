@@ -29,7 +29,7 @@ class SolveTriangular(SolveBase):
         super().__init__(**kwargs)
         self.unit_diagonal = unit_diagonal
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         A, b = inputs
 
         if A.ndim != 2 or A.shape[0] != A.shape[1]:
@@ -42,7 +42,7 @@ class SolveTriangular(SolveBase):
 
         # Quick return for empty arrays
         if b.size == 0:
-            outputs[0][0] = np.empty_like(b, dtype=trtrs.dtype)
+            output_storage[0][0] = np.empty_like(b, dtype=trtrs.dtype)
             return
 
         if A.flags["F_CONTIGUOUS"]:
@@ -68,7 +68,7 @@ class SolveTriangular(SolveBase):
         if info != 0:
             x[...] = np.nan
 
-        outputs[0][0] = x
+        output_storage[0][0] = x
 
     def pullback(self, inputs, outputs, output_gradients):
         res = super().pullback(inputs, outputs, output_gradients)

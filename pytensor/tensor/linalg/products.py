@@ -39,9 +39,9 @@ class Expm(Op):
 
         return Apply(self, [A], [expm])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (A,) = inputs
-        (expm,) = outputs
+        (expm,) = output_storage
         expm[0] = scipy_linalg.expm(A)
 
     def inplace_on_inputs(self, allowed_inplace_inputs: list[int]) -> "Op":
@@ -110,9 +110,9 @@ class Sqrtm(Op):
 
         return Apply(self, [A], [sqrtm])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (A,) = inputs
-        (sqrtm,) = outputs
+        (sqrtm,) = output_storage
         out_dtype = node.outputs[0].type.numpy_dtype
 
         S = scipy_linalg.sqrtm(A)

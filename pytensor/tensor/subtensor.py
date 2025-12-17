@@ -962,8 +962,8 @@ class Subtensor(BaseSubtensor, COp):
             [tensor(dtype=x.type.dtype, shape=out_shape)],
         )
 
-    def perform(self, node, inputs, out_):
-        (out,) = out_
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
         x, *index_variables = inputs
 
         cdata = unflatten_index_variables(index_variables, self.idx_list)
@@ -2213,8 +2213,8 @@ class AdvancedSubtensor(BaseSubtensor, COp):
         assert node.outputs[0].ndim == len(res_shape)
         return [res_shape]
 
-    def perform(self, node, inputs, out_):
-        (out,) = out_
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
 
         x, *index_variables = inputs
 
@@ -2582,14 +2582,14 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
             [x.type()],
         )
 
-    def perform(self, node, inputs, out_):
+    def perform(self, node, inputs, output_storage):
         x, y, *index_variables = inputs
 
         self._check_runtime_broadcast_of_vector_index(node, x, y, index_variables[0])
 
         full_indices = unflatten_index_variables(index_variables, self.idx_list)
 
-        (out,) = out_
+        (out,) = output_storage
         if not self.inplace:
             out[0] = x.copy()
         else:

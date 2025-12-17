@@ -180,9 +180,9 @@ class Gemm(GemmRelated):
         output = z.type.clone(shape=(x.type.shape[0], y.type.shape[1]))()
         return Apply(self, inputs, [output])
 
-    def perform(self, node, inp, out):
-        z, a, x, y, b = inp
-        (zout,) = out
+    def perform(self, node, inputs, output_storage):
+        z, a, x, y, b = inputs
+        (zout,) = output_storage
         assert a.shape == ()
         assert b.shape == ()
         if not self.inplace:
@@ -330,9 +330,9 @@ class Dot22Scalar(GemmRelated):
         outputs = [tensor(dtype=x.type.dtype, shape=sz)]
         return Apply(self, [x, y, a], outputs)
 
-    def perform(self, node, inp, out):
-        x, y, scalar = inp
-        (z,) = out
+    def perform(self, node, inputs, output_storage):
+        x, y, scalar = inputs
+        (z,) = output_storage
         try:
             z[0] = np.asarray(scalar * np.dot(x, y))
         except ValueError as e:

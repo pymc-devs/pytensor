@@ -27,7 +27,7 @@ class CustomOp(Op):
     def make_node(self, *inputs):
         return Apply(self, list(inputs), [pt.vector()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         raise NotImplementedError()
 
 
@@ -44,7 +44,7 @@ class CustomOpNoProps(Op):
     def make_node(self, *inputs):
         return Apply(self, list(inputs), [pt.vector()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         raise NotImplementedError()
 
 

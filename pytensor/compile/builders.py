@@ -905,10 +905,10 @@ class OpFromGraph(HasInnerFunction, Op):
         new._frozen_rop = None
         return new
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         variables = self.fn(*inputs)
         # zip strict not specified because we are in a hot loop
-        for output, variable in zip(outputs, variables):
+        for output, variable in zip(output_storage, variables):
             output[0] = variable
 
 

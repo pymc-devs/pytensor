@@ -1105,7 +1105,7 @@ def test_gradient_mixed_discrete_output_scalar_op():
         def resolve_dtypes(self, input_dtypes):
             return input_dtypes, (config.floatX, "int32")
 
-        def perform(self, node, inputs, outputs):
+        def perform(self, node, inputs, output_storage):
             raise NotImplementedError()
 
         def L_op(self, inputs, outputs, output_gradients):

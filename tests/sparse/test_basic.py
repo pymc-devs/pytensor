@@ -291,9 +291,9 @@ class TestVerifyGradSparse:
             x = as_sparse_variable(x)
             return Apply(self, [x], [x.type()])
 
-        def perform(self, node, inputs, outputs):
+        def perform(self, node, inputs, output_storage):
             (x,) = inputs
-            (out,) = outputs
+            (out,) = output_storage
             assert _is_sparse(x)
             out[0] = -x
 
@@ -765,10 +765,10 @@ def test_sparse_shared_memory():
             x = as_sparse_variable(x)
             return Apply(self, [x], [x.type()])
 
-        def perform(self, node, inputs, outputs):
+        def perform(self, node, inputs, output_storage):
             (x,) = inputs
             x.data *= 2
-            outputs[0][0] = x
+            output_storage[0][0] = x
 
     inplace_double = InplaceDouble()
 

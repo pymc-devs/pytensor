@@ -67,8 +67,8 @@ def test_custom_op_via_register_assumption():
         def make_node(self, x):
             return Apply(self, [x], [TensorType(dtype=x.dtype, shape=(None, None))()])
 
-        def perform(self, node, inputs, outputs):
-            outputs[0][0] = inputs[0]
+        def perform(self, node, inputs, output_storage):
+            output_storage[0][0] = inputs[0]
 
     @register_assumption(SYMMETRIC, AlwaysSymmetricOp)
     def _always_symmetric(key, op, feature, fgraph, node, input_states):

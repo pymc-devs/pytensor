@@ -57,9 +57,9 @@ class Det(Op):
         o = scalar(dtype=out_dtype)
         return Apply(self, [x], [o])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         try:
             z[0] = np.asarray(np.linalg.det(x))
         except Exception as e:
@@ -99,9 +99,9 @@ class SLogDet(Op):
         det = scalar(dtype=linalg_real_output_dtype(x.type.dtype))
         return Apply(self, [x], [sign, det])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (sign, det) = outputs
+        (sign, det) = output_storage
         try:
             sign[0], det[0] = (np.array(z) for z in np.linalg.slogdet(x))
         except Exception as e:

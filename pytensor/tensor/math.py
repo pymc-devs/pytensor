@@ -186,10 +186,10 @@ class Argmax(COp):
                 "You are trying to compile a graph with an old Argmax node.  Either reoptimize your graph or rebuild it to get the new node format."
             )
 
-    def perform(self, node, inp, outs):
-        (x,) = inp
+    def perform(self, node, inputs, output_storage):
+        (x,) = inputs
         axes = self.axis
-        (max_idx,) = outs
+        (max_idx,) = output_storage
         if axes is None:
             axes = tuple(range(x.ndim))
         # Numpy does not support multiple axes for argmax
@@ -398,12 +398,12 @@ class NonZeroDimsCAReduce(FixedOpCAReduce):
         info = np.iinfo(dtype)
         return info.max if identity > 0 else info.min
 
-    def perform(self, node, inp, out):
+    def perform(self, node, inputs, output_storage):
         if not self.initial:
-            return super().perform(node, inp, out)
-        [x] = inp
+            return super().perform(node, inputs, output_storage)
+        [x] = inputs
         dtype = node.outputs[0].type.dtype
-        out[0][0] = np.asarray(
+        output_storage[0][0] = np.asarray(
             self.ufunc.reduce(x, axis=self.axis, initial=self.initial_value(dtype)),
             dtype=dtype,
         )

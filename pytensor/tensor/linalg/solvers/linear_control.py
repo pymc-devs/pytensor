@@ -64,9 +64,9 @@ class TRSYL(Op):
 
         return Apply(self, [A, B, C], [X])
 
-    def perform(self, node, inputs, outputs_storage):
+    def perform(self, node, inputs, output_storage):
         (A, B, C) = inputs
-        X = outputs_storage[0]
+        X = output_storage[0]
 
         out_dtype = node.outputs[0].type.dtype
         (trsyl,) = scipy_linalg.get_lapack_funcs(("trsyl",), (A, B, C))

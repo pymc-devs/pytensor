@@ -673,8 +673,8 @@ class TestFunction:
             def make_node(self, value):
                 return Apply(self, [value], [value.type()])
 
-            def perform(self, node, inputs, outputs):
-                outputs[0][0] = inputs[0] * 2
+            def perform(self, node, inputs, output_storage):
+                output_storage[0][0] = inputs[0] * 2
 
         # Inspection does not require a compiled fn or an Op clone method.
         fn = function([x], GraphOnlyOp()(x), mode=mode)

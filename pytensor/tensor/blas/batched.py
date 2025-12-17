@@ -66,14 +66,14 @@ class BatchedDot(COp):
         out = tensor(dtype=dtype, shape=out_shape)
         return Apply(self, [x, y], [out])
 
-    def perform(self, node, inp, out):
-        x, y = inp
-        (z,) = out
+    def perform(self, node, inputs, output_storage):
+        x, y = inputs
+        (z,) = output_storage
 
         if x.shape[0] != y.shape[0]:
             raise TypeError(
-                f"Inputs [{', '.join(map(str, inp))}] must have the"
-                f" same size in axis 0, but have sizes [{', '.join(str(i.shape[0]) for i in inp)}]."
+                f"Inputs [{', '.join(map(str, inputs))}] must have the"
+                f" same size in axis 0, but have sizes [{', '.join(str(i.shape[0]) for i in inputs)}]."
             )
 
         z[0] = np.matmul(x, y)

@@ -83,14 +83,14 @@ class SVD(Op):
         else:
             return Apply(self, [x], [s])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
         assert x.ndim == 2, "The input of svd function should be a matrix."
         if self.compute_uv:
-            u, s, vt = outputs
+            u, s, vt = output_storage
             u[0], s[0], vt[0] = np.linalg.svd(x, self.full_matrices, self.compute_uv)
         else:
-            (s,) = outputs
+            (s,) = output_storage
             s[0] = np.linalg.svd(x, self.full_matrices, self.compute_uv)
 
     def infer_shape(self, node, shapes):

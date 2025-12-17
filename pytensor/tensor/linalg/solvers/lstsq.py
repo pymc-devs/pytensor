@@ -25,12 +25,12 @@ class Lstsq(Op):
             ],
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         zz = np.linalg.lstsq(inputs[0], inputs[1], inputs[2])
-        outputs[0][0] = zz[0]
-        outputs[1][0] = zz[1]
-        outputs[2][0] = np.asarray(zz[2])
-        outputs[3][0] = zz[3]
+        output_storage[0][0] = zz[0]
+        output_storage[1][0] = zz[1]
+        output_storage[2][0] = np.asarray(zz[2])
+        output_storage[3][0] = zz[3]
 
 
 lstsq = Lstsq()
@@ -55,12 +55,12 @@ class TensorSolve(Op):
         x = matrix(dtype=out_dtype)
         return Apply(self, [a, b], [x])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (
             a,
             b,
         ) = inputs
-        (x,) = outputs
+        (x,) = output_storage
         x[0] = np.linalg.tensorsolve(a, b, self.axes)
 
 

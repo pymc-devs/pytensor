@@ -72,7 +72,7 @@ class Eig(Op):
 
         return Apply(self, [x], [w, v])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
         dtype = np.promote_types(x.dtype, np.complex64)
 
@@ -80,8 +80,8 @@ class Eig(Op):
 
         # If the imaginary part of the eigenvalues is zero, numpy automatically casts them to real. We require
         # a statically known return dtype, so we have to cast back to complex to avoid dtype mismatch.
-        outputs[0][0] = w.astype(dtype, copy=False)
-        outputs[1][0] = v.astype(dtype, copy=False)
+        output_storage[0][0] = w.astype(dtype, copy=False)
+        output_storage[1][0] = v.astype(dtype, copy=False)
 
     def infer_shape(self, node, shapes):
         (x_shapes,) = shapes
@@ -192,8 +192,8 @@ class Eigh(Op):
 
         return Apply(self, inputs, [w, v])
 
-    def perform(self, node, inputs, outputs):
-        (w, v) = outputs
+    def perform(self, node, inputs, output_storage):
+        (w, v) = output_storage
         if len(inputs) == 2:
             # Generalized eigenproblem: scipy doesn't accept driver= with b
             w[0], v[0] = scipy_linalg.eigh(
@@ -430,8 +430,8 @@ class Eigvalsh(Op):
             (n,),
         ]
 
-    def perform(self, node, inputs, outputs):
-        (w,) = outputs
+    def perform(self, node, inputs, output_storage):
+        (w,) = output_storage
         if len(inputs) == 2:
             w[0] = scipy_linalg.eigvalsh(
                 a=inputs[0],

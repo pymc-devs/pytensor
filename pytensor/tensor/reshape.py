@@ -72,9 +72,9 @@ class JoinDims(Op):
         [input_shape] = shapes
         return [self.output_shapes(input_shape, self.joined_shape(input_shape))]
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (out,) = outputs
+        (out,) = output_storage
 
         joined_shape = math.prod(
             x.shape[self.start_axis : self.start_axis + self.n_axes]
@@ -194,9 +194,9 @@ class SplitDims(Op):
         inferred_shape = [*output_shapes[:axis], *shape, *output_shapes[axis + 1 :]]
         return [inferred_shape]
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, shape) = inputs
-        (out,) = outputs
+        (out,) = output_storage
 
         output_shape = (*x.shape[: self.axis], *shape, *x.shape[self.axis + 1 :])
 

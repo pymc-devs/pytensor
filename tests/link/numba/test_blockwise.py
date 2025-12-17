@@ -139,7 +139,7 @@ def test_blockwise_vs_elemwise_scalar_op():
         def make_node(self, x):
             return Apply(self, [x], [x.type()])
 
-        def perform(self, node, inputs, outputs):
+        def perform(self, node, inputs, output_storage):
             [x] = inputs
             if isinstance(node.inputs[0], TensorVariable):
                 assert isinstance(x, np.ndarray)
@@ -148,7 +148,7 @@ def test_blockwise_vs_elemwise_scalar_op():
             out = x + 1
             if isinstance(node.outputs[0], TensorVariable):
                 out = np.asarray(out)
-            outputs[0][0] = out
+            output_storage[0][0] = out
 
     x = vector("x")
     y = Elemwise(TestScalarOp())(x)

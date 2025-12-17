@@ -45,9 +45,9 @@ class Cholesky(Op):
         dtype = linalg_output_dtype(x.type.dtype)
         return Apply(self, [x], [tensor(shape=x.type.shape, dtype=dtype)])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         [x] = inputs
-        [out] = outputs
+        [out] = output_storage
 
         (potrf,) = scipy_linalg.get_lapack_funcs(("potrf",), (x,))
 

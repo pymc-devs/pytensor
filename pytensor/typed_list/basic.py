@@ -96,9 +96,9 @@ class GetItem(COp):
         else:
             raise TypeError("Expected scalar or slice as index.")
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, index) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         if not isinstance(index, slice):
             index = int(index)
         out[0] = x[index]
@@ -157,9 +157,9 @@ class Append(COp):
         assert x.ttype == toAppend.type, (x.ttype, toAppend.type)
         return Apply(self, [x, toAppend], [x.type()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, toAppend) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         if not self.inplace:
             out[0] = list(x)
         else:
@@ -236,9 +236,9 @@ class Extend(COp):
         assert toAppend.type.is_super(x.type)
         return Apply(self, [x, toAppend], [x.type()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, toAppend) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         if not self.inplace:
             out[0] = list(x)
         else:
@@ -325,9 +325,9 @@ class Insert(COp):
             assert isinstance(index, TensorVariable) and index.ndim == 0
         return Apply(self, [x, index, toInsert], [x.type()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, index, toInsert) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         if not self.inplace:
             out[0] = list(x)
         else:
@@ -401,9 +401,9 @@ class Remove(Op):
         assert x.ttype == toRemove.type
         return Apply(self, [x, toRemove], [x.type()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, toRemove) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         if not self.inplace:
             out[0] = list(x)
         else:
@@ -457,12 +457,12 @@ class Reverse(COp):
         assert isinstance(x.type, TypedListType)
         return Apply(self, [x], [x.type()])
 
-    def perform(self, node, inp, outputs):
-        (out,) = outputs
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
         if not self.inplace:
-            out[0] = list(inp[0])
+            out[0] = list(inputs[0])
         else:
-            out[0] = inp[0]
+            out[0] = inputs[0]
         out[0].reverse()
 
     def __str__(self):
@@ -518,14 +518,14 @@ class Index(Op):
         assert x.ttype == elem.type
         return Apply(self, [x, elem], [lscalar()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         """
         Inelegant workaround for ValueError: The truth value of an
         array with more than one element is ambiguous. Use a.any() or a.all()
         being thrown when trying to remove a matrix from a matrices list
         """
         (x, elem) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         for y in range(len(x)):
             if node.inputs[0].ttype.values_eq(x[y], elem):
                 out[0] = np.asarray(y, dtype="int64")
@@ -547,14 +547,14 @@ class Count(Op):
         assert x.ttype == elem.type
         return Apply(self, [x, elem], [lscalar()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         """
         Inelegant workaround for ValueError: The truth value of an
         array with more than one element is ambiguous. Use a.any() or a.all()
         being thrown when trying to remove a matrix from a matrices list
         """
         (x, elem) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         out[0] = 0
         for y in range(len(x)):
             if node.inputs[0].ttype.values_eq(x[y], elem):
@@ -593,9 +593,9 @@ class Length(COp):
         assert isinstance(x.type, TypedListType)
         return Apply(self, [x], [lscalar()])
 
-    def perform(self, node, x, outputs):
-        (out,) = outputs
-        out[0] = np.asarray(len(x[0]), "int64")
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
+        out[0] = np.asarray(len(inputs[0]), "int64")
 
     def __str__(self):
         return self.__class__.__name__
@@ -642,8 +642,8 @@ class MakeList(Op):
 
         return Apply(self, a2, [tl])
 
-    def perform(self, node, inputs, outputs):
-        (out,) = outputs
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
         # We need to make sure that we don't get a view on our inputs
         out[0] = [_lessbroken_deepcopy(inp) for inp in inputs]
 

@@ -27,9 +27,9 @@ class MatrixPinv(Op):
             [matrix(shape=(x.type.shape[1], x.type.shape[0]), dtype=out_dtype)],
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         z[0] = np.linalg.pinv(x, hermitian=self.hermitian)
 
     def pullback(self, inputs, outputs, g_outputs):
@@ -108,9 +108,9 @@ class MatrixInverse(Op):
         out_dtype = linalg_output_dtype(x.type.dtype)
         return Apply(self, [x], [matrix(shape=x.type.shape, dtype=out_dtype)])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         z[0] = np.linalg.inv(x)
 
     def pullback(self, inputs, outputs, g_outputs):
@@ -176,9 +176,9 @@ class TensorInv(Op):
         out = a.type.clone(shape=out_shape)()
         return Apply(self, [a], [out])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (a,) = inputs
-        (x,) = outputs
+        (x,) = output_storage
         x[0] = np.linalg.tensorinv(a, self.ind)
 
     def infer_shape(self, node, shapes):

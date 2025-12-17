@@ -151,7 +151,7 @@ class QR(Op):
 
         return fn(*args, lwork=lwork, **kwargs)
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
         M, N = x.shape
 
@@ -173,25 +173,25 @@ class QR(Op):
             R = np.triu(qr[:N, :])
 
         if self.mode == "r" and self.pivoting:
-            outputs[0][0] = R
-            outputs[1][0] = jpvt
+            output_storage[0][0] = R
+            output_storage[1][0] = jpvt
             return
 
         elif self.mode == "r":
-            outputs[0][0] = R
+            output_storage[0][0] = R
             return
 
         elif self.mode == "raw" and self.pivoting:
-            outputs[0][0] = qr
-            outputs[1][0] = tau
-            outputs[2][0] = R
-            outputs[3][0] = jpvt
+            output_storage[0][0] = qr
+            output_storage[1][0] = tau
+            output_storage[2][0] = R
+            output_storage[3][0] = jpvt
             return
 
         elif self.mode == "raw":
-            outputs[0][0] = qr
-            outputs[1][0] = tau
-            outputs[2][0] = R
+            output_storage[0][0] = qr
+            output_storage[1][0] = tau
+            output_storage[2][0] = R
             return
 
         (gor_un_gqr,) = scipy_linalg.get_lapack_funcs(("orgqr",), (qr,))
@@ -214,11 +214,11 @@ class QR(Op):
                 gor_un_gqr, qqr, tau, lwork=-1, overwrite_a=1
             )
 
-        outputs[0][0] = Q
-        outputs[1][0] = R
+        output_storage[0][0] = Q
+        output_storage[1][0] = R
 
         if self.pivoting:
-            outputs[2][0] = jpvt
+            output_storage[2][0] = jpvt
 
     def pullback(self, inputs, outputs, output_grads):
         """

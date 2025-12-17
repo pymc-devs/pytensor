@@ -371,10 +371,10 @@ class LazyIfElse(Op, HasMultipleInnerGraph):
         inputs = self.true_branch.make_node(*inputs).inputs
         return Apply(self, [condition, *inputs], [t() for t in self.output_types])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         condition, *args = inputs
         branch = self.true_branch if condition else self.false_branch
-        branch.perform(None, args, outputs)
+        branch.perform(None, args, output_storage)
 
     def infer_shape(self, node, shapes):
         branch_shapes = [

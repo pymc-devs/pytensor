@@ -91,9 +91,9 @@ class Schur(Op):
 
         return Apply(self, [A], [T, Z])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (A,) = inputs
-        (T_out, Z_out) = outputs
+        (T_out, Z_out) = output_storage
         overwrite_a = self.overwrite_a
 
         A_work = A
@@ -347,13 +347,13 @@ class QZ(Op):
         else:
             return Apply(self, [A, B], [AA, BB, Q, Z])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (A, B) = inputs
 
         if self.return_eigenvalues:
-            (AA_out, BB_out, alpha_out, beta_out, Q_out, Z_out) = outputs
+            (AA_out, BB_out, alpha_out, beta_out, Q_out, Z_out) = output_storage
         else:
-            (AA_out, BB_out, Q_out, Z_out) = outputs
+            (AA_out, BB_out, Q_out, Z_out) = output_storage
 
         overwrite_a = self.overwrite_a
         overwrite_b = self.overwrite_b
