@@ -23,21 +23,17 @@ the same PyTensor type. Here is an example:
 >>> o = pytensor.typed_list.append(tl, v)
 >>> f = pytensor.function([tl, v], o)
 >>> f([[1, 2, 3], [4, 5]], [2])
-[array([ 1.,  2.,  3.], dtype=float32), array([ 4.,  5.], dtype=float32), array([ 2.], dtype=float32)]
+[array([1., 2., 3.], dtype=float32), array([4., 5.], dtype=float32), array([2.], dtype=float32)]
 
-A second example with Scan. Scan doesn't yet have direct support of
-TypedList, so you can only use it as non_sequences (not in sequences or
-as outputs):
+To process a typed list with :func:`pytensor.loop`, iterate over
+its indices and capture the list in the step. The vectors can have
+different lengths because each step returns a scalar sum.
 
->>> import pytensor.typed_list
->>> a = pytensor.typed_list.TypedListType(pytensor.tensor.fvector)()
->>> l = pytensor.typed_list.length(a)
->>> s, _ = pytensor.scan(fn=lambda i, tl: tl[i].sum(),
-...                    non_sequences=[a],
-...                    sequences=[pytensor.tensor.arange(l, dtype='int64')])
->>> f = pytensor.function([a], s)
+>>> indices = pytensor.tensor.arange(pytensor.typed_list.length(tl))
+>>> _, sums = pytensor.loop(lambda _, i: (None, tl[i].sum()), init=None, xs=indices)
+>>> f = pytensor.function([tl], sums)
 >>> f([[1, 2, 3], [4, 5]])
-array([ 6.,  9.], dtype=float32)
+array([6., 9.], dtype=float32)
 
 .. automodule:: pytensor.typed_list.basic
     :members:

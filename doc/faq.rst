@@ -170,8 +170,8 @@ so as to make the most of what PyTensor can do?
 
 Here is a list of some of the known limitations:
 
-- *While*- or *for*-Loops within an expression graph are supported, but only via
-  the :func:`pytensor.scan` op (which puts restrictions on how the loop body can
-  interact with the rest of the graph).
+- Use :func:`pytensor.loop` for symbolic iteration. A loop with a
+  :ref:`stop condition <looping_history>` also needs an upper bound on the
+  number of iterations.
 
 - Neither *goto* nor *recursion* is supported or planned within expression graphs.

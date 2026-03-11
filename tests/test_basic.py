@@ -27,6 +27,7 @@ def test_root_module_not_polluted():
         "get_mode",
         "grad",
         "ifelse",
+        "loop",
         "map",
         "pullback",
         "pushforward",

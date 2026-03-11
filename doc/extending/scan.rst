@@ -6,48 +6,34 @@ Developer documentation for `Scan`
 Context
 =======
 
-This document is meant to act as reference material for developers working
-on PyTensor's loop mechanism. This mechanism is called `Scan` and its internals
-are highly complex, hence the need for a centralized repository of knowledge
-regarding its inner workings.
+Both :func:`pytensor.loop` and the legacy :func:`pytensor.scan`
+build a ``Scan`` Op. This guide describes how the Op represents a loop,
+connects its inner graph to the outer graph and executes each iteration.
 
-The `pytensor.scan` function is the public-facing interface for looping in
-PyTensor. Under the hood, this function will perform some processing on its
-inputs and instantiate the `Scan` `Op` class which implements the looping
-mechanism. It achieves this by compiling its own PyTensor function representing
-the computation to be done at every iteration of the loop and calling it as
-many times as necessary.
-
-The correspondence between the parameters and behaviors of the function and the
-`Op` is not always simple since the former is meant for usability and the second
-for performance. Since this document is intended to be used by developers
-working inside `Scan` itself, it will mostly discuss things from the point of view
-of the `Scan` `Op` class. Nonetheless, it will attempt to link those elements to
-their corresponding concepts in the `Scan` function as often as is reasonably
-practical.
+The examples below use the legacy argument names because they map closely
+to the internal representation. In ``loop``, ``xs`` supplies sequences,
+``init`` supplies recurrent state, and captured expressions supply
+non-sequences. The step's second result specifies the values to stack.
 
 
 Pre-requisites
 ==============
 
-The following sections assumes the reader is familiar with the following :
+This guide assumes familiarity with the following topics.
 
 1. PyTensor's :ref:`graph structure <graphstructures>` (`Apply` nodes, `Variable` nodes and `Op`\s)
 
-2. The interface and usage of PyTensor's :ref:`scan <lib_scan>` function
+2. The :ref:`looping API <lib_looping>` and the :ref:`legacy scan terminology <lib_scan>`
 
-Additionally, the :ref:`scan_internals_rewrites` section below assumes
-knowledge of:
-
-3. PyTensor's :ref:`graph rewriting <graph_rewriting>`
+For :ref:`scan_internals_rewrites`, see also :ref:`graph_rewriting`.
 
 
 Relevant code files
 ===================
 
-The implementation of `Scan` is spread over several files in
-``pytensor/scan``.  The different files, and sections of the code they
-deal with, are :
+``pytensor/looping.py`` flattens structured arguments, prepares the step graph
+and constructs the ``Scan`` Op for ``loop``. The other files below are in
+``pytensor/scan``.
 
 * ``basic.py`` implements the `scan` function. The `scan` function
   arranges the arguments of `scan` correctly, constructs the `Scan` `Op` and
@@ -63,8 +49,7 @@ deal with, are :
 * ``views.py`` contains different views of the `Scan` `Op` that have
   simpler and easier signatures to be used in specific cases.
 
-* ``opt.py`` contains the list of all PyTensor graph rewrites for the
-  `Scan` operator.
+* ``rewriting/`` contains the graph rewrites for the `Scan` operator.
 
 
 Notation

@@ -1,7 +1,8 @@
 import typing
 import warnings
-from functools import reduce
+from functools import reduce, wraps
 from itertools import chain
+from pathlib import Path
 
 import numpy as np
 
@@ -147,7 +148,7 @@ def _manage_output_api_change(outputs, updates, return_updates):
             "Pass `return_updates=False` to conform to the new API and avoid this warning",
             DeprecationWarning,
             # Only meant for developers for now. Switch to FutureWarning to warn users, before removing.
-            stacklevel=3,
+            skip_file_prefixes=(str(Path(__file__).parent),),
         )
     else:
         if updates:
@@ -160,6 +161,23 @@ def _manage_output_api_change(outputs, updates, return_updates):
     return outputs, updates
 
 
+def _deprecated_scan(name, replacement="pytensor.loop"):
+    def decorate(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            warnings.warn(
+                f"{name} is deprecated; use {replacement} instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
+@_deprecated_scan("pytensor.scan")
 def scan(
     fn: typing.Callable,
     sequences=None,
@@ -178,26 +196,20 @@ def scan(
 ):
     r"""This function constructs and applies a scan operation to the provided arguments.
 
+    .. warning::
+
+        This function is deprecated. Use :func:`pytensor.loop` for new
+        code. See :ref:`looping_migration` to convert an existing call.
+
     Parameters
     ----------
     fn : callable
-        A function that describes the operations involved in one
-        step of `scan`. `fn` should construct variables describing the
-        output of one iteration step. It should expect as input
-        `Variable`\s representing all the slices of the input sequences
-        and previous values of the outputs, as well as all other arguments
-        given to scan as `non_sequences`. The order in which scan passes
-        these variables to `fn`  is the following :
-            * all time slices of the first sequence
-            * all time slices of the second sequence
-            * ...
-            * all time slices of the last sequence
-            * all past slices of the first output
-            * all past slices of the second output
-            * ...
-            * all past slices of the last output
-            * all other arguments (the list given as `non_sequences` to
-            `scan`)
+        Callable that builds one symbolic step. PyTensor passes positional
+        arguments in three groups, in this order.
+
+        * The requested slices of each sequence.
+        * The requested past values of each recurrent output.
+        * The arguments in ``non_sequences``.
 
         The order of the sequences is the same as the one in the list
         `sequences` given to `scan`. The order of the outputs is the same
@@ -235,24 +247,10 @@ def scan(
             #. ``argument1``
             #. ``argument2``
 
-        The list of `non_sequences` can also contain shared variables
-        used in the function, though `scan` is able to figure those
-        out on its own so they can be skipped. For the clarity of the
-        code we recommend though to provide them to `scan`. To some extend
-        `scan` can also figure out other `non sequences` (not shared)
-        even if not passed to `scan` (but used by `fn`). A simple example of
-        this would be :
-
-        .. code-block:: python
-
-            import pytensor.tensor as pt
-
-            W = pt.matrix()
-            W_2 = W**2
-
-
-            def f(x):
-                return pt.dot(x, W_2)
+        When ``strict=False``, ``scan`` can infer shared variables that
+        ``fn`` reads from the surrounding scope. To make these dependencies
+        explicit, list them in ``non_sequences`` and accept them as arguments
+        to ``fn``. See :ref:`lib_scan_strict` for an example.
 
         The function `fn` is expected to return two things. One is a list of
         outputs ordered in the same order as `outputs_info`, with the
@@ -282,7 +280,7 @@ def scan(
     sequences : list of Variable or dict or None, optional
         The sequences `scan` has to iterate over. If wrapped in
         a ``dict``, then a set of optional information can be
-        provided about the sequence. The ``dict``should have the
+        provided about the sequence. The ``dict`` should have the
         following keys:
 
         * ``input`` (*mandatory*) -- `Variable` representing the
@@ -430,7 +428,7 @@ def scan(
             "inherits the outer compilation (see the `optimize_inner_graphs` "
             "rewrite). It is still honored for now.",
             FutureWarning,
-            stacklevel=2,
+            skip_file_prefixes=(str(Path(__file__).parent),),
         )
 
     # General observation : this code is executed only once, at creation
@@ -1186,3 +1184,7 @@ def scan(
         scan_out_list = None  # type: ignore[assignment]
 
     return _manage_output_api_change(scan_out_list, update_map, return_updates)
+
+
+# Internal callers should not emit a second deprecation warning for scan.
+_scan = scan.__wrapped__
