@@ -2094,17 +2094,11 @@ def jacobian(
                     )
 
     else:
+        expression_flat = expression.ravel()
 
-        def inner_function(*args):
-            idx, expr, *wrt = args
-            return grad(expr[idx], wrt, **grad_kwargs)
-
-        jacobian_matrices = pytensor.scan(
-            inner_function,
-            sequences=pytensor.tensor.arange(expression.size),
-            non_sequences=[expression.ravel(), *wrt],
-            return_updates=False,
-            return_list=True,
+        jacobian_matrices = pytensor.looping.map(
+            lambda idx: grad(expression_flat[idx], wrt, **grad_kwargs),
+            pytensor.tensor.arange(expression.size),
         )
 
     if jacobian_matrices[0].ndim < (expression.ndim + wrt[0].ndim):

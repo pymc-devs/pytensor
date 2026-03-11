@@ -1,5 +1,5 @@
 import pytensor.tensor.basic as ptb
-from pytensor.scan.basic import scan
+from pytensor.scan.basic import _scan
 from pytensor.tensor.math import ceil, eq, neq
 from pytensor.tensor.subtensor import set_subtensor
 
@@ -158,7 +158,7 @@ def scan_checkpoints(
         ] * len(new_nitsots)
 
         # Call the user-provided function with the proper arguments
-        results_and_updates = scan(
+        results_and_updates = _scan(
             fn=fn,
             sequences=i_sequences[:-1],
             outputs_info=i_outputs_infos,
@@ -179,7 +179,7 @@ def scan_checkpoints(
         # Keep only the last timestep of every output but keep all the updates
         return [r[-1] for r in results], updates
 
-    return scan(
+    return _scan(
         fn=outer_step,
         sequences=o_sequences,
         outputs_info=outputs_info,

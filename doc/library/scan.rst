@@ -1,17 +1,150 @@
-
 .. _lib_scan:
 
-==================================
-:mod:`scan` -- Looping in PyTensor
-==================================
+=========================
+Legacy ``scan`` interface
+=========================
+
+.. warning::
+
+   ``pytensor.scan`` and its helpers ``map``, ``reduce``, ``foldl``, ``foldr``
+   and ``filter`` are deprecated. For new code, start with :ref:`tutloop`.
+   To update an existing call, see :ref:`looping_migration`.
+
+This page documents the positional arguments, output histories and update
+dictionaries used by existing ``scan`` programs. The underlying ``Scan``
+operation still powers :func:`pytensor.loop`. Its implementation
+is described in :ref:`scan_internals`.
+
+
+.. _looping_migration:
+
+Migrating from ``scan``
+=======================
+
+Both :func:`pytensor.scan` and :func:`pytensor.loop` build the same
+underlying ``Scan`` operation. The main change is how you describe the
+state and choose which outputs to save.
+
+For example, this legacy call keeps every value of a recurrence. Its step
+receives the current input first, followed by the previous state and a
+fixed coefficient.
+
+.. testcode:: migration
+
+    import pytensor
+    import pytensor.tensor as pt
+
+    initial = pt.scalar("initial")
+    signal = pt.vector("signal")
+    rho = pt.scalar("rho")
+
+    def scan_step(x, previous, rho):
+        return rho * previous + x
+
+    old_values = pytensor.scan(
+        scan_step,
+        sequences=signal,
+        outputs_info=initial,
+        non_sequences=[rho],
+        return_updates=False,
+    )
+
+With ``pytensor.loop``, the carry comes first and the step captures ``rho``.
+Return the updated state twice to reproduce the original trace.
+
+.. testcode:: migration
+
+    def loop_step(previous, x):
+        updated = rho * previous + x
+        return updated, updated
+
+    final, values = pytensor.loop(loop_step, init=initial, xs=signal)
+
+    compare = pytensor.function([initial, signal, rho], [old_values, values])
+    old, new = compare(0.0, [2.0, 3.0, 4.0], 0.5)
+    print(old.tolist(), new.tolist())
+
+.. testoutput:: migration
+
+    [2.0, 4.0, 6.0] [2.0, 4.0, 6.0]
+
+For a nonempty sequence, ``final`` corresponds to ``old_values[-1]``.
+For an empty sequence, ``final`` is ``initial`` and indexing the old trace
+would fail.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Legacy ``scan``
+     - Equivalent in ``loop``
+   * - ``sequences``
+     - ``xs``. A single tensor is one sequence. Lists and tuples keep their
+       structure.
+   * - Recurrent ``outputs_info``
+     - Supply the initial state as ``init`` and return its update first.
+   * - ``None`` in ``outputs_info``
+     - Put the value in the second step result to collect it without carrying it.
+   * - ``non_sequences``
+     - Capture the variables from the surrounding scope or
+       :ref:`bind them explicitly with functools.partial <looping_fixed_parameters>`.
+   * - ``n_steps``
+     - ``length``
+   * - ``truncate_gradient=k``
+     - For a final-state loss with ``0 < k < xs.shape[0]``, run ``loop`` on
+       ``xs[:-k]``. Use ``pytensor.gradient.disconnected_grad(carry)`` as ``init``
+       for a second loop on ``xs[-k:]``.
+   * - ``go_backwards=True``
+     - Reverse each input sequence along its time axis.
+   * - ``taps``
+     - Use ``shift`` with negative offsets for state or nonnegative offsets for
+       inputs.
+   * - ``until(condition)``
+     - Return ``condition`` as the third step result.
+   * - Updates dictionary
+     - Carry the state explicitly and pass the final state to ``pytensor.function``
+       as an update.
+   * - ``mode``
+     - Set the compilation mode on ``pytensor.function``.
+   * - ``allow_gc``
+     - Set ``pytensor.config.scan__allow_gc`` before building the loop.
+   * - ``profile``
+     - Enable ``pytensor.config.profile`` when compiling with the CVM backend. Use
+       ``name`` to identify the loop in the report.
+
+
+Migrating the loop helpers
+--------------------------
+
+The legacy ``pytensor.map``, ``reduce``, ``foldl``, ``foldr`` and ``filter`` helpers
+are also deprecated. For a single sequence ``xs``, use the following patterns.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Legacy call with ``return_updates=False``
+     - Equivalent loop
+   * - ``pytensor.map(f, xs)``
+     - ``ys = pytensor.looping.map(f, xs)``
+   * - ``reduce(f, xs, start)`` or ``foldl(f, xs, start)``
+     - ``final, _ = pytensor.loop(lambda c, x: (f(x, c), None), start, xs)``
+   * - ``foldr(f, xs, start)``
+     - ``final, _ = pytensor.loop(lambda c, x: (f(x, c), None), start, xs[::-1])``
+
+With several sequences, :func:`pytensor.looping.map` passes their slices
+as a single argument with the structure of ``xs``. For example, use
+``pytensor.looping.map(lambda pair: f(*pair), (xs, zs))`` for a function
+that takes two arguments. Capture fixed parameters in the step.
+For shared variable updates or early stopping, use ``pytensor.loop``.
+
+For reductions over an empty sequence, the loop returns ``start`` as the
+final carry. For ``filter``, use Boolean indexing such as ``xs[xs > 0]``.
+If the predicate needs a loop, use ``xs[pytensor.looping.map(predicate, xs)]``.
 
 
 Guide
 =====
-
-The scan functions provides the basic functionality needed to do loops
-in PyTensor. Scan comes with many whistles and bells, which we will introduce
-by way of examples.
 
 
 Simple loop with accumulation:  Computing :math:`A^k`
@@ -57,15 +190,13 @@ The equivalent PyTensor code would be:
   # compiled function that returns A**k
   power = pytensor.function(inputs=[A,k], outputs=final_result, updates=updates)
 
-  print(power(range(10),2))
-  print(power(range(10),4))
+  print(power([1, 2, 3], 2).tolist())
+  print(power([1, 2, 3], 4).tolist())
 
 .. testoutput::
 
-    [  0.   1.   4.   9.  16.  25.  36.  49.  64.  81.]
-    [  0.00000000e+00   1.00000000e+00   1.60000000e+01   8.10000000e+01
-       2.56000000e+02   6.25000000e+02   1.29600000e+03   2.40100000e+03
-       4.09600000e+03   6.56100000e+03]
+    [1.0, 4.0, 9.0]
+    [1.0, 16.0, 81.0]
 
 Let us go through the example line by line. What we did is first to
 construct a function (using a lambda expression) that given ``prior_result`` and
@@ -77,14 +208,9 @@ Next we initialize the output as a tensor with same shape and dtype as ``A``,
 filled with ones. We give ``A`` to scan as a non sequence parameter and
 specify the number of steps ``k`` to iterate over our lambda expression.
 
-Scan returns a tuple containing our result (``result``) and a
-dictionary of updates (empty in this case). Note that the result
-is not a matrix, but a 3D tensor containing the value of ``A**k`` for
-each step. We want the last value (after ``k`` steps) so we compile
-a function to return just that. Note that there is a rewrite that
-at compile time will detect that you are using just the last value of the
-result and ensure that scan does not store all the intermediate values
-that are used. So do not worry if ``A`` and ``k`` are large.
+For a vector ``A``, ``result`` is a matrix with one row per step.
+The function uses only ``result[-1]``, so PyTensor can avoid storing the
+entire history. The updates dictionary is empty in this example.
 
 
 Iterating over the first dimension of a tensor: Calculating a polynomial
@@ -93,7 +219,7 @@ In addition to looping a fixed number of times, scan can iterate over
 the leading dimension of tensors (similar to Python's ``for x in a_list``).
 
 The tensor(s) to be looped over should be provided to scan using the
-``sequence`` keyword argument.
+``sequences`` keyword argument.
 
 Here's an example that builds a symbolic calculation of a polynomial
 from a list of its coefficients:
@@ -226,21 +352,14 @@ with all values set to zero except at the provided array indices.
     test_locations = numpy.asarray([[1, 1], [2, 3]], dtype=numpy.int32)
     test_values = numpy.asarray([42, 50], dtype=numpy.float32)
     test_output_model = numpy.zeros((5, 5), dtype=numpy.float32)
-    print(assign_values_at_positions(test_locations, test_values, test_output_model))
+    matrices = assign_values_at_positions(test_locations, test_values, test_output_model)
+    print(matrices.shape)
+    print(matrices[matrices != 0].tolist())
 
 .. testoutput::
 
-    [[[  0.   0.   0.   0.   0.]
-      [  0.  42.   0.   0.   0.]
-      [  0.   0.   0.   0.   0.]
-      [  0.   0.   0.   0.   0.]
-      [  0.   0.   0.   0.   0.]]
-
-     [[  0.   0.   0.   0.   0.]
-      [  0.   0.   0.   0.   0.]
-      [  0.   0.   0.  50.   0.]
-      [  0.   0.   0.   0.   0.]
-      [  0.   0.   0.   0.   0.]]]
+    (2, 5, 5)
+    [42.0, 50.0]
 
 This demonstrates that you can introduce new PyTensor variables into a scan function.
 
@@ -319,16 +438,13 @@ after each step of scan. If we write :
     c = updates[a] + 1
     f = pytensor.function([], [b, c], updates=updates)
 
-    print(b)
-    print(c)
-    print(a.get_value())
+    print([int(value) for value in f()])
+    print(int(a.get_value()))
 
 .. testoutput:: scan2
-   :hide:
 
-   Elemwise{add,no_inplace}.0
-   Elemwise{add,no_inplace}.0
-   1
+   [2, 12]
+   11
 
 We will see that because ``b`` does not use the updated version of
 ``a``, it will be 2, ``c`` will be 12, while ``a.value`` is ``11``.
@@ -361,13 +477,13 @@ updated:
 
     # OneStep, with explicit use of the shared variables (W, bvis, bhid)
     def OneStep(rng, vsample, W, bvis, bhid):
-        hmean = pt.sigmoid(pytensor.dot(vsample, W) + bhid)
+        hmean = pt.sigmoid(pt.dot(vsample, W) + bhid)
         next_rng, hsample = rng.binomial(n=1, p=hmean, size=hmean.shape)
-        vmean = pt.sigmoid(pytensor.dot(hsample, W.T) + bvis)
+        vmean = pt.sigmoid(pt.dot(hsample, W.T) + bvis)
         next_rng, vsample = next_rng.binomial(n=1, p=vmean, size=vsample.shape)
         return next_rng, vsample,
 
-    sample = pytensor.tensor.vector()
+    sample = pt.lvector()
 
     # The new scan, with the shared variables passed as non_sequences
     final_rng, values = pytensor.scan(
@@ -402,29 +518,29 @@ Using the original Gibbs sampling example, with ``strict=True`` added to the
 
     # Same OneStep as in original example, but without explicit non_sequences.
     def OneStep(rng, vsample) :
-        hmean = pt.sigmoid(pytensor.dot(vsample, W) + bhid)
+        hmean = pt.sigmoid(pt.dot(vsample, W) + bhid)
         next_rng, hsample = rng.binomial(n=1, p=hmean, size=hmean.shape)
-        vmean = pt.sigmoid(pytensor.dot(hsample, W.T) + bvis)
+        vmean = pt.sigmoid(pt.dot(hsample, W.T) + bvis)
         next_rng, vsample = next_rng.binomial(n=1, p=vmean, size=vsample.shape)
         return next_rng, vsample
 
-    # The new scan, adding strict=True to the original call.
-    final_rng, values, = pytensor.scan(
-        OneStep,
-        outputs_info=[rng, sample],
-        n_steps=10,
-        strict=True,
-        return_updates=False,
-    )
+    from pytensor.graph.utils import MissingInputError
+
+    try:
+        pytensor.scan(
+            OneStep,
+            outputs_info=[rng, sample],
+            n_steps=10,
+            strict=True,
+            return_updates=False,
+        )
+    except MissingInputError as error:
+        print(error)
 
 .. testoutput:: scan1
+    :options: +ELLIPSIS
 
-    Traceback (most recent call last):
-    ...
-    MissingInputError: An input of the graph, used to compute
-    DimShuffle{1,0}(<TensorType(float64, (?, ?))>), was not provided and
-    not given a value.Use the PyTensor flag exception_verbosity='high',for
-    more information on this error.
+    Inner graph implicitly depends on shared variable ...
 
 The error indicates that ``OneStep`` relies on variables that are not passed
 as arguments explicitly. Here is the correct version, with the shared
@@ -434,9 +550,9 @@ variables passed explicitly to ``OneStep`` and to scan:
 
     # OneStep, with explicit use of the shared variables (W, bvis, bhid)
     def OneStep(rng, vsample, W, bvis, bhid) :
-        hmean = pt.sigmoid(pytensor.dot(vsample, W) + bhid)
+        hmean = pt.sigmoid(pt.dot(vsample, W) + bhid)
         next_rng, hsample = rng.binomial(n=1, p=hmean, size=hmean.shape)
-        vmean = pt.sigmoid(pytensor.dot(hsample, W.T) + bvis)
+        vmean = pt.sigmoid(pt.dot(hsample, W.T) + bvis)
         next_rng, vsample = next_rng.binomial(n=1, p=vmean, size=vsample.shape)
         return next_rng, vsample
 
@@ -485,11 +601,11 @@ construct a function that computes one iteration step :
 
   def oneStep(u_tm4, u_t, x_tm3, x_tm1, y_tm1, W, W_in_1, W_in_2,  W_feedback, W_out):
 
-    x_t = pt.tanh(pytensor.dot(x_tm1, W) + \
-                 pytensor.dot(u_t,   W_in_1) + \
-                 pytensor.dot(u_tm4, W_in_2) + \
-                 pytensor.dot(y_tm1, W_feedback))
-    y_t = pytensor.dot(x_tm3, W_out)
+    x_t = pt.tanh(pt.dot(x_tm1, W) + \
+                 pt.dot(u_t,   W_in_1) + \
+                 pt.dot(u_tm4, W_in_2) + \
+                 pt.dot(y_tm1, W_feedback))
+    y_t = pt.dot(x_tm3, W_out)
 
     return [x_t, y_t]
 
@@ -547,13 +663,16 @@ Scan can also be used as a ``repeat-until`` block. In such a case scan
 will stop when either the maximal number of iteration is reached, or the
 provided condition evaluates to True.
 
-For an example, we will compute all powers of two smaller then some provided
-value ``max_value``.
+This example computes powers of two through the first value greater than
+``max_value``. The output includes the step that triggers the stop condition.
 
 .. testcode::
 
+    from pytensor.scan.utils import until
+
     def power_of_2(previous_power, max_value):
-        return previous_power*2, pytensor.scan.utils.until(previous_power*2 > max_value)
+        value = previous_power * 2
+        return value, until(value > max_value)
 
     max_value = pt.scalar()
     values, _ = pytensor.scan(power_of_2,
@@ -563,11 +682,11 @@ value ``max_value``.
 
     f = pytensor.function([max_value], values)
 
-    print(f(45))
+    print(f(45).tolist())
 
 .. testoutput::
 
-    [  2.   4.   8.  16.  32.  64.]
+    [2.0, 4.0, 8.0, 16.0, 32.0, 64.0]
 
 As you can see, in order to terminate on condition, the only thing required
 is that the inner function ``power_of_2`` to return also the condition
@@ -686,15 +805,14 @@ a single larger one and thus improves performance at the cost of a potentially
 higher memory usage.
 
 
-reference
-=========
+Legacy API reference
+====================
 
-.. automodule:: pytensor.scan
-
-.. autofunction:: pytensor.map
-.. autofunction:: pytensor.reduce
-.. autofunction:: pytensor.foldl
-.. autofunction:: pytensor.foldr
 .. autofunction:: pytensor.scan
-   :noindex:
+
+.. autofunction:: pytensor.scan.map
+.. autofunction:: pytensor.scan.reduce
+.. autofunction:: pytensor.scan.foldl
+.. autofunction:: pytensor.scan.foldr
+.. autofunction:: pytensor.scan.views.filter
 .. autofunction:: pytensor.scan.scan_checkpoints

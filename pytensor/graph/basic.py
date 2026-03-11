@@ -766,6 +766,7 @@ class Constant(AtomicVariable[_TypeType]):
         """Return a hashable object identifying this Constant by value.
 
         The returned object must satisfy:
+
         1. Hashable: ``hash(sig)`` must not raise.
         2. Self-equality: ``sig == sig`` must be ``True`` (not an array).
         3. Pickle-stable: ``pickle.loads(pickle.dumps(sig)) == sig``

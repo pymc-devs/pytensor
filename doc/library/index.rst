@@ -22,8 +22,8 @@ Modules
    graph/index
    gradient
    link/index
+   looping
    printing
-   scan
    sparse/index
    tensor/index
    typed_list
@@ -34,7 +34,7 @@ Modules
    :synopsis: PyTensor top-level import
 .. moduleauthor:: LISA
 
-There are also some top-level imports that you might find more convenient:
+The following sections list common entry points for building and compiling graphs.
 
 Graph
 =====
@@ -50,14 +50,18 @@ Graph
 Control flow
 ============
 
-.. autofunction:: pytensor.scan(...)
+.. function:: loop(...)
 
-   Alias for :func:`pytensor.scan.basic.scan`
+   Alias for :func:`pytensor.looping.loop`. See :ref:`tutloop` for a worked
+   example and :ref:`lib_looping` for the full guide.
+
+See :ref:`looping_migration` to update code that uses the
+:ref:`legacy scan interface <lib_scan>`.
 
 Convert to Variable
 ====================
 
-.. autofunction:: pytensor.as_symbolic(...)
+.. autofunction:: pytensor.basic.as_symbolic(...)
 
 Wrap JAX functions
 ==================
