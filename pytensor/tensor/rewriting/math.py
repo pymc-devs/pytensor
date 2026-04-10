@@ -120,6 +120,7 @@ from pytensor.tensor.subtensor import (
 from pytensor.tensor.type import (
     complex_dtypes,
     discrete_dtypes,
+    float_dtypes,
     uint_dtypes,
     values_eq_approx_remove_inf,
     values_eq_approx_remove_inf_nan,
@@ -3516,22 +3517,6 @@ def isclose(x, ref, rtol=0, atol=0, num_ulps=10):
     return np.allclose(x, ref, rtol=rtol, atol=atol)
 
 
-def _is_1(expr):
-    """
-
-    Returns
-    -------
-    bool
-        True iff expr is a constant close to 1.
-
-    """
-    try:
-        v = get_underlying_scalar_constant_value(expr)
-        return isclose(v, 1)
-    except NotScalarConstantError:
-        return False
-
-
 logsigm_to_softplus = PatternNodeRewriter(
     (log, (sigmoid, "x")),
     (neg, (softplus, (neg, "x"))),
@@ -3541,7 +3526,7 @@ logsigm_to_softplus = PatternNodeRewriter(
     get_nodes=get_clients_at_depth1,
 )
 log1msigm_to_softplus = PatternNodeRewriter(
-    (log, (sub, dict(pattern="y", constraint=_is_1), (sigmoid, "x"))),
+    (log, (sub, 1, (sigmoid, "x"))),
     (neg, (softplus, "x")),
     allow_multiple_clients=True,
     values_eq_approx=values_eq_approx_remove_inf,
@@ -3661,43 +3646,21 @@ def partition_num_or_denom(r, f):
 
 
 def is_neg(var):
-    """
-    Match a variable with the `-x` pattern.
-
-    Parameters
-    ----------
-    var
-        The Variable to analyze.
-
-    Returns
-    -------
-    object
-        `x` if `var` is of the form `-x`, or None otherwise.
-
-    """
-    var_node = var.owner
-    if not var_node:
+    """Match unary negation or multiplication by a tensor constant equal to -1."""
+    op = var.owner_op
+    if op == neg:
+        return var.owner.inputs[0]
+    if op != mul:
         return None
-    # First match against `neg`.
-    if var_node.op == neg:
-        return var_node.inputs[0]
-    # Then match against a multiplication by -1.
-    if var_node.op == mul and len(var_node.inputs) >= 2:
-        for idx, mul_input in enumerate(var_node.inputs):
-            try:
-                constant = get_underlying_scalar_constant_value(mul_input)
-                is_minus_1 = isclose(constant, -1)
-            except NotScalarConstantError:
-                is_minus_1 = False
-            if is_minus_1:
-                # Found a multiplication by -1.
-                if len(var_node.inputs) == 2:
-                    # Only return the other input.
-                    return var_node.inputs[1 - idx]
-                else:
-                    # Return the multiplication of all other inputs.
-                    return mul(*(var_node.inputs[0:idx] + var_node.inputs[idx + 1 :]))
-    # No match.
+
+    inputs = var.owner.inputs
+    if len(inputs) < 2:
+        return None
+    for idx, inp in enumerate(inputs):
+        if isinstance(inp, TensorConstant) and inp.unique_value == -1:
+            if len(inputs) == 2:
+                return inputs[1 - idx]
+            return mul(*inputs[:idx], *inputs[idx + 1 :])
     return None
 
 
@@ -4095,14 +4058,32 @@ def local_reciprocal_1_plus_exp(fgraph, node):
                     return [new_out]
 
 
-# 1 - sigmoid(x) -> sigmoid(-x)
+def _sigmoid_complement(fgraph, node, matches):
+    """Express the complement of a sigmoid as a sigmoid of the negated input.
+
+    Running this in canonicalize lets the multiplication canonizer cancel the
+    shared ``sigmoid(-x)`` factor in ``grad(log(1 - sigmoid(x)))``. This avoids
+    evaluating ``0 / 0`` when the factor underflows.
+
+    ``1 - sigmoid(x) -> sigmoid(-x)``
+
+    See :obj:`local_mul_canonizer` for factor cancellation and
+    :obj:`local_sigmoid_ratio` for ratios of complementary sigmoids.
+    """
+    p = node.inputs[1]
+    complement = sigmoid(-cast(matches["x"], p.dtype))
+    return broadcast_like_elemwise(complement, node, fgraph=fgraph, stack_trace=True)
+
+
 local_1msigmoid = PatternNodeRewriter(
-    (sub, dict(pattern="y", constraint=_is_1), (sigmoid, "x")),
-    (sigmoid, (neg, "x")),
+    (sub, 1, (sigmoid, "x")),
+    _sigmoid_complement,
+    allow_multiple_clients=True,
     tracks=[sigmoid],
     get_nodes=get_clients_at_depth1,
     name="local_1msigmoid",
 )
+register_canonicalize(local_1msigmoid)
 register_stabilize(local_1msigmoid)
 register_specialize(local_1msigmoid)
 
@@ -4177,7 +4158,6 @@ local_odds_sigmoid = PatternNodeRewriter(
     allow_multiple_clients=True,
     name="local_odds_sigmoid",
 )
-register_canonicalize(local_odds_sigmoid)
 register_stabilize(local_odds_sigmoid)
 register_specialize(local_odds_sigmoid)
 
@@ -4190,9 +4170,41 @@ local_inv_odds_sigmoid = PatternNodeRewriter(
     allow_multiple_clients=True,
     name="local_inv_odds_sigmoid",
 )
-register_canonicalize(local_inv_odds_sigmoid)
 register_stabilize(local_inv_odds_sigmoid)
 register_specialize(local_inv_odds_sigmoid)
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([sigmoid])
+def local_sigmoid_ratio(fgraph, node):
+    """Simplify ratios of sigmoids evaluated at opposite arguments.
+
+    The result is the exponential of the numerator's argument.
+
+    - ``sigmoid(x) / sigmoid(-x) -> exp(x)``
+    - ``sigmoid(-x) / sigmoid(x) -> exp(-x)``
+
+    See also :obj:`local_1msigmoid`, :obj:`local_odds_sigmoid`, and
+    :obj:`local_inv_odds_sigmoid`.
+    """
+    (x,) = node.inputs
+    if x.dtype not in float_dtypes:
+        return None
+
+    replacements = {}
+    for client, index in fgraph.clients[node.out]:
+        if index != 0 or client.op != true_div:
+            continue
+        denominator = client.inputs[1]
+        if denominator.owner_op != sigmoid:
+            continue
+        (y,) = denominator.owner.inputs
+        if x.dtype == y.dtype and (is_neg(x) is y or is_neg(y) is x):
+            replacements[client.out] = broadcast_like_elemwise(
+                exp(x), client, fgraph=fgraph, stack_trace=True
+            )
+    return replacements or None
 
 
 @register_canonicalize
