@@ -50,6 +50,7 @@ from pytensor.tensor.math import (
     Any,
     Dot,
     Max,
+    MaxAndMinCAReduce,
     Min,
     Prod,
     ProdWithoutZeros,
@@ -2262,24 +2263,25 @@ def local_careduce_join(fgraph, node):
 
     """
     [joined_out] = node.inputs
-    if not isinstance(joined_out.owner_op, Join):
+    joined_op = joined_out.owner_op
+    if not isinstance(joined_op, Join):
         return None
 
-    join_axis_tensor, *joined_inputs = joined_out.owner.inputs
-
+    joined_inputs = joined_out.owner.inputs
     if len(joined_inputs) < 2:
         return None
 
-    if not isinstance(join_axis_tensor, Constant):
-        return None
-
-    join_axis = int(join_axis_tensor.data)
-    if join_axis < 0:
-        join_axis += joined_out.type.ndim
+    join_axis = joined_op.axis
 
     reduce_op = node.op
     if reduce_op.axis is not None and join_axis not in reduce_op.axis:
         return None
+
+    if isinstance(reduce_op, MaxAndMinCAReduce):
+        # Max/Min have no identity without `initial`, so reducing a join part
+        # of size 0 would raise; give the reduction its scalar identity and
+        # let the idempotent combine absorb it.
+        reduce_op = reduce_op.clone(initial=True)
 
     reduced = [reduce_op(inp) for inp in joined_inputs]
     scalar_op = reduce_op.scalar_op
