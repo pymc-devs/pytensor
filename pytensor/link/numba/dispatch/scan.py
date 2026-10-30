@@ -20,31 +20,6 @@ from pytensor.tensor.rewriting.scalarize import ScalarizedScan
 from pytensor.tensor.type import TensorType
 
 
-def idx_to_str(
-    array_name: str,
-    offset: int,
-    size: str | None = None,
-    idx_symbol: str = "i",
-    allow_scalar=False,
-) -> str:
-    assert offset >= 0
-    if offset > 0:
-        indices = f"{idx_symbol} + {offset}"
-    else:
-        indices = idx_symbol
-
-    if size:
-        # TODO FIXME: The `Scan` `Op` should tell us which outputs are computed
-        # in this way.  We shouldn't have to waste run-time efforts in order to
-        # compensate for this poor `Op`/rewrite design and implementation.
-        indices = f"({indices}) % {size}"
-
-    if allow_scalar:
-        return f"{array_name}[{indices}]"
-    else:
-        return f"np.asarray({array_name}[{indices}])"
-
-
 @overload(range)
 def array0d_range(x):
     if isinstance(x, types.Array) and x.ndim == 0:
@@ -134,6 +109,22 @@ def numba_funcify_Scan(op: Scan, node, scalar_fgraph=None, **kwargs):
     # untraced-sit-sot-inputs + non-sequences.
     inner_in_exprs: list[str] = []
     scalar_input_stmts: list[str] = []
+    indexed_buffers: dict[str, set[int]] = {}
+
+    def idx_to_str(
+        array_name: str,
+        offset: int,
+        size: str | None = None,
+        allow_scalar=False,
+    ) -> str:
+        assert offset >= 0
+        if size is None:
+            index = f"i + {offset}" if offset else "i"
+        else:
+            indexed_buffers.setdefault(size, set()).add(offset)
+            index = f"{size}_index_{offset}"
+        expr = f"{array_name}[{index}]"
+        return expr if allow_scalar else f"np.asarray({expr})"
 
     def add_inner_in_expr(
         outer_in_name: str,
@@ -397,8 +388,6 @@ def numba_funcify_Scan(op: Scan, node, scalar_fgraph=None, **kwargs):
 
     assert len(inner_in_exprs) == len(inner_fgraph.inputs)
 
-    # Break inputs in new lines, just for readability of the source code
-    inner_in_args = f",\n{' ' * 12}".join(inner_in_exprs)
     inner_outputs = create_tuple_string(inner_output_names)
     if op.info.as_while:
         inner_out_to_outer_in_stmts.append("cond")
@@ -414,6 +403,38 @@ def numba_funcify_Scan(op: Scan, node, scalar_fgraph=None, **kwargs):
         for s, d in zip(inner_out_to_outer_in_stmts, inner_output_names, strict=True)
     )
 
+    def loop_source(index_stmts, in_exprs=inner_in_exprs):
+        inner_in_args = f",\n{' ' * 12}".join(in_exprs)
+        return f"""\
+    i = 0
+    cond = False
+    while i < n_steps and not cond:
+{indent(index_stmts, " " * 8)}
+        {inner_outputs} = scan_inner_func(
+            {inner_in_args}
+        )
+{indent(inner_out_post_processing_block, " " * 8)}
+{indent(inner_out_to_outer_out_stmts, " " * 8)}
+        i += 1
+"""
+
+    if indexed_buffers:
+        conditions = []
+        indices = []
+        for size, offsets in indexed_buffers.items():
+            conditions.append(f"n_steps <= {size} - {max(offsets)}")
+            indices.extend(
+                f"{size}_index_{offset} = i + {offset} if no_wrap else (i + {offset}) % {size}"
+                for offset in sorted(offsets)
+            )
+        # A single loop-invariant check lets LLVM generate a separate loop
+        # without modulo operations when every buffer fits the full history.
+        loop_block = f"    no_wrap = {' and '.join(conditions)}\n" + loop_source(
+            "\n".join(indices)
+        )
+    else:
+        loop_block = loop_source("")
+
     scalar_input_block = "\n".join(scalar_input_stmts)
     scan_op_src = f"""
 def scan({", ".join(outer_in_names)}):
@@ -422,15 +443,7 @@ def scan({", ".join(outer_in_names)}):
 {indent(scalar_input_block, " " * 4)}
     n_steps = n_steps[()]
 
-    i = 0
-    cond = False
-    while i < n_steps and not cond:
-        {inner_outputs} = scan_inner_func(
-            {inner_in_args}
-        )
-{indent(inner_out_post_processing_block, " " * 8)}
-{indent(inner_out_to_outer_out_stmts, " " * 8)}
-        i += 1
+{loop_block}
 
 {indent(output_storage_post_processing_block, " " * 4)}
 
