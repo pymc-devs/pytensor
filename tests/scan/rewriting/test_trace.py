@@ -31,7 +31,7 @@ from tests.scan.test_basic import asarrayX
 _mode = (
     get_default_mode()
     .including("scan_save_mem", "scan_remove_unused")
-    .excluding("scan_pushout")
+    .excluding("scan_pushout", "scalarize")
 )
 
 
@@ -449,7 +449,9 @@ class TestReduceTrace:
         y = ys[-1]
 
         f = pytensor.function(
-            [n_steps, x0], y, mode=get_default_mode().including("scan")
+            [n_steps, x0],
+            y,
+            mode=get_default_mode().including("scan").excluding("scalarize"),
         )
 
         np.testing.assert_equal(f(n_steps=1000, x0=[1, 1]), 55)
@@ -478,7 +480,9 @@ class TestReduceTrace:
         )
         y = ys[-1]
 
-        f = pytensor.function([xs], y, mode=get_default_mode().including("scan"))
+        f = pytensor.function(
+            [xs], y, mode=get_default_mode().including("scan").excluding("scalarize")
+        )
         np.testing.assert_equal(f(xs=np.arange(100, dtype=config.floatX)), 10)
         np.testing.assert_equal(f(xs=[0]), 1)
         with pytest.raises(IndexError):
@@ -507,7 +511,9 @@ class TestReduceTrace:
         z = zs[-1]
 
         f = pytensor.function(
-            [x0, seq, n_steps], [y, z], mode=get_default_mode().including("scan")
+            [x0, seq, n_steps],
+            [y, z],
+            mode=get_default_mode().including("scan").excluding("scalarize"),
         )
         test_seq = np.zeros(200, dtype=config.floatX)
         np.testing.assert_allclose(f(x0=0, seq=test_seq, n_steps=200), 100)

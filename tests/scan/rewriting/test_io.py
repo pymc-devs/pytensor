@@ -29,7 +29,7 @@ class TestScanInputAndOutputCleanup:
     ``scan_merge_duplicate_inputs``.
     """
 
-    mode = get_default_mode().including("scan")
+    mode = get_default_mode().including("scan").excluding("scalarize")
 
     def test_non_seqs(self):
         """Duplicate + unused non-sequences are collapsed / dropped."""

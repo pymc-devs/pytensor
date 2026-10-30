@@ -20,7 +20,11 @@ from tests.scan.test_basic import asarrayX
 
 
 class TestScanInplaceOptimizer:
-    mode = get_default_mode().including("scan_make_inplace", "inplace")
+    mode = (
+        get_default_mode()
+        .including("scan_make_inplace", "inplace")
+        .excluding("scalarize")
+    )
 
     def test_no_inplace(self):
         """Make sure the rewrite doesn't make unnecessary replacements."""
@@ -214,7 +218,12 @@ class TestScanInplaceOptimizer:
             return_updates=False,
         )
 
-        f = function([], xs[-1], updates={rng: final_rng})
+        f = function(
+            [],
+            xs[-1],
+            updates={rng: final_rng},
+            mode=get_default_mode().excluding("scalarize"),
+        )
         [scan_node] = [n for n in f.maker.fgraph.toposort() if isinstance(n.op, Scan)]
         op = scan_node.op
 

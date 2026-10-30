@@ -5,7 +5,9 @@ import pytensor
 import pytensor.tensor as pt
 from pytensor import In
 from pytensor import scalar as ps
+from pytensor.compile.mode import Mode
 from pytensor.graph.fg import FunctionGraph
+from pytensor.scan.op import Scan, ScanInfo
 from pytensor.tensor.basic import scalar_from_tensor, tensor_from_scalar
 from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 from pytensor.tensor.rewriting.scalarize import (
@@ -14,6 +16,7 @@ from pytensor.tensor.rewriting.scalarize import (
     ScalarizedElemwise,
     ScalarizedIncSubtensor,
     ScalarizedJoin,
+    ScalarizedScan,
     ScalarizeRewriter,
     ScalarSubtensor,
 )
@@ -418,6 +421,117 @@ def test_scalarized_join():
         custom_rewrite=ScalarizeRewriter(),
     )
     result.assert_graph(output)
+
+
+@pytest.mark.parametrize("return_all", [False, True])
+def test_scalarized_scan(return_all):
+    initial = pt.dscalar("initial")
+    coefficient = pt.dscalar("coefficient")
+    sequence = pt.dvector("sequence")
+    steps = pt.lscalar("steps")
+    history = pytensor.scan(
+        lambda x, previous, a: pt.tanh(a * previous + x),
+        sequences=[sequence],
+        outputs_info=[initial],
+        non_sequences=[coefficient],
+        n_steps=steps,
+        return_updates=False,
+    )
+    output = history if return_all else history[-1]
+    outputs = [output, *pytensor.grad(output.sum(), [initial, coefficient])]
+
+    inputs = [initial, coefficient, sequence, steps]
+    fn = pytensor.function(inputs, outputs, mode="NUMBA")
+    reference = pytensor.function(
+        inputs, outputs, mode=Mode(linker="py", optimizer="fast_compile")
+    )
+
+    scans = [
+        n for n in fn.maker.fgraph.toposort() if isinstance(n.op, Scan | ScalarizedScan)
+    ]
+    assert scans
+    for node in scans:
+        op = node.op
+        assert isinstance(op, ScalarizedScan)
+        inner = op.scalar_fgraph
+        assert all(
+            isinstance(var.type, ps.ScalarType)
+            for var in (*inner.inputs, *inner.outputs)
+        )
+
+    values = (0.2, 0.7, np.linspace(-0.1, 0.1, 5))
+    for n in (3, 5):
+        for actual, expected in zip(fn(*values, n), reference(*values, n), strict=True):
+            np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_scalarized_scan_mixed_inputs():
+    # Scalarize the sequence value and the indexed read in the same pass.
+    sequence, initial = pt.dvectors("sequence", "initial")
+    history = pytensor.scan(
+        lambda value, previous: value + previous + previous[0],
+        sequences=sequence,
+        outputs_info=initial,
+        return_updates=False,
+    )
+    fn = pytensor.function([sequence, initial], history, mode="NUMBA")
+
+    [node] = [
+        n for n in fn.maker.fgraph.apply_nodes if isinstance(n.op, ScalarizedScan)
+    ]
+    inner = node.op.scalar_fgraph
+    [add] = [n for n in inner.apply_nodes if isinstance(n.op, ScalarizedElemwise)]
+    assert sum(isinstance(inp.type, ps.ScalarType) for inp in add.inputs) == 2
+    np.testing.assert_array_equal(fn([1, 2], [3, 4]), [[7, 8], [16, 17]])
+
+
+def test_scalarized_scan_untraced_carry():
+    initial = pt.fmatrix(shape=(1, 1))
+    vector = pt.dvector()
+    steps = pt.lscalar()
+    op = Scan(
+        [initial, vector],
+        [initial + 1, vector + 1],
+        ScanInfo(0, (), (), (), (), 0, 2, 0, False),
+    )
+    outputs = op(steps, initial, vector, return_list=True)
+    fn = pytensor.function([steps, initial, vector], outputs, mode="NUMBA")
+
+    [node] = [
+        n for n in fn.maker.fgraph.apply_nodes if isinstance(n.op, ScalarizedScan)
+    ]
+    assert isinstance(node.outputs[0].type, ps.ScalarType)
+    assert node.op.view_map == {1: [2]}
+    assert 0 not in node.op.destroy_map
+
+    x = np.array([[0.5]], dtype="float32")
+    y = np.arange(3.0)
+    for n in (0, 4):
+        a, b = fn(n, x, y)
+        np.testing.assert_array_equal(a, np.full_like(x, 0.5 + n), strict=True)
+        np.testing.assert_array_equal(b, y + n)
+        assert not np.shares_memory(a, x)
+        assert not np.shares_memory(b, y)
+
+
+def test_scalarized_scan_singleton_sequence():
+    sequence = pt.tensor(dtype="float64", shape=(None, 1))
+    initial = pt.dvector(shape=(1,))
+    history = pytensor.scan(
+        lambda value, previous: value + previous,
+        sequences=sequence,
+        outputs_info=initial,
+        return_updates=False,
+    )
+    fn = pytensor.function([sequence, initial], history[-1] * 2, mode="NUMBA")
+
+    graph = fn.maker.fgraph
+    [node] = [n for n in graph.apply_nodes if isinstance(n.op, ScalarizedScan)]
+    [(client, _)] = graph.clients[node.outputs[0]]
+    assert isinstance(client.op, ps.Mul)
+
+    values = np.arange(5.0)[:, None]
+    np.testing.assert_array_equal(fn(values, [1.0]), [22.0])
 
 
 def test_scalarized_graph():

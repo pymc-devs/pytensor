@@ -11,9 +11,11 @@ from pytensor.compile.rewriting import rewrite_inner_graph
 from pytensor.graph.rewriting.basic import (
     EquilibriumGraphRewriter,
     dfs_rewriter,
+    get_active_mode,
     graph_rewriter,
 )
 from pytensor.graph.rewriting.db import EquilibriumDB, SequenceDB
+from pytensor.link.numba.linker import NumbaLinker
 from pytensor.scan.op import Scan
 from pytensor.scan.rewriting.constant_folding import scan_constant_folding
 from pytensor.scan.rewriting.inner_graph import rewrite_scan_inner_graph
@@ -270,8 +272,14 @@ scan_eqopt2.register(
 # backend-specific ``Blockwise``.
 @graph_rewriter
 def scan_inner_graph(fgraph):
+    # Scalarize once the step inputs and outputs are exposed as scalars.
+    # An earlier pass can hide Ops inside partially scalarized wrappers.
+    numba = isinstance(get_active_mode(fgraph).linker, NumbaLinker)
     rewrite_inner_graph(
-        fgraph, lambda op: isinstance(op, Scan), rewrite_scan_inner_graph
+        fgraph,
+        lambda op: isinstance(op, Scan),
+        rewrite_scan_inner_graph,
+        exclude_for_direct=("scalarize",) if numba else (),
     )
 
 

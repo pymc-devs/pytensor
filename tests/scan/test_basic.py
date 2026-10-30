@@ -368,7 +368,12 @@ class TestScan:
         n_steps = iscalar("nsteps")
         output = scan(f_pow2, [], state, [], n_steps=n_steps, return_updates=False)
 
-        f = function([state, n_steps], output, allow_input_downcast=True)
+        f = function(
+            [state, n_steps],
+            output,
+            allow_input_downcast=True,
+            mode=get_default_mode().excluding("scalarize"),
+        )
 
         scan_node = [
             node for node in f.maker.fgraph.toposort() if isinstance(node.op, Scan)
@@ -848,7 +853,9 @@ class TestScan:
 
         # Compilation optimizes both inner graphs to the identity; the ops must then
         # be equal *and* hash equal.
-        fn = function([x0], [xs, ys], mode=get_default_mode().excluding("scan"))
+        fn = function(
+            [x0], [xs, ys], mode=get_default_mode().excluding("scan", "scalarize")
+        )
         op1, op2 = (
             node.op for node in fn.maker.fgraph.apply_nodes if isinstance(node.op, Scan)
         )
@@ -1105,7 +1112,9 @@ class TestScan:
             return_updates=False,
         )
 
-        f = function([x], [o1.shape[0], o2.shape[0]], mode=mode_with_opt)
+        f = function(
+            [x], [o1.shape[0], o2.shape[0]], mode=mode_with_opt.excluding("scalarize")
+        )
 
         vx = np.ones((30,), dtype=config.floatX)
         o1, o2 = f(vx)
@@ -3492,7 +3501,9 @@ class TestExamples:
         )
 
         f = function([x], [o1, o2], mode=mode_with_opt)
-        f_shape = function([x], [o1.shape[0], o2.shape[0]], mode=mode_with_opt)
+        f_shape = function(
+            [x], [o1.shape[0], o2.shape[0]], mode=mode_with_opt.excluding("scalarize")
+        )
 
         vx = np.ones((10,), dtype=config.floatX)
 
@@ -3534,7 +3545,11 @@ class TestExamples:
         )
         go1 = grad(o1.mean(), wrt=x)
         f = function(
-            [x], go1, updates=updates, allow_input_downcast=True, mode=mode_with_opt
+            [x],
+            go1,
+            updates=updates,
+            allow_input_downcast=True,
+            mode=mode_with_opt.excluding("scalarize"),
         )
         assert np.allclose(f([1, 2, 3]), 2.0 / 3)
 
@@ -3611,7 +3626,11 @@ class TestExamples:
             return_updates=False,
         )
 
-        f = function([seq, sitsot_init, mitsot_init], out[2].shape)
+        f = function(
+            [seq, sitsot_init, mitsot_init],
+            out[2].shape,
+            mode=get_default_mode().excluding("scalarize"),
+        )
         assert not any(isinstance(x.op, Scan) for x in f.maker.fgraph.toposort())
 
     def test_multiple_inputs_multiple_outputs(self):
@@ -4186,7 +4205,11 @@ class ScanCompatibilityTests:
 
         # This fails if Scan's infer_shape() is unable to remove the Scan
         # node from the graph.
-        f_infershape = function([seq, init], out_seq_tm4[1].shape)
+        f_infershape = function(
+            [seq, init],
+            out_seq_tm4[1].shape,
+            mode=get_default_mode().excluding("scalarize"),
+        )
         scan_nodes_infershape = scan_nodes_from_fct(f_infershape)
         assert len(scan_nodes_infershape) == 0
 

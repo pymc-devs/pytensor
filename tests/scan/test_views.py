@@ -66,7 +66,7 @@ def test_reduce_memory_consumption():
         return_updates=False,
     )
     mode = get_mode("FAST_RUN")
-    mode = mode.excluding("inplace")
+    mode = mode.excluding("inplace", "scalarize")
     f1 = function([], o, mode=mode)
     _, outputs = clone_optimized_graph(f1)
 
@@ -111,7 +111,7 @@ def test_foldl_memory_consumption(return_updates):
         o = o_raw
 
     mode = get_mode("FAST_RUN")
-    mode = mode.excluding("inplace")
+    mode = mode.excluding("inplace", "scalarize")
     f0 = function([], o, mode=mode)
     _, outputs = clone_optimized_graph(f0)
 
@@ -152,7 +152,7 @@ def test_foldr_memory_consumption(return_updates):
         o = o_raw
 
     mode = get_mode("FAST_RUN")
-    mode = mode.excluding("inplace")
+    mode = mode.excluding("inplace", "scalarize")
     f1 = function([], o, mode=mode)
     _, outputs = clone_optimized_graph(f1)
 

@@ -218,7 +218,8 @@ def test_scan_tap_output():
     compare_numba_and_py([a_pt, b_pt, c_pt], scan_res, test_input_vals)
 
 
-def test_scan_while():
+@pytest.mark.parametrize("scalarize", [False, True])
+def test_scan_while(scalarize):
     def power_of_2(previous_power, max_value):
         return previous_power * 2, until(previous_power * 2 > max_value)
 
@@ -234,7 +235,10 @@ def test_scan_while():
     test_input_vals = [
         np.array(45).astype(config.floatX),
     ]
-    compare_numba_and_py([max_value], [values], test_input_vals)
+    mode = get_mode("NUMBA")
+    if not scalarize:
+        mode = mode.excluding("scalarize")
+    compare_numba_and_py([max_value], [values], test_input_vals, numba_mode=mode)
 
 
 def test_scan_multiple_none_output():
@@ -311,7 +315,9 @@ def test_inner_graph_optimized():
     )
 
     # Disable scan pushout, in which case the whole scan is replaced by an Elemwise
-    f = function([xs], seq, mode=get_mode("NUMBA").excluding("scan_pushout"))
+    f = function(
+        [xs], seq, mode=get_mode("NUMBA").excluding("scan_pushout", "scalarize")
+    )
     (scan_node,) = (
         node for node in f.maker.fgraph.apply_nodes if isinstance(node.op, Scan)
     )
@@ -360,7 +366,7 @@ def test_inplace_taps(n_steps_constant):
         [n_steps] * (not n_steps_constant) + [a, x0, y0, z0],
         [zs[-1], xs[-1], ws[-1], ys[-1]],
         [10] * (not n_steps_constant) + [np.pi, np.e, [1, np.euler_gamma], [0, 1, 2]],
-        numba_mode="NUMBA",
+        numba_mode=get_mode("NUMBA").excluding("scalarize"),
         eval_obj_mode=False,
     )
     [scan_op] = [
@@ -430,7 +436,11 @@ def test_mitmot_inplace():
         rng.standard_normal((k, k)),
     ]
     numba_fn, _ = compare_numba_and_py(
-        [seq, init, W], g, test_vals, numba_mode="NUMBA", eval_obj_mode=False
+        [seq, init, W],
+        g,
+        test_vals,
+        numba_mode=get_mode("NUMBA").excluding("scalarize"),
+        eval_obj_mode=False,
     )
 
     mitmot_scan_ops = [
@@ -485,7 +495,7 @@ class TestScanSITSOTBuffer:
             [x0],
             [xs_kept],
             test_inputs=[x_test],
-            numba_mode="NUMBA",  # Default doesn't include optimizations
+            numba_mode=get_mode("NUMBA").excluding("scalarize"),
             eval_obj_mode=False,
         )
         [scan_node] = [
@@ -539,7 +549,7 @@ class TestScanMITSOTBuffer:
             [init_x] if constant_n_steps else [init_x, n_steps],
             [output[-1]],
             test_vals,
-            numba_mode="NUMBA",
+            numba_mode=get_mode("NUMBA").excluding("scalarize"),
             eval_obj_mode=False,
         )
 

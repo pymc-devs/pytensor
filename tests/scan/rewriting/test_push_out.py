@@ -24,11 +24,11 @@ from pytensor.tensor.type import (
 from tests import unittest_tools as utt
 
 
-mode = pytensor.compile.mode.get_mode(config.mode)
+mode = pytensor.compile.mode.get_mode(config.mode).excluding("scalarize")
 
 
 class TestPushOutDot:
-    mode = get_default_mode().including("scan")
+    mode = get_default_mode().including("scan").excluding("scalarize")
 
     def test_pushout_all(self):
         W1 = matrix("W1")
@@ -329,7 +329,7 @@ class TestPushOutNonSeqScan:
         nit_sot_size = pt.lscalar("nit_sot_size")
         out = scan_op(n_steps, seq[:n_steps], nit_sot_size)
 
-        f = function([seq, n_steps, nit_sot_size], out)
+        f = function([seq, n_steps, nit_sot_size], out, mode=mode)
 
         has_scan = any(isinstance(node.op, Scan) for node in f.maker.fgraph.apply_nodes)
         if config.mode == "FAST_COMPILE":
@@ -543,7 +543,7 @@ class TestPushOutAddScan:
         #  They will do `s[-1]` which the rewrite fails to identify since it explicitly looks for a `scan_out[-1]`
         #  instead of `scan_out[1:][-1]` that the user would define by writing `s[-1]`
         #  It however, tests the only case the rewrite supports now
-        f = function([A, B], S.owner.inputs[0][-1])
+        f = function([A, B], S.owner.inputs[0][-1], mode=mode)
         has_scan = any(isinstance(node.op, Scan) for node in f.maker.fgraph.apply_nodes)
         # Rewrite is only triggered in fast_run mode
         assert has_scan if (config.mode == "FAST_COMPILE") else (not has_scan)

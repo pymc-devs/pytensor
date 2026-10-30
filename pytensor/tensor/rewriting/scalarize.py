@@ -1,10 +1,14 @@
 """Expose native scalar values for Numba graph compilation."""
 
 from pytensor.compile.builders import FinalizedOpFromGraph
+from pytensor.compile.ops import DeepCopyOp, ViewOp
 from pytensor.graph.basic import Constant
+from pytensor.graph.destroyhandler import DestroyHandler
+from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import GraphRewriter, copy_stack_trace, dfs_rewriter
 from pytensor.graph.utils import InconsistencyError
 from pytensor.scalar.basic import ScalarType
+from pytensor.scan.op import Scan
 from pytensor.tensor.basic import (
     Alloc,
     AllocEmpty,
@@ -28,6 +32,7 @@ from pytensor.tensor.rewriting.fused_elemwise import (
 )
 from pytensor.tensor.rewriting.subtensor import local_subtensor_merge_integer
 from pytensor.tensor.subtensor import IncSubtensor, Subtensor
+from pytensor.tensor.type import TensorType
 
 
 class ScalarCAReduce(FinalizedOpFromGraph):
@@ -85,6 +90,45 @@ class ScalarizedElemwise(FinalizedOpFromGraph):
         return f"Scalarized{node.op}"
 
 
+class ScalarizedScan(FinalizedOpFromGraph):
+    """A Scan with a separate native scalar step graph for Numba."""
+
+    def __init__(self, node, scalar_fgraph):
+        scan = node.op
+        inputs = [inp.type() for inp in node.inputs]
+        outputs = scan(*inputs, return_list=True)
+        destroy_map = scan.destroy_map.copy()
+        view_map = scan.view_map.copy()
+        # Only untraced carries leave the loop without a history buffer.
+        # A scalar cannot alias its initial value, even when n_steps is zero.
+        for (i, out), step_out in zip(
+            scan.outer_untraced_sit_sot_outs(outputs, with_idx=True),
+            scan.inner_untraced_sit_sot_outs(scalar_fgraph.outputs),
+            strict=True,
+        ):
+            if isinstance(step_out.type, ScalarType) and isinstance(
+                out.type, TensorType
+            ):
+                outputs[i] = scalar_from_tensor(out.squeeze())
+                destroy_map.pop(i, None)
+                view_map.pop(i, None)
+
+        super().__init__(inputs, outputs, destroy_map=destroy_map, view_map=view_map)
+        self.scalar_fgraph = scalar_fgraph
+
+    @property
+    def scan_node(self):
+        [node] = [n for n in self.fgraph.apply_nodes if isinstance(n.op, Scan)]
+        return node
+
+    @property
+    def scan(self):
+        return self.scan_node.op
+
+    def __str__(self):
+        return f"Scalarized{self.scan}"
+
+
 class ScalarizeRewriter(GraphRewriter):
     """Pass scalar values between Ops without allocating intermediate size-1 arrays.
 
@@ -109,6 +153,11 @@ class ScalarizeRewriter(GraphRewriter):
     )
 
     def apply(self, fgraph):
+        self.scalarize(fgraph)
+
+    def scalarize(self, fgraph) -> bool:
+        """Return whether any scalar replacement was accepted."""
+        changed = False
         for node in fgraph.toposort():
             if node not in fgraph.apply_nodes:
                 continue
@@ -132,6 +181,8 @@ class ScalarizeRewriter(GraphRewriter):
                 isinstance(op, Join) and op.axis == 0 and node.outputs[0].ndim == 1
             ):
                 outputs = self.scalarize_join(node)
+            elif isinstance(op, Scan):
+                outputs = self.scalarize_scan(node)
             elif isinstance(op, ScalarFromTensor):
                 scalar = self.scalar_behind(node.inputs[0])
                 if scalar is not None:
@@ -145,6 +196,8 @@ class ScalarizeRewriter(GraphRewriter):
                 fgraph.replace_all_validate(replacements, reason="scalarize")
             except InconsistencyError:
                 continue
+            changed = True
+        return changed
 
     @staticmethod
     def scalar_behind(var):
@@ -381,6 +434,58 @@ class ScalarizeRewriter(GraphRewriter):
             allocation_inputs.append(tensor_from_scalar(inner))
         scalarized = ScalarizedAlloc(inner_inputs, [node.op(*allocation_inputs)])
         return [scalarized(*outer_inputs)]
+
+    def scalarize_scan(self, node):
+        """Scalarize the step graph with singleton inputs and outputs exposed."""
+        scan = node.op
+        fgraph = scan.fgraph
+
+        def is_scalar_tensor(var):
+            return isinstance(var.type, TensorType) and all(var.type.broadcastable)
+
+        scalar_inputs = list(map(is_scalar_tensor, fgraph.inputs))
+        scalar_outputs = list(map(is_scalar_tensor, fgraph.outputs))
+        # A carry must use the same representation before and after each step.
+        for (i, inp), (j, out) in zip(
+            scan.inner_untraced_sit_sot(scalar_inputs, with_idx=True),
+            scan.inner_untraced_sit_sot_outs(scalar_outputs, with_idx=True),
+            strict=True,
+        ):
+            scalar_inputs[i] = scalar_outputs[j] = inp and out
+
+        inputs = []
+        tensor_inputs = []
+        for inp, as_scalar in zip(fgraph.inputs, scalar_inputs, strict=True):
+            if as_scalar:
+                scalar = ScalarType(inp.dtype)()
+                inputs.append(scalar)
+                tensor_inputs.append(atleast_Nd(tensor_from_scalar(scalar), n=inp.ndim))
+            else:
+                tensor = inp.type()
+                inputs.append(tensor)
+                tensor_inputs.append(tensor)
+
+        outputs = fgraph.bind(tensor_inputs)
+        for i, out in enumerate(outputs):
+            if scalar_outputs[i]:
+                # Native scalars cannot alias buffers, so drop boundary copies and views.
+                while isinstance(out.owner_op, DeepCopyOp | ViewOp):
+                    out = out.owner.inputs[0]
+                outputs[i] = scalar_from_tensor(out.squeeze())
+
+        inner = FunctionGraph(inputs, outputs, clone=False, features=[DestroyHandler()])
+        # Keep the original Scan if all we did was add conversions at the step boundaries.
+        if not self.scalarize(inner):
+            return None
+        dfs_rewriter(
+            local_scalar_tensor_scalar, local_tensor_scalar_tensor, ignore_newtrees=True
+        ).rewrite(inner)
+        # A regular Scan can use the rewritten graph when only intermediates became scalars.
+        if not (any(scalar_inputs) or any(scalar_outputs)):
+            return scan.clone_with_inner_graph(inner)(*node.inputs, return_list=True)
+        scalarized = ScalarizedScan(node, inner.freeze())
+        outputs = scalarized(*node.inputs, return_list=True)
+        return ScalarizeRewriter.tensor_outputs(node.outputs, outputs)
 
     @staticmethod
     def tensor_outputs(original_outputs, scalars):

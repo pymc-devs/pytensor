@@ -470,7 +470,7 @@ def test_lu_decomposition_reused_blockwise(assume_a, counter, transposed):
 )
 def test_lu_decomposition_reused_scan(assume_a, counter, transposed):
     rewrite_name = scan_split_non_sequence_decomposition_and_solve.__name__
-    mode = get_default_mode()
+    mode = get_default_mode().excluding("scalarize")
 
     A = tensor("A", shape=(3, 3))
     x0 = tensor("b", shape=(3, 4))
