@@ -449,7 +449,6 @@ def test_scalarized_scan(return_all):
     scans = [
         n for n in fn.maker.fgraph.toposort() if isinstance(n.op, Scan | ScalarizedScan)
     ]
-    assert scans
     for node in scans:
         op = node.op
         assert isinstance(op, ScalarizedScan)
@@ -458,6 +457,7 @@ def test_scalarized_scan(return_all):
             isinstance(var.type, ps.ScalarType)
             for var in (*inner.inputs, *inner.outputs)
         )
+    assert any(node.op.reversed_sequences for node in scans)
 
     values = (0.2, 0.7, np.linspace(-0.1, 0.1, 5))
     for n in (3, 5):

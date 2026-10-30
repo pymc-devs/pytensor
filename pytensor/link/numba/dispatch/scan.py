@@ -31,8 +31,35 @@ def array0d_range(x):
 
 
 @register_funcify_and_cache_key(Scan)
-def numba_funcify_Scan(op: Scan, node, scalar_fgraph=None, **kwargs):
-    """Generate a Numba implementation of a `Scan` loop."""
+def numba_funcify_Scan(
+    op: Scan, node, scalar_fgraph=None, reversed_sequences=(), **kwargs
+):
+    """Generate a Numba implementation of a `Scan` loop.
+
+    ``ScalarizedScan`` passes the indices of symbolically reversed 1D sequences
+    in ``reversed_sequences``. These are common in gradients. A slice like
+    ``b[::-1]`` can have a strided base, so we check the actual byte stride
+    of each hinted sequence once before entering the loop.
+
+    Examples
+    --------
+    For ``sequences=[a, b[::-1]]`` with a float64 vector ``b``, the generated
+    code looks like this, with ``b_rev`` denoting the reversed view.
+
+    .. code-block:: python
+
+        if b_rev.strides[0] == -8:
+            while i < n_steps:
+                (state,) = scan_inner_func(a[i], b_rev[i], state)
+                i += 1
+        else:
+            while i < n_steps:
+                (state,) = scan_inner_func(a[i], b_rev[i], state)
+                i += 1
+
+    The loop bodies are identical. The stride check lets LLVM specialize
+    the first loop for contiguous reads in reverse order.
+    """
     # Outer untraced_sit_sot outputs whose inner input the baked step fn destroys;
     # when not owned, the codegen copies the outer input on the first iteration.
     destroyed_roots = {
@@ -403,9 +430,23 @@ def numba_funcify_Scan(op: Scan, node, scalar_fgraph=None, **kwargs):
         for s, d in zip(inner_out_to_outer_in_stmts, inner_output_names, strict=True)
     )
 
-    def loop_source(index_stmts, in_exprs=inner_in_exprs):
-        inner_in_args = f",\n{' ' * 12}".join(in_exprs)
-        return f"""\
+    no_wrap = ""
+    indices = []
+    if indexed_buffers:
+        conditions = []
+        for size, offsets in indexed_buffers.items():
+            conditions.append(f"n_steps <= {size} - {max(offsets)}")
+            indices.extend(
+                f"{size}_index_{offset} = i + {offset} if no_wrap else (i + {offset}) % {size}"
+                for offset in sorted(offsets)
+            )
+        # A single loop-invariant check lets LLVM generate a separate loop
+        # without modulo operations when every buffer fits the full history.
+        no_wrap = f"    no_wrap = {' and '.join(conditions)}"
+
+    index_stmts = "\n".join(indices)
+    inner_in_args = f",\n{' ' * 12}".join(inner_in_exprs)
+    loop_block = f"""\
     i = 0
     cond = False
     while i < n_steps and not cond:
@@ -418,22 +459,15 @@ def numba_funcify_Scan(op: Scan, node, scalar_fgraph=None, **kwargs):
         i += 1
 """
 
-    if indexed_buffers:
-        conditions = []
-        indices = []
-        for size, offsets in indexed_buffers.items():
-            conditions.append(f"n_steps <= {size} - {max(offsets)}")
-            indices.extend(
-                f"{size}_index_{offset} = i + {offset} if no_wrap else (i + {offset}) % {size}"
-                for offset in sorted(offsets)
-            )
-        # A single loop-invariant check lets LLVM generate a separate loop
-        # without modulo operations when every buffer fits the full history.
-        loop_block = f"    no_wrap = {' and '.join(conditions)}\n" + loop_source(
-            "\n".join(indices)
-        )
-    else:
-        loop_block = loop_source("")
+    if reversed_sequences:
+        # Give LLVM a loop with known strides (see the docstring).
+        stride_checks = []
+        for i in reversed_sequences:
+            seq = outer_in_seqs_names[i]
+            itemsize = outer_in_names_to_vars[seq].type.numpy_dtype.itemsize
+            stride_checks.append(f"{seq}.strides[0] == {-itemsize}")
+        loop = indent(loop_block, " " * 4)
+        loop_block = f"    if {' and '.join(stride_checks)}:\n{loop}    else:\n{loop}"
 
     scalar_input_block = "\n".join(scalar_input_stmts)
     scan_op_src = f"""
@@ -442,6 +476,7 @@ def scan({", ".join(outer_in_names)}):
 {indent(input_storage_block, " " * 4)}
 {indent(scalar_input_block, " " * 4)}
     n_steps = n_steps[()]
+{no_wrap}
 
 {loop_block}
 
@@ -476,4 +511,10 @@ def scan({", ".join(outer_in_names)}):
 @register_funcify_and_cache_key(ScalarizedScan)
 def numba_funcify_ScalarizedScan(op: ScalarizedScan, node, **kwargs):
     scan = op.scan_node
-    return numba_funcify_Scan(scan.op, scan, scalar_fgraph=op.scalar_fgraph, **kwargs)
+    return numba_funcify_Scan(
+        scan.op,
+        scan,
+        scalar_fgraph=op.scalar_fgraph,
+        reversed_sequences=op.reversed_sequences,
+        **kwargs,
+    )

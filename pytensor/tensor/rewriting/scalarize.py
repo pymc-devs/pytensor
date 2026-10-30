@@ -31,7 +31,7 @@ from pytensor.tensor.rewriting.fused_elemwise import (
     fused_elemwise_optdb,
 )
 from pytensor.tensor.rewriting.subtensor import local_subtensor_merge_integer
-from pytensor.tensor.subtensor import IncSubtensor, Subtensor
+from pytensor.tensor.subtensor import IncSubtensor, Subtensor, get_idx_list
 from pytensor.tensor.type import TensorType
 
 
@@ -115,6 +115,24 @@ class ScalarizedScan(FinalizedOpFromGraph):
 
         super().__init__(inputs, outputs, destroy_map=destroy_map, view_map=view_map)
         self.scalar_fgraph = scalar_fgraph
+
+        def is_reversed_sequence(seq):
+            """Look through length trims such as history[-2::-1][:n_steps]."""
+            while isinstance(seq.owner_op, Subtensor):
+                match get_idx_list(seq.owner.inputs, seq.owner_op.idx_list):
+                    case [slice(step=Constant(data=-1))]:
+                        return True
+                    case [slice(step=None)]:
+                        seq = seq.owner.inputs[0]
+                    case _:
+                        return False
+            return False
+
+        self.reversed_sequences = tuple(
+            i
+            for i, seq in enumerate(scan.outer_seqs(node.inputs))
+            if seq.ndim == 1 and is_reversed_sequence(seq)
+        )
 
     @property
     def scan_node(self):
