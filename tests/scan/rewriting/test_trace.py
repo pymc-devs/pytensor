@@ -11,12 +11,13 @@ from pytensor.graph.basic import Constant
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import dfs_rewriter
 from pytensor.link.basic import JITLinker
-from pytensor.scan.op import Scan
+from pytensor.scan.op import Scan, ScanInfo
 from pytensor.scan.rewriting.trace import (
+    scan_mit_mot_to_sit_sot,
     scan_reduce_trace_no_prealloc,
     scan_reduce_trace_prealloc,
 )
-from pytensor.scan.utils import until
+from pytensor.scan.utils import expand_empty, until
 from pytensor.tensor.math import dot
 from pytensor.tensor.shape import reshape
 from pytensor.tensor.type import (
@@ -77,6 +78,53 @@ def test_reduce_reverse_tail(index, needed, prealloc):
     for steps in (0, 1, 2, 7):
         assert buffer_size(0.5, steps) == min(size, steps + 1)
         result.assert_eval(0.5, steps)
+
+
+@pytest.mark.parametrize("shape", [(), (None,)])
+def test_mit_mot_to_sit_sot(shape):
+    n_steps = pt.constant(4, dtype="int64")
+    buffer = pt.tensor("buffer", shape=(5, *shape))
+    initial = pt.tensor("initial", shape=shape)
+    current, future, carried = (initial.type() for _ in range(3))
+    op = Scan(
+        [current, future, carried],
+        [2 * current + future, carried + current],
+        ScanInfo(0, ((0, 1),), ((1,),), (), ((-1,),), 0, 0, 0, False),
+    )
+    initial_buffer = expand_empty(initial[None], n_steps)
+    outputs = op(n_steps, buffer, initial_buffer, return_list=True)
+
+    result = utt.RewriteTester(
+        [buffer, initial],
+        outputs,
+        include=None,
+        custom_rewrite=scan_mit_mot_to_sit_sot,
+    )
+    assert result.rewr_fg.outputs[0].owner_op.info.n_mit_mot == 0
+
+    value = np.full((3,) if shape else (), 0.5, dtype=initial.dtype)
+    entries = np.arange(5 * value.size, dtype=buffer.dtype).reshape(5, *value.shape)
+    result.assert_eval(entries, value)
+
+
+def test_mit_mot_truncated_gradient_unchanged():
+    buffer = pt.dvector("buffer", shape=(5,))
+    current, future = pt.dscalar(), pt.dscalar()
+    op = Scan(
+        [current, future],
+        [2 * current + future],
+        ScanInfo(0, ((0, 1),), ((1,),), (), (), 0, 0, 0, False),
+        truncate_gradient=2,
+    )
+    out = op(pt.constant(4, dtype="int64"), buffer)
+
+    result = utt.RewriteTester(
+        [buffer],
+        [out],
+        include=None,
+        custom_rewrite=scan_mit_mot_to_sit_sot,
+    )
+    result.assert_graph(out)
 
 
 class TestReduceNsteps:

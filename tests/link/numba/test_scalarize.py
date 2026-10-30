@@ -452,6 +452,7 @@ def test_scalarized_scan(return_all):
     for node in scans:
         op = node.op
         assert isinstance(op, ScalarizedScan)
+        assert op.scan.info.n_mit_mot == 0
         inner = op.scalar_fgraph
         assert all(
             isinstance(var.type, ps.ScalarType)
