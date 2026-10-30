@@ -453,7 +453,7 @@ class TestLocalUselessSubtensor:
     )
     def test_local_useless_subtensor_2(self, idx, res):
         x_c = specify_shape(self.x, (2, 3))
-        f = function([self.x], exp(x_c).__getitem__(idx), mode=self.mode)
+        f = function([self.x], exp(x_c)[idx], mode=self.mode.excluding("scalarize"))
         prog = f.maker.fgraph.toposort()
         if res:
             assert isinstance(prog[0].op, SpecifyShape)
