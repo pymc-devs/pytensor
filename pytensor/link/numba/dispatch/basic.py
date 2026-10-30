@@ -479,13 +479,25 @@ def numba_funcify_ensure_cache(op, node=None, **kwargs) -> tuple[Callable, str |
             return jitable_func, cache_key
 
         op_name = jitable_func.__name__
+        inline_policy = getattr(jitable_func, "targetoptions", {}).get(
+            "inline", "never"
+        )
+        if inline_policy == "always":
+            # Numba's inliner cannot forward a closure through *args.
+            arity = len(
+                op.inputs if isinstance(op, AbstractFunctionGraph) else node.inputs
+            )
+            arguments = ", ".join(f"a{i}" for i in range(arity))
+            cache_key = f"{cache_key}_inlinealways_nargs{arity}"
+        else:
+            arguments = "*args"
         cached_func = compile_numba_function_src(
-            src=f"def {op_name}(*args): return jitable_func(*args)",
+            src=f"def {op_name}({arguments}): return jitable_func({arguments})",
             function_name=op_name,
             global_env=globals() | {"jitable_func": jitable_func},
             cache_key=f"{cache_key}_fastmath{int(config.numba__fastmath)}",
         )
-        return numba_njit(cached_func, cache=True), cache_key
+        return numba_njit(cached_func, cache=True, inline=inline_policy), cache_key
 
 
 def cache_key_for_constant(data):
