@@ -287,7 +287,12 @@ def numba_funcify_Scan(
             scalar_carry = False
             if is_tapped:
                 storage_size_name = f"{outer_in_name}_len"
-                storage_size_stmt = f"{storage_size_name} = {outer_in_name}.shape[0]"
+                # The buffer is allocated outside Scan. Emit known lengths as
+                # literals so LLVM can simplify modulo indexing when it wraps.
+                storage_size = outer_in_var.type.shape[0]
+                if storage_size is None:
+                    storage_size = f"{outer_in_name}.shape[0]"
+                storage_size_stmt = f"{storage_size_name} = {storage_size}"
                 input_taps = inner_in_names_to_input_taps[outer_in_name]
                 max_lookback_inp_tap = -min(0, min(input_taps))
                 assert max_lookback_inp_tap >= 0
