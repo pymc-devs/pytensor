@@ -525,6 +525,35 @@ def _translate_positive_to_negative(s0, raw_length_const, init_l_i):
     return k - raw_length_const, raw_length_const - k
 
 
+def _slice_tail_length(index: slice) -> int | None:
+    """Return how many trailing entries suffice for the slice, or ``None`` to keep all.
+
+    * ``x[-3:]`` keeps 3 entries, including the start at ``-3``.
+    * ``x[:-4:-1]`` also keeps 3 entries because the stop at ``-4`` is excluded.
+    * ``x[-2:-6:-2]`` reads only ``-2`` and ``-4``. We conservatively keep all
+      5 entries after ``-6``, regardless of stride.
+    * ``x[::-1]`` needs the entire buffer, so we return ``None``.
+    """
+    step = 1 if index.step is None else _maybe_constant_int(index.step)
+    if step is None or step == 0:
+        return None
+
+    # Shortening the buffer preserves a start relative to the end.
+    start: int | None
+    if index.start is None:
+        start = 0 if step > 0 else -1
+    else:
+        start = _maybe_constant_int(index.start)
+    if start is None or start >= 0:
+        return None
+
+    if step > 0:
+        return -start
+
+    stop = None if index.stop is None else _maybe_constant_int(index.stop)
+    return -stop - 1 if stop is not None and stop < -1 else None
+
+
 def _n_steps_static_min(n_steps) -> int | None:
     """Largest statically-known lower bound on ``n_steps``, or ``None`` if no
     static info is available.
@@ -709,27 +738,7 @@ def scan_reduce_trace_rewrite(
                 new_first, needed = translated
                 slices[i][k_cl] = (new_first, *this_slice[1:])  # type: ignore[index]
             elif isinstance(s0, slice):
-                start = s0.start
-                if isinstance(start, Constant):
-                    start = start.data
-                # ``[:]``, ``[0:]`` and ``[init_l:]`` access the buffer
-                # from its natural start; trimming would require a roll
-                # to realign the circular buffer, more expensive than
-                # keeping everything.
-                if start in (0, None, init_l[i]):
-                    store_steps[i] = 0
-                    break
-                # Only forward ``[-k:...]`` has an obvious buffer-size
-                # answer (``k``). Reverse / non-positive steps walk back
-                # to index 0 and would need the full buffer.
-                s_step = None if s0.step is None else _maybe_constant_int(s0.step)
-                forward = s0.step is None or (s_step is not None and s_step > 0)
-                s_start = None if s0.start is None else _maybe_constant_int(s0.start)
-                needed = (
-                    abs(s_start)
-                    if forward and s_start is not None and s_start < 0
-                    else None
-                )
+                needed = _slice_tail_length(s0)
             else:
                 idx = _maybe_constant_int(s0)
                 needed = abs(idx) if (idx is not None and idx < 0) else None

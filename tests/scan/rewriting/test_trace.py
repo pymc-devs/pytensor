@@ -12,7 +12,10 @@ from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import dfs_rewriter
 from pytensor.link.basic import JITLinker
 from pytensor.scan.op import Scan
-from pytensor.scan.rewriting.trace import scan_reduce_trace_prealloc
+from pytensor.scan.rewriting.trace import (
+    scan_reduce_trace_no_prealloc,
+    scan_reduce_trace_prealloc,
+)
 from pytensor.scan.utils import until
 from pytensor.tensor.math import dot
 from pytensor.tensor.shape import reshape
@@ -33,6 +36,47 @@ _mode = (
     .including("scan_save_mem", "scan_remove_unused")
     .excluding("scan_pushout", "scalarize")
 )
+
+
+@pytest.mark.parametrize(
+    "index, needed",
+    [(slice(None, -2, -1), 1), (slice(-1, -4, -1), 3)],
+)
+@pytest.mark.parametrize("prealloc", [False, True])
+def test_reduce_reverse_tail(index, needed, prealloc):
+    initial = pt.dscalar("initial")
+    n_steps = pt.lscalar("n_steps")
+    history = scan(
+        lambda prev: prev + 1,
+        outputs_info=initial,
+        n_steps=n_steps,
+        return_updates=False,
+    )
+    # Slice the full buffer, including the initial state, as Scan.pullback does.
+    raw = history.owner.inputs[0]
+
+    result = utt.RewriteTester(
+        [initial, n_steps],
+        [raw[index]],
+        include=None,
+        custom_rewrite=dfs_rewriter(
+            scan_reduce_trace_prealloc if prealloc else scan_reduce_trace_no_prealloc,
+            ignore_newtrees=True,
+        ),
+    )
+
+    # The buffer only needs to hold the requested tail.
+    [rewritten_scan] = [n for n in result.rewr_fg.toposort() if isinstance(n.op, Scan)]
+    size = max(needed, 1 + prealloc)
+    buffer_size = function(
+        result.rewr_fg.inputs,
+        rewritten_scan.inputs[1].shape[0],
+        on_unused_input="ignore",
+    )
+
+    for steps in (0, 1, 2, 7):
+        assert buffer_size(0.5, steps) == min(size, steps + 1)
+        result.assert_eval(0.5, steps)
 
 
 class TestReduceNsteps:
