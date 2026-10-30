@@ -1,10 +1,13 @@
 """Expose native scalar values for Numba graph compilation."""
 
 from pytensor.compile.builders import FinalizedOpFromGraph
+from pytensor.graph.basic import Constant
 from pytensor.graph.rewriting.basic import GraphRewriter, copy_stack_trace, dfs_rewriter
 from pytensor.graph.utils import InconsistencyError
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import (
+    Alloc,
+    AllocEmpty,
     Join,
     MakeVector,
     ScalarFromTensor,
@@ -58,6 +61,22 @@ class ScalarizedJoin(FinalizedOpFromGraph):
         return "ScalarizedJoin"
 
 
+class ScalarizedAlloc(FinalizedOpFromGraph):
+    """An Alloc or AllocEmpty with native scalar dimensions."""
+
+    def __str__(self):
+        [node] = [
+            n for n in self.fgraph.apply_nodes if isinstance(n.op, Alloc | AllocEmpty)
+        ]
+        return f"Scalarized{node.op}"
+
+    def do_constant_folding(self, fgraph, node):
+        [allocation] = [
+            n for n in self.fgraph.apply_nodes if isinstance(n.op, Alloc | AllocEmpty)
+        ]
+        return allocation.op.do_constant_folding(fgraph, node)
+
+
 class ScalarizedElemwise(FinalizedOpFromGraph):
     """An ``Elemwise`` with some native ``ScalarType`` inputs."""
 
@@ -82,7 +101,12 @@ class ScalarizeRewriter(GraphRewriter):
     Preserves array inplace buffers.
     """
 
-    scalar_consumers = (MakeVector, Elemwise, ScalarFromTensor)
+    unconditional_scalar_consumers = (
+        AllocEmpty,
+        MakeVector,
+        Elemwise,
+        ScalarFromTensor,
+    )
 
     def apply(self, fgraph):
         for node in fgraph.toposort():
@@ -102,6 +126,8 @@ class ScalarizeRewriter(GraphRewriter):
                 node.inputs[1].type.broadcastable
             ):
                 outputs = self.scalarize_incsubtensor(node)
+            elif isinstance(op, Alloc | AllocEmpty):
+                outputs = self.scalarize_alloc(node)
             elif isinstance(op, MakeVector) or (
                 isinstance(op, Join) and op.axis == 0 and node.outputs[0].ndim == 1
             ):
@@ -135,7 +161,9 @@ class ScalarizeRewriter(GraphRewriter):
             if isinstance(client.op, DimShuffle):
                 if ScalarizeRewriter.has_scalar_consumer(fgraph, client.outputs[0]):
                     return True
-            elif isinstance(client.op, ScalarizeRewriter.scalar_consumers):
+            elif isinstance(
+                client.op, ScalarizeRewriter.unconditional_scalar_consumers
+            ):
                 return True
             elif isinstance(client.op, Join):
                 if client.op.axis == 0 and client.outputs[0].ndim == 1:
@@ -146,6 +174,8 @@ class ScalarizeRewriter(GraphRewriter):
             elif isinstance(client.op, IncSubtensor):
                 if input_index == 1 and all(client.inputs[1].type.broadcastable):
                     return True
+            elif isinstance(client.op, Alloc) and input_index > 0:
+                return True
         return False
 
     @staticmethod
@@ -300,6 +330,56 @@ class ScalarizeRewriter(GraphRewriter):
                 tensor_inputs.append(tensor_from_scalar(inner)[None])
             inner_inputs.append(inner)
         scalarized = ScalarizedJoin(inner_inputs, [join(0, *tensor_inputs)])
+        return [scalarized(*outer_inputs)]
+
+    @staticmethod
+    def scalarize_alloc(node):
+        """Pass dynamic dimensions to Alloc and AllocEmpty as native scalars.
+
+        In ``requested_shape``, integers are lengths to embed in the inner graph.
+        Each ``None`` consumes one scalar input, in axis order. For example,
+        ``alloc(x, n, 2, m)`` with a length-3 vector ``x`` has output shape
+        ``(None, 2, 3)`` but requested shape ``(None, 2, None)`` because Alloc
+        must still check that ``m`` equals 3.
+        """
+        output_shape = node.outputs[0].type.shape
+        if None not in output_shape:
+            return None
+        requested_shape = list(output_shape)
+        if isinstance(node.op, AllocEmpty):
+            shape_inputs = node.inputs
+            outer_inputs = []
+        else:
+            value, *shape_inputs = node.inputs
+            outer_inputs = [value]
+            # The fill value aligns with the trailing axes of the requested shape.
+            for i, dim in enumerate(reversed(value.type.shape), start=1):
+                if dim not in (None, 1) and not isinstance(shape_inputs[-i], Constant):
+                    requested_shape[-i] = None
+
+        # Plain tensor dimensions already get unpacked by the Alloc dispatcher.
+        # Only wrap the allocation if we can reuse a scalar or specialize a length.
+        scalars = [ScalarizeRewriter.scalar_behind(inp) for inp in shape_inputs]
+        if all(dim is None for dim in output_shape) and all(
+            scalar is None for scalar in scalars
+        ):
+            return None
+
+        inner_inputs = [inp.type() for inp in outer_inputs]
+        allocation_inputs = inner_inputs.copy()
+        for inp, static_dim, scalar in zip(
+            shape_inputs, requested_shape, scalars, strict=True
+        ):
+            if static_dim is not None:
+                allocation_inputs.append(static_dim)
+                continue
+            if scalar is None:
+                scalar = scalar_from_tensor(inp)
+            inner = scalar.type()
+            outer_inputs.append(scalar)
+            inner_inputs.append(inner)
+            allocation_inputs.append(tensor_from_scalar(inner))
+        scalarized = ScalarizedAlloc(inner_inputs, [node.op(*allocation_inputs)])
         return [scalarized(*outer_inputs)]
 
     @staticmethod

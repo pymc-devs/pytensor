@@ -626,7 +626,7 @@ class TestAlgebraicCanonizer:
 
         rewrite_query = RewriteDatabaseQuery(["canonicalize"])
         rewrite_query = rewrite_query.including("ShapeOpt", "local_second_to_alloc")
-        rewrite_query = rewrite_query.excluding("local_elemwise_fusion")
+        rewrite_query = rewrite_query.excluding("local_elemwise_fusion", "scalarize")
         mode = mode.__class__(linker=mode.linker, optimizer=rewrite_query)
         # test x / x -> 1
         for id, (g, sym_inputs, val_inputs, out_dtype) in enumerate(

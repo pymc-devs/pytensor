@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+import pytensor
 import pytensor.tensor as pt
 from pytensor import In
 from pytensor import scalar as ps
@@ -9,6 +10,7 @@ from pytensor.tensor.basic import scalar_from_tensor, tensor_from_scalar
 from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 from pytensor.tensor.rewriting.scalarize import (
     ScalarCAReduce,
+    ScalarizedAlloc,
     ScalarizedElemwise,
     ScalarizedIncSubtensor,
     ScalarizedJoin,
@@ -17,6 +19,76 @@ from pytensor.tensor.rewriting.scalarize import (
 )
 from tests.link.numba.test_basic import compare_numba_and_py
 from tests.unittest_tools import RewriteTester
+
+
+def test_scalarized_alloc():
+    # Alloc infers the last dimension from x, but m must still match it.
+    x = pt.dvector("x", shape=(3,))
+    n, m = pt.lscalars("n", "m")
+    output = pt.alloc(x, n, 2, m)
+
+    i, j = ps.int64("i"), ps.int64("j")
+    inner = pt.alloc(x, tensor_from_scalar(i), 2, tensor_from_scalar(j))
+    expected = ScalarizedAlloc([x, i, j], [inner])(
+        x, scalar_from_tensor(n), scalar_from_tensor(m)
+    )
+
+    result = RewriteTester(
+        [x, n, m],
+        [output],
+        include=None,
+        custom_rewrite=ScalarizeRewriter(),
+        linker="numba",
+    )
+    result.assert_graph(expected)
+    value = np.arange(3, dtype="float64")
+    result.assert_eval(value, 4, 3)
+    with pytest.raises(ValueError, match="broadcast"):
+        result.rewr_fn(value, 4, 5)
+
+
+def test_scalarized_allocempty():
+    # Dynamic shape arithmetic stays native while the static middle axis survives.
+    n, m = pt.lscalars("n", "m")
+    empty = pt.empty((n + m, 2, m), dtype="float32")
+
+    i, j = ps.int64("i"), ps.int64("j")
+    inner = pt.empty((tensor_from_scalar(i), 2, tensor_from_scalar(j)), dtype="float32")
+    expected = ScalarizedAlloc([i, j], [inner])(
+        scalar_from_tensor(n) + scalar_from_tensor(m), scalar_from_tensor(m)
+    )
+
+    result = RewriteTester(
+        [n, m],
+        [empty.shape],
+        include=None,
+        custom_rewrite=ScalarizeRewriter(),
+        linker="numba",
+    )
+    result.assert_graph(expected.shape)
+    for values in ((2, 3), (-3, 3), (2, 0)):
+        result.assert_eval(*values)
+    for values in ((-4, 3), (2, -1)):
+        with pytest.raises(ValueError):
+            result.rewr_fn(*values)
+
+    [allocation] = result.rewr_fg.outputs[0].owner.inputs
+    grads = pytensor.grad(
+        allocation.sum(),
+        allocation.owner.inputs,
+        disconnected_inputs="ignore",
+        return_disconnected="none",
+    )
+    assert grads == [None, None]
+
+
+def test_scalarized_allocempty_not_constant_folded():
+    # A constant shape does not make uninitialized contents a constant value.
+    size = ps.int64("size")
+    empty = ScalarizedAlloc(
+        [size], [pt.empty(tensor_from_scalar(size), dtype="float32")]
+    )(ps.constant(2, dtype="int64"))
+    RewriteTester([], [empty]).assert_graph(empty)
 
 
 @pytest.mark.parametrize("set_value", [False, True])
