@@ -4,6 +4,7 @@ from pytensor.scalar.basic import (
     Mul,
     Pow,
     Sub,
+    Switch,
     TrueDiv,
     UnaryScalarOp,
 )
@@ -14,71 +15,76 @@ from pytensor.tensor.basic import (
 from pytensor.tensor.subtensor import _is_provably_positive
 
 
+def zero_preserving_input_groups(node) -> list[tuple[int, ...]]:
+    """Return groups of input positions that keep the output zero wherever all are zero.
+
+    The output of ``node`` is zero wherever every input of any one group is zero. An empty
+    list means that no such group is known.
+    """
+    scalar_op = node.op.scalar_op
+    n_inputs = len(node.inputs)
+
+    match scalar_op:
+        case Mul():
+            return [(position,) for position in range(n_inputs)]
+        case Add() | Sub():
+            return [tuple(range(n_inputs))]
+        case TrueDiv():
+            return [(0,)]
+        case Pow():
+            # 0 ** p == 0 for p > 0, so only a positive exponent keeps the base's zeros.
+            return [(0,)] if _is_provably_positive(node.inputs[1]) else []
+        case Switch():
+            return [(1, 2)]
+        case UnaryScalarOp() if scalar_op.preserves_zero:
+            return [(0,)]
+        case _:
+            return []
+
+
 def elemwise_preserves_zero_pattern(
     key: AssumptionKey, op, feature, node, input_states
 ) -> list[FactState]:
     """Inference for keys whose defining property is a fixed pattern of zeros.
 
-    The output preserves *key* when:
-    - ``Mul``: at least one such input has *key* and is a non-singleton matrix.
-    - ``Add`` / ``Sub``: every such input has *key*, and at least one exists.
-    - ``TrueDiv``: the numerator has *key* and is a non-singleton matrix.
-    - ``Pow``: the base has *key*, is a non-singleton matrix, and the exponent is provably positive.
-    - Zero-preserving unary ops (e.g. ``Neg``, ``Abs``, ``Sin``, ``Sqr``):
-      output inherits *key* from the input.
+    The output preserves *key* when some group from :func:`zero_preserving_input_groups`
+    preserves it: every input of the group that fills the output's matrix dims has *key*,
+    and every input that broadcasts across them is zero.
     """
+    output_matrix_broadcastable = node.outputs[0].type.broadcastable[-2:]
 
-    def _not_singleton_matrix(var) -> bool:
-        return var.type.ndim >= 2 and not all(var.type.broadcastable[-2:])
+    def _fills_output_matrix(var) -> bool:
+        return var.type.broadcastable[-2:] == output_matrix_broadcastable
 
-    scalar_op = op.scalar_op
-
-    if isinstance(scalar_op, Mul):
-        return true_if(
-            any(
-                feature.check(inp, key) and _not_singleton_matrix(inp)
-                for inp in node.inputs
-            )
-        )
-
-    if isinstance(scalar_op, (Add, Sub)):
+    def _group_preserves_key(inputs) -> bool:
         matrix_inputs = []
         broadcast_inputs = []
-        for inp in node.inputs:
-            if _not_singleton_matrix(inp):
+        for inp in inputs:
+            if _fills_output_matrix(inp):
                 matrix_inputs.append(inp)
             else:
                 broadcast_inputs.append(inp)
         if not matrix_inputs:
-            return [FactState.UNKNOWN]
+            return False
 
-        # A scalar / vector / (1, 1) input broadcasts to every entry of the matrix,
-        # so it adds (or subtracts) its value at every off-diagonal position too.
-        # The zero pattern survives only if every such broadcast input is zero.
+        # A broadcast input repeats its entries along the broadcast dims, so it reaches
+        # positions outside its own zero pattern. Only a zero keeps the pattern intact.
         for inp in broadcast_inputs:
             try:
                 val = get_underlying_scalar_constant_value(inp)
             except NotScalarConstantError:
-                return [FactState.UNKNOWN]
+                return False
             if val != 0:
-                return [FactState.UNKNOWN]
-        return true_if(all(feature.check(inp, key) for inp in matrix_inputs))
+                return False
+        return all(feature.check(inp, key) for inp in matrix_inputs)
 
-    if isinstance(scalar_op, TrueDiv):
-        numerator = node.inputs[0]
-        return true_if(
-            feature.check(numerator, key) and _not_singleton_matrix(numerator)
+    groups = zero_preserving_input_groups(node)
+    if not groups:
+        return [FactState.UNKNOWN] * len(node.outputs)
+
+    return true_if(
+        any(
+            _group_preserves_key([node.inputs[position] for position in group])
+            for group in groups
         )
-
-    if isinstance(scalar_op, Pow):
-        base = node.inputs[0]
-        if not (feature.check(base, key) and _not_singleton_matrix(base)):
-            return [FactState.UNKNOWN]
-        # 0 ** p == 0 for p > 0, so a provably-positive exponent (scalar or
-        # elementwise matrix) preserves the base's zero pattern.
-        return true_if(_is_provably_positive(node.inputs[1]))
-
-    if isinstance(scalar_op, UnaryScalarOp) and scalar_op.preserves_zero:
-        return true_if(input_states[0] is FactState.TRUE)
-
-    return [FactState.UNKNOWN] * len(node.outputs)
+    )
