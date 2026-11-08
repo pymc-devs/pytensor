@@ -3572,16 +3572,9 @@ def test_cholesky_unconstrain_grad(exp_before_materialize):
         ExtractDiag,
     )
     n_idx = sum(1 for n in f.maker.fgraph.toposort() if isinstance(n.op, idx_types))
-    # Post-materialization, the log-det gradient is a diagonal matrix added to
-    # ``L@L.T`` at the matrix level; BlasOpt's GemmOptimizer fuses ``add(dot, C)``
-    # into one Gemm, materializing that diagonal as one extra set-subtensor (7 ops).
-    # Without Gemm (BlasOpt in the linker's incompatible_rewrites, e.g. numba) the
-    # term never reaches the matrix (6 ops). Pre-materialization, ``L`` is one write
-    # of six entries into three rows, so ``L @ L.T`` stays a dense product of two
-    # writes (7 ops). All lowerings are correct.
-    blas_rewrites_run = "BlasOpt" not in f.maker.mode.linker.incompatible_rewrites
-    expected_n_idx = 7 if (blas_rewrites_run or exp_before_materialize) else 6
-    assert n_idx == expected_n_idx
+    # With the diagonal exponentiated before the scatter, ``L`` is one write of six
+    # entries into three rows, so ``L @ L.T`` stays a dense product of two writes.
+    assert n_idx == (7 if exp_before_materialize else 6)
 
     x = np.array([1.0, 0.5, 2.0, 0.3, 0.1, 1.5])
     # Expected values were computed once by running ``f(x)``.
