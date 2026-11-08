@@ -6,6 +6,7 @@ import numpy as np
 
 from pytensor import compile
 from pytensor.assumptions.core import UNIQUE_INDICES, check_assumption
+from pytensor.assumptions.elemwise import zero_preserving_input_groups
 from pytensor.compile import optdb
 from pytensor.graph.basic import Constant, Variable, equal_computations
 from pytensor.graph.destroyhandler import inplace_candidates
@@ -16,12 +17,19 @@ from pytensor.graph.rewriting.basic import (
     in2out,
     node_rewriter,
 )
+from pytensor.graph.rewriting.unify import OpPattern
 from pytensor.raise_op import Assert
 from pytensor.scalar import (
     Add,
+    Mul,
+    Neg,
+    Pow,
     ScalarConstant,
     ScalarMinimum,
     Sub,
+    Switch,
+    TrueDiv,
+    UnaryScalarOp,
 )
 from pytensor.scalar import constant as scalar_constant
 from pytensor.tensor.basic import (
@@ -42,13 +50,16 @@ from pytensor.tensor.basic import (
     moveaxis,
     register_infer_shape,
     switch,
+    zeros,
 )
 from pytensor.tensor.basic import constant as tensor_constant
 from pytensor.tensor.blockwise import _squeeze_left
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
-from pytensor.tensor.extra_ops import broadcast_to, squeeze
+from pytensor.tensor.extra_ops import broadcast_arrays, broadcast_to, squeeze
 from pytensor.tensor.math import (
+    Dot,
+    Sum,
     add,
     and_,
     eq,
@@ -63,6 +74,7 @@ from pytensor.tensor.math import (
     variadic_mul,
 )
 from pytensor.tensor.rewriting.basic import (
+    elemwise_of,
     get_simplified_broadcast_shape,
     get_simplified_shape,
     register_canonicalize,
@@ -97,7 +109,7 @@ from pytensor.tensor.subtensor import (
     slice_len,
     unflatten_index_variables,
 )
-from pytensor.tensor.type import TensorType
+from pytensor.tensor.type import TensorType, values_eq_approx_remove_nan
 from pytensor.tensor.variable import TensorConstant, TensorVariable
 
 
@@ -1532,6 +1544,15 @@ def local_set_to_inc_subtensor(fgraph, node):
     return [ret]
 
 
+def _is_zero(var) -> bool:
+    return bool(
+        get_underlying_scalar_constant_value(
+            var, elemwise=False, raise_not_constant=False
+        )
+        == 0
+    )
+
+
 @register_canonicalize
 @register_stabilize
 @register_specialize
@@ -1574,12 +1595,7 @@ def local_add_of_sparse_write(fgraph, node):
 
         base, v, *idx_vars = sparse_candidate.owner.inputs
 
-        if (
-            get_underlying_scalar_constant_value(
-                base, elemwise=False, raise_not_constant=False
-            )
-            != 0
-        ):
+        if not _is_zero(base):
             continue
 
         # Only the set->inc conversion needs duplicate-free indices. An inc into
@@ -1700,6 +1716,367 @@ def _canonical_indexing(var, indices, drop_broadcasted_index=False):
         )
 
     return result
+
+
+def _sparse_write_parts(fgraph, var):
+    """Return the base, value and indices of a write into zeros, else ``None``."""
+    if not isinstance(var.owner_op, IncSubtensor | AdvancedIncSubtensor):
+        return None
+    if not _is_zero(var.owner.inputs[0]):
+        return None
+    return _write_parts(fgraph, var)
+
+
+def _write_parts(fgraph, var):
+    """Return the base, value and indices of a write, else ``None``."""
+    if not isinstance(var.owner_op, IncSubtensor | AdvancedIncSubtensor):
+        return None
+
+    base, value, *idx_vars = var.owner.inputs
+    indices = indices_from_subtensor(idx_vars, var.owner.op.idx_list)
+    if any(isinstance(i, TensorVariable) and i.type.dtype == "bool" for i in indices):
+        return None
+    if _non_consecutive_adv_indexing(indices):
+        return None
+
+    # With ``ignore_duplicates`` a repeated ``inc`` keeps only the last value.
+    write_op = var.owner.op
+    if (
+        getattr(write_op, "ignore_duplicates", False)
+        and not write_op.set_instead_of_inc
+        and not _advanced_indices_jointly_unique(indices, fgraph)
+    ):
+        return None
+
+    value = value.astype(base.type.dtype)
+    if value.type.ndim > base[tuple(indices)].type.ndim:
+        return None
+    return base, value, indices
+
+
+def _same_write_location(write, other_write) -> bool:
+    return (
+        write.owner.op.idx_list == other_write.owner.op.idx_list
+        and equal_computations(write.owner.inputs[2:], other_write.owner.inputs[2:])
+    )
+
+
+@register_canonicalize("shape_unsafe")
+@register_stabilize("shape_unsafe")
+@register_specialize("shape_unsafe")
+@node_rewriter(
+    [
+        elemwise_of(Add | Sub | Mul | TrueDiv | Pow | Switch),
+        elemwise_of(OpPattern(UnaryScalarOp, preserves_zero=True)),
+    ]
+)
+def local_elemwise_of_sparse_write(fgraph, node):
+    """Apply an Elemwise that preserves zeros to the written values of sparse inputs.
+
+    .. code::
+
+        mul(zeros[idx].inc(v), y) -> zeros[idx].inc(v * y[idx])
+        switch(c, zeros[idx].set(v), 0) -> zeros[idx].set(switch(c[idx], v, 0))
+        sub(zeros[idx].inc(v), zeros[idx].inc(w)) -> zeros[idx].inc(v - w)
+
+    ``zeros * nan`` is nan on the entries that are not written, and it becomes zero.
+    """
+    [out] = node.outputs
+    scalar_op = node.op.scalar_op
+
+    for group in zero_preserving_input_groups(node):
+        parts_at = {
+            position: parts
+            for position in group
+            if (parts := _sparse_write_parts(fgraph, node.inputs[position])) is not None
+        }
+        if not parts_at or not all(
+            position in parts_at or _is_zero(node.inputs[position])
+            for position in group
+        ):
+            continue
+
+        writes = [node.inputs[position] for position in parts_at]
+        [first_write, *other_writes] = writes
+        if any(
+            write.type.broadcastable != out.type.broadcastable for write in writes
+        ) or not all(
+            _same_write_location(first_write, write) for write in other_writes
+        ):
+            continue
+
+        base, _, indices = next(iter(parts_at.values()))
+        all_set = all(write.owner.op.set_instead_of_inc for write in writes)
+        all_inc = not any(write.owner.op.set_instead_of_inc for write in writes)
+        # Mul and TrueDiv are linear in their write only because each of their groups
+        # holds a single position, so every other operand is read at the write's indices.
+        is_linear = isinstance(scalar_op, Add | Sub | Mul | TrueDiv | Switch | Neg)
+        repeats_are_safe = all_set or (all_inc and is_linear)
+        if not repeats_are_safe and not _advanced_indices_jointly_unique(
+            indices, fgraph
+        ):
+            continue
+
+        new_value = node.op(
+            *(
+                parts_at[position][1]
+                if position in parts_at
+                else _canonical_indexing(inp, indices, drop_broadcasted_index=True)
+                for position, inp in enumerate(node.inputs)
+            )
+        )
+
+        new_write = base.astype(out.type.dtype)[tuple(indices)]
+        new_out = new_write.set(new_value) if all_set else new_write.inc(new_value)
+
+        new_out.tag.values_eq_approx = values_eq_approx_remove_nan
+        copy_stack_trace([out, *writes], new_out)
+        return [new_out]
+
+    return None
+
+
+def _write_region_dims(axis_labels, is_advanced):
+    """Label the dims of the region written at indices labelled by ``axis_labels``.
+
+    Every 1d advanced index shares one region dim, labelled ``None``. It stays in place
+    when the advanced indices are consecutive and goes first otherwise, as in NumPy.
+    """
+    advanced_positions = [i for i, advanced in enumerate(is_advanced) if advanced]
+    slice_labels = [
+        label
+        for label, advanced in zip(axis_labels, is_advanced, strict=True)
+        if not advanced
+    ]
+    if not advanced_positions:
+        return slice_labels
+    first, last = advanced_positions[0], advanced_positions[-1]
+    if last - first + 1 != len(advanced_positions):
+        return [None, *slice_labels]
+    n_before = sum(not advanced for advanced in is_advanced[:first])
+    return [*slice_labels[:n_before], None, *slice_labels[n_before:]]
+
+
+@register_canonicalize
+@register_stabilize
+@register_specialize
+@node_rewriter([OpPattern(DimShuffle, is_transpose=True)])
+def local_transpose_of_sparse_write(fgraph, node):
+    """Permute the indices of a transposed write into zeros.
+
+    .. code::
+
+        zeros[i, j].inc(v).T -> zeros[j, i].inc(v)
+        zeros[i].inc(v).T -> zeros[:, i].inc(v.T)
+        zeros[:, i, j].inc(v).transpose(1, 0, 2) -> zeros[i, :, j].inc(v.T)
+    """
+    [sparse_input] = node.inputs
+    parts = _sparse_write_parts(fgraph, sparse_input)
+    if parts is None:
+        return None
+    _, value, indices = parts
+
+    ndim = sparse_input.type.ndim
+    indices = (*indices, *(slice(None),) * (ndim - len(indices)))
+    is_advanced = [
+        isinstance(idx, TensorVariable) and idx.type.ndim == 1 for idx in indices
+    ]
+    if not all(
+        advanced or isinstance(idx, slice)
+        for advanced, idx in zip(is_advanced, indices, strict=True)
+    ):
+        return None
+
+    perm = node.op.new_order
+    region_dims = _write_region_dims(range(ndim), is_advanced)
+    new_region_dims = _write_region_dims(perm, [is_advanced[axis] for axis in perm])
+    n_missing = len(region_dims) - value.type.ndim
+    value = value.dimshuffle(*("x",) * n_missing, *range(value.type.ndim))
+    value = value.dimshuffle(*(region_dims.index(label) for label in new_region_dims))
+
+    [out] = node.outputs
+    shape = get_simplified_shape(sparse_input, fgraph=fgraph)
+    new_write = zeros([shape[axis] for axis in perm], dtype=out.type.dtype)[
+        tuple(indices[axis] for axis in perm)
+    ]
+    is_set = sparse_input.owner.op.set_instead_of_inc
+    new_out = new_write.set(value) if is_set else new_write.inc(value)
+
+    copy_stack_trace(out, new_out)
+    return [new_out]
+
+
+def _elementwise_written_matrix(fgraph, var):
+    """Return ``(base, rows, columns, values)`` of a matrix written at paired 1d indices."""
+    if var.type.ndim != 2:
+        return None
+
+    parts = _write_parts(fgraph, var)
+    if parts is None:
+        return None
+    base, value, indices = parts
+
+    if len(indices) != 2 or value.type.ndim > 1:
+        return None
+    if not all(isinstance(i, TensorVariable) and i.type.ndim == 1 for i in indices):
+        return None
+    rows, columns = indices
+    if rows.type.broadcastable != columns.type.broadcastable:
+        # Consumers index with one of the pair alone, which must still cover every write.
+        rows, columns = broadcast_arrays(rows, columns)
+    if value.type.ndim == 0:
+        value = value[None]
+
+    # Each written entry contributes separately to the product, so a repeated position
+    # would count twice where ``set`` keeps only the last value.
+    if var.owner.op.set_instead_of_inc and not _advanced_indices_jointly_unique(
+        indices, fgraph
+    ):
+        return None
+
+    return base, rows, columns, value
+
+
+@register_canonicalize("shape_unsafe")
+@register_stabilize("shape_unsafe")
+@register_specialize("shape_unsafe")
+@node_rewriter([Dot])
+def local_dot_of_sparse_write(fgraph, node):
+    """Contract a matrix written at paired indices with only the rows it reads.
+
+    .. code::
+
+        dot(zeros[i, j].inc(v), B) -> zeros[i].inc(v[:, None] * B[j])
+        dot(A, zeros[i, j].inc(v)) -> zeros[:, j].inc(A[:, i] * v)
+
+    The index the product is written back at (``i``, resp. ``j``) must be unique. It
+    then holds at most one entry per row (resp. column) of the result, so the gathered
+    product is no larger than the result and costs no more than the dense ``dot``.
+    """
+    [out] = node.outputs
+    left, right = node.inputs
+
+    def _sparse_operand(var, scatter_position):
+        parts = _elementwise_written_matrix(fgraph, var)
+        if (
+            parts is None
+            or not _is_zero(parts[0])
+            or not _index_provably_unique(parts[scatter_position], fgraph)
+        ):
+            return None
+        return parts
+
+    written_left = _sparse_operand(left, scatter_position=1)
+    written_right = (
+        None if written_left is not None else _sparse_operand(right, scatter_position=2)
+    )
+    if written_left is None and written_right is None:
+        return None
+
+    # Taken from the operands, because ``out.shape`` would retain the replaced product.
+    new_shape = (
+        get_simplified_shape(left, fgraph=fgraph)[0],
+        get_simplified_shape(right, fgraph=fgraph)[1],
+    )
+    new_zeros = zeros(new_shape, dtype=out.type.dtype)
+
+    if written_left is not None:
+        _, rows, columns, value = written_left
+        new_out = new_zeros[rows].inc(value[:, None] * right[columns])
+    else:
+        _, rows, columns, value = written_right
+        new_out = new_zeros[:, columns].inc(left[:, rows] * value)
+
+    new_out.tag.values_eq_approx = values_eq_approx_remove_nan
+    copy_stack_trace(out, new_out)
+    return [new_out]
+
+
+@register_canonicalize("shape_unsafe")
+@register_stabilize("shape_unsafe")
+@register_specialize("shape_unsafe")
+@node_rewriter([Sum])
+def local_partial_sum_of_elementwise_write(fgraph, node):
+    """Sum a matrix written at paired indices along one axis, keeping the write sparse.
+
+    .. code::
+
+        zeros[i, j].inc(v).sum(axis=0) -> zeros[j].inc(v)
+        zeros[i, j].inc(v).sum(axis=1) -> zeros[i].inc(v)
+        x[i, j].inc(v).sum(axis=0) -> x.sum(axis=0)[j].inc(v)
+
+    A ``set`` into a dense base would need ``v - x[i, j]``, which is ``nan`` wherever
+    ``x`` holds an ``inf`` that the write overwrites.
+    """
+    [x] = node.inputs
+    axis = node.op.axis
+    if axis is None or len(axis) != 1:
+        return None
+
+    parts = _elementwise_written_matrix(fgraph, x)
+    if parts is None:
+        return None
+
+    base, rows, columns, value = parts
+    base_is_zero = _is_zero(base)
+    if x.owner.op.set_instead_of_inc and not base_is_zero:
+        return None
+    kept, kept_axis = (columns, 1) if axis[0] == 0 else (rows, 0)
+    [out] = node.outputs
+    if base_is_zero:
+        new_length = get_simplified_shape(x, fgraph=fgraph)[kept_axis]
+        new_out = zeros((new_length,), dtype=out.type.dtype)[kept].inc(value)
+    else:
+        new_out = node.op(base)[kept].inc(value.astype(out.type.dtype))
+
+    copy_stack_trace(out, new_out)
+    return [new_out]
+
+
+@register_canonicalize("shape_unsafe")
+@register_stabilize("shape_unsafe")
+@register_specialize("shape_unsafe")
+@node_rewriter([Sum])
+def local_sum_of_write(fgraph, node):
+    """Sum a write as its base plus the values it writes.
+
+    .. code::
+
+        zeros[idx].inc(v).sum() -> v.sum()
+        zeros[idx].set(v).sum() -> v.sum()
+        x[idx].inc(v).sum() -> x.sum() + v.sum()
+
+    A ``set`` keeps the last of any repeated positions, so it needs unique indices. A
+    ``set`` into a dense base would need ``(v - x[idx]).sum()``, which is ``nan``
+    wherever ``x`` holds an ``inf`` that the write overwrites.
+    """
+    [written] = node.inputs
+    if node.op.axis is not None and len(node.op.axis) != written.type.ndim:
+        return None
+
+    parts = _write_parts(fgraph, written)
+    if parts is None:
+        return None
+    base, value, indices = parts
+
+    base_is_zero = _is_zero(base)
+    if written.owner.op.set_instead_of_inc and not (
+        base_is_zero and _advanced_indices_jointly_unique(indices, fgraph)
+    ):
+        return None
+
+    region = base[tuple(indices)]
+    if (
+        value.type.ndim != region.type.ndim
+        or value.type.broadcastable != region.type.broadcastable
+    ):
+        # Summing a broadcast value would count it once instead of once per position.
+        return None
+
+    total = node.op.clone(axis=None)
+    new_out = total(value) if base_is_zero else node.op(base) + total(value)
+    copy_stack_trace(node.outputs[0], new_out)
+    return [new_out]
 
 
 @register_canonicalize
@@ -2799,15 +3176,7 @@ def local_write_of_write_same_indices(fgraph, node):
             if not _advanced_indices_jointly_unique(indices, fgraph):
                 return
         new_val = a + b
-        if (
-            get_underlying_scalar_constant_value(
-                base, elemwise=False, raise_not_constant=False
-            )
-            == 0
-        ):
-            use_set = False
-        else:
-            use_set = True
+        use_set = not _is_zero(base)
     else:
         # x[idx].inc(a)[idx].inc(b) — always safe (addition is associative).
         new_val = a + b
