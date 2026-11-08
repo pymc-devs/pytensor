@@ -105,6 +105,7 @@ from pytensor.tensor.subtensor import (
     get_canonical_form_slice,
     get_constant_idx,
     get_slice_elements,
+    inc_subtensor,
     indices_from_subtensor,
     slice_len,
     unflatten_index_variables,
@@ -501,7 +502,7 @@ def _idx_to_int_array(idx):
     return np.arange(n, dtype=np.int64) + off_val
 
 
-def _is_shape_of_x_at(var, x, axis, shape_feature=None):
+def _is_shape_of_x_at(var, x, axis, shape_feature=None) -> bool:
     """``True`` when ``var`` is statically equivalent to ``x.shape[axis]``.
 
     With a ``shape_feature``, ``var`` may also recompute the shape it records for ``x``.
@@ -2296,7 +2297,7 @@ def local_convert_negative_indices(fgraph, node):
     return [new_subtensor]
 
 
-def _arange_index_to_slice(idx):
+def _arange_index_to_slice(fgraph, idx, x, axis):
     """Return the Python ``slice`` equivalent to ``idx`` if it is a constant or
     symbolic arange with non-negative offset, else ``None``.
 
@@ -2304,8 +2305,9 @@ def _arange_index_to_slice(idx):
     negative-start slices, but mixed-sign indices (where some wrap and some
     don't) cannot.  Symbolic matching covers
     step=1 only and additionally requires the arange ``stop`` to be provably
-    non-negative — for negative ``stop``, ``arange`` returns empty whereas
-    the slice ``[0:stop]`` wraps, and the two cannot be safely interchanged.
+    non-negative, or the length of ``x`` along ``axis`` — for negative ``stop``,
+    ``arange`` returns empty whereas the slice ``[0:stop]`` wraps, and the two
+    cannot be safely interchanged.
     """
     if not isinstance(idx, TensorVariable) or idx.type.ndim != 1:
         return None
@@ -2329,13 +2331,19 @@ def _arange_index_to_slice(idx):
         return None
     arange_node, offset = sym_match
     _, arange_stop, _ = arange_node.owner.inputs
+    stop_is_axis_length = _is_shape_of_x_at(
+        arange_stop,
+        x,
+        axis,
+        shape_feature=getattr(fgraph, "shape_feature", None),
+    )
     arange_stop = _eager_scalar(arange_stop)
     if isinstance(arange_stop, TensorVariable) and arange_stop.type.dtype != "int64":
         arange_stop = arange_stop.astype("int64")
     offset = _eager_scalar(offset)
     if not _is_provably_non_negative(offset):
         return None
-    if not _is_provably_non_negative(arange_stop):
+    if not (stop_is_axis_length or _is_provably_non_negative(arange_stop)):
         return None
     stop = eager_add_zero(arange_stop, offset)
     return slice(offset, stop)
@@ -2471,7 +2479,7 @@ def local_adv_idx_to_diagonal(fgraph, node):
 
 @register_canonicalize("shape_unsafe")
 @register_specialize("shape_unsafe")
-@node_rewriter([AdvancedSubtensor])
+@node_rewriter([AdvancedSubtensor, AdvancedIncSubtensor])
 def local_adv_idx_to_slice(fgraph, node):
     """Rewrite a single arange-shaped advanced index to a basic slice.
 
@@ -2479,8 +2487,18 @@ def local_adv_idx_to_slice(fgraph, node):
     ``base[..., offset:offset+d, ...]``. Tagged ``shape_unsafe``: the slice
     silently truncates when the gather would be out-of-bounds, masking the
     ``IndexError`` the original ``AdvancedSubtensor`` would raise.
+
+    A ``set`` or ``inc`` at the same index becomes the basic write into the slice:
+
+    .. code::
+
+        x[arange(d) + offset].set(v) -> x[offset:offset + d].set(v)
     """
-    var, *idx_inputs = node.inputs
+    is_write = isinstance(node.op, AdvancedIncSubtensor)
+    if is_write:
+        var, value, *idx_inputs = node.inputs
+    else:
+        var, *idx_inputs = node.inputs
     indices = list(indices_from_subtensor(idx_inputs, node.op.idx_list))
     indices += [slice(None)] * (var.type.ndim - len(indices))
 
@@ -2491,12 +2509,14 @@ def local_adv_idx_to_slice(fgraph, node):
         return None
 
     [axis] = adv_axes
-    sl = _arange_index_to_slice(indices[axis])
+    sl = _arange_index_to_slice(fgraph, indices[axis], var, axis)
     if sl is None:
         return None
     new_indices = list(indices)
     new_indices[axis] = sl
     out = var[tuple(new_indices)]
+    if is_write:
+        out = inc_subtensor(out, value, set_instead_of_inc=node.op.set_instead_of_inc)
     copy_stack_trace(node.outputs[0], out)
     return [out]
 

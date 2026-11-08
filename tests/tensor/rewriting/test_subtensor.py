@@ -100,6 +100,29 @@ def test_local_useless_inc_subtensor(op, s):
     np.testing.assert_array_equal(f_shape(dx, dy), expected)
 
 
+@pytest.mark.parametrize(
+    "index, covers_axis",
+    [
+        pytest.param(lambda n: pt.arange(n), True, id="arange"),
+        pytest.param(lambda n: slice(None, n), True, id="slice_to_length"),
+        pytest.param(lambda n: pt.arange(n - 1), False, id="partial_arange"),
+    ],
+)
+def test_local_useless_inc_subtensor_of_whole_axis(index, covers_axis):
+    n = pt.lscalar("n")
+    value = pt.vector("value")
+    out = pt.zeros((n,))[index(n)].set(value)
+
+    rewrite_kw = dict(include=("ShapeOpt", "canonicalize"))
+    result = utt.RewriteTester([n, value], [out], **rewrite_kw)
+
+    removals = ("local_adv_idx_to_slice", "local_useless_inc_subtensor")
+    result.assert_graph(
+        value if covers_axis else rewrite_graph(out, **rewrite_kw, exclude=removals)
+    )
+    result.assert_eval(4, np.arange(4.0 if covers_axis else 3.0))
+
+
 def test_local_useless_setsubtensor_alloc_empty():
     """SetSubtensor(AllocEmpty(1, n), y, :1) -> y when y fills the buffer.
 
@@ -199,7 +222,7 @@ def test_local_add_of_sparse_write():
 
     # inc-into-zeros with unique constant indices is rewritten.
     out_inc = x + pt.zeros(x.shape)[np.array([1, 3])].inc(v)
-    rewritten_inc = rewrite_graph(out_inc)
+    rewritten_inc = rewrite_graph(out_inc, include=[], custom_rewrite=sparse_rewriter)
     utt.assert_equal_computations(
         [rewritten_inc], [x[np.array([1, 3])].inc(v)], strict_dtype=False
     )
@@ -2172,11 +2195,11 @@ def test_slice_read_of_write():
     rewritten = rewrite_graph(out, **rw_kw)
     utt.assert_equal_computations([rewritten], [val])
 
-    # Partial overlap: write [0,2,4], read [:3] -> buf[:3][[0,2]].set(val[:2])
+    # Partial overlap: write [0,2,4], read [:3] -> buf[:3][::2].set(val[:2])
     write_idx = pt.constant(np.array([0, 2, 4], dtype="int64"))
     out = buf[write_idx].set(val)[:3]
     rewritten = rewrite_graph(out, **rw_kw)
-    expected = buf[:3][np.array([0, 2])].set(val[:2])
+    expected = buf[:3][::2].set(val[:2])
     utt.assert_equal_computations([rewritten], [expected])
 
     # No overlap: write [3,4], read [:2] -> buf[:2]
@@ -3605,6 +3628,31 @@ class TestArangeRewrites:
         rewritten = rewrite_graph(out, **self.rewrite_kw)
         expected = x[: pt.cast(n, "int64")]
         utt.assert_equal_computations([rewritten], [expected], strict_dtype=False)
+
+    @pytest.mark.parametrize("write", ["set", "inc"])
+    def test_write_at_constant_arange(self, write):
+        x = pt.vector("x", shape=(10,))
+        value = pt.vector("value", shape=(4,))
+        idx = pt.constant(np.array([2, 4, 6, 8], dtype=np.int64))
+
+        result = utt.RewriteTester(
+            [x, value], [getattr(x[idx], write)(value)], **self.rewrite_kw
+        )
+
+        result.assert_graph(getattr(x[2::2], write)(value))
+        result.assert_eval(np.arange(10.0), np.arange(4.0))
+
+    def test_arange_of_axis_length_reads_and_writes_whole_axis(self):
+        x = pt.vector("x")
+        value = pt.vector("value")
+        idx = pt.arange(x.shape[0])
+
+        result = utt.RewriteTester(
+            [x, value], [x[idx], x[idx].inc(value)], **self.rewrite_kw
+        )
+
+        result.assert_graph(x, x + value)
+        result.assert_eval(np.arange(4.0), np.ones(4))
 
     def test_uniformly_negative_constant_does_not_rewrite(self):
         """A constant arange whose first value is negative doesn't rewrite; numpy

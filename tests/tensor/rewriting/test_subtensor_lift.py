@@ -73,6 +73,7 @@ from pytensor.tensor.shape import Shape_i, SpecifyShape, _shape
 from pytensor.tensor.special import softmax
 from pytensor.tensor.subtensor import (
     AdvancedIncSubtensor,
+    IncSubtensor,
     Subtensor,
 )
 from tests.unittest_tools import RewriteTester, assert_equal_computations
@@ -1794,7 +1795,9 @@ class TestExtractDiagLiftPass:
 
         # The partial-coverage read at offset=3 keeps exactly one scatter write.
         on_topo = f_on.maker.fgraph.toposort()
-        n_writes = sum(isinstance(n.op, AdvancedIncSubtensor) for n in on_topo)
+        n_writes = sum(
+            isinstance(n.op, IncSubtensor | AdvancedIncSubtensor) for n in on_topo
+        )
         assert n_writes == 1
 
         value = np.asarray(np.nan, dtype=fill_value.dtype)
@@ -2745,6 +2748,19 @@ class TestSparseWrites:
                 *values
             ),
         )
+
+    def test_diagonal_write_of_dynamic_size_sums_to_its_values(self):
+        n = pt.lscalar("n")
+        value = pt.vector("value")
+        positions = pt.arange(n)
+        out = pt.zeros((n, n))[positions, positions].inc(value).sum(axis=0)
+
+        result = RewriteTester(
+            [n, value], [out], include=("ShapeOpt", "canonicalize", "specialize")
+        )
+
+        result.assert_graph(value)
+        result.assert_eval(3, np.array([1.0, 2.0, 3.0]))
 
     def test_transpose_of_paired_write(self):
         result = RewriteTester([self.value], [self.written.T])
