@@ -155,6 +155,29 @@ def test_reciprocal(v, dtype):
     )
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_float_floor_div(dtype):
+    # Cover quotients that round up to an integer, infinities, and zero divisors.
+    x = pt.vector("x", dtype=dtype)
+    y = pt.vector("y", dtype=dtype)
+    x_test = np.array(
+        [3.0, 7.5, -7.5, -3.0, -7.5, 0.5, 7.0, 1.0, -1.0, 0.0], dtype=dtype
+    )
+    y_test = np.array(
+        [-0.3, -0.3, 0.3, 0.3, np.inf, -np.inf, 2.0, 0.0, 0.0, 0.0], dtype=dtype
+    )
+    compare_numba_and_py([x, y], [pt.floor_div(x, y)], [x_test, y_test])
+
+
+def test_float_floor_div_mixed_dtypes():
+    x = pt.fvector("x")
+    y = pt.lvector("y")
+    x_test = np.array([2**25], dtype="float32")
+    # NumPy promotes both operands to float64, preserving 2**24 + 1 exactly.
+    y_test = np.array([2**24 + 1], dtype="int64")
+    compare_numba_and_py([x, y], pt.floor_div(x, y), [x_test, y_test])
+
+
 @pytest.mark.parametrize("composite", (False, True))
 def test_isnan(composite):
     # Testing with tensor just to make sure Elemwise does not revert the scalar behavior of fastmath

@@ -27,6 +27,7 @@ from pytensor.scalar.basic import (
     Clip,
     Composite,
     Identity,
+    IntDiv,
     Mul,
     Pow,
     Reciprocal,
@@ -270,6 +271,21 @@ def numba_funcify_Sign(op, node, **kwargs):
     return complex_sign, scalar_op_cache_key(
         op, complex_dtype=node.outputs[0].type.dtype
     )
+
+
+@register_scalar_funcify(IntDiv)
+def numba_funcify_IntDiv(op, node, **kwargs):
+    # Numba's np.floor_divide floors the rounded quotient for floats.
+    # Use // for NumPy's remainder-based rounding.
+    # https://github.com/numba/numba/issues/8742
+    if not node.outputs[0].type.dtype.startswith("float"):
+        return numba_funcify_ScalarOp(op, node, **kwargs)
+
+    @numba_basic.numba_njit(error_model="numpy")
+    def floor_div(x, y):
+        return x // y
+
+    return floor_div, scalar_op_cache_key(op, cache_version=2)
 
 
 @register_scalar_funcify(Switch)
