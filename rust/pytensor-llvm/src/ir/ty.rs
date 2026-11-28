@@ -49,6 +49,17 @@ impl Ty {
         }
     }
 
+    /// The element types of a cast from `self` to `to`: their own for scalars, their
+    /// elements for vectors of one length (casts convert element by element). None
+    /// for a vector and a scalar, or vectors of different lengths.
+    pub fn cast_elements<'t>(&'t self, to: &'t Ty) -> Option<(&'t Ty, &'t Ty)> {
+        match (self, to) {
+            (Ty::Vector(a, n), Ty::Vector(b, m)) if n == m => Some((a, b)),
+            (Ty::Vector(..), _) | (_, Ty::Vector(..)) => None,
+            _ => Some((self, to)),
+        }
+    }
+
     pub fn int_bits(&self) -> Option<u32> {
         match self {
             Ty::Int(b) => Some(*b),

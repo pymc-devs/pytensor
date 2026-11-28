@@ -833,8 +833,9 @@ impl Cx<'_> {
 
     fn int_cast(&self, what: &str, f: CastFn, v: &Value, to: &Ty, widen: bool) -> PyResult<Value> {
         self.open()?;
-        match (v.ty.int_bits(), to.int_bits()) {
-            (Some(a), Some(b)) if (widen && b > a) || (!widen && b < a) => {
+        let bits = v.ty.cast_elements(to).map(|(a, b)| (a.int_bits(), b.int_bits()));
+        match bits {
+            Some((Some(a), Some(b))) if (widen && b > a) || (!widen && b < a) => {
                 self.cast(what, f, v, to)
             }
             _ => err(format!("{what} from {} to {}", v.ty, to)),
@@ -1364,23 +1365,25 @@ impl Cx<'_> {
 
     fn fptrunc(&self, v: Value, to: PyType) -> PyResult<Value> {
         self.open()?;
-        match (v.ty.float_bits(), to.0.float_bits()) {
-            (Some(a), Some(b)) if b < a => self.cast("fptrunc", c::LLVMBuildFPTrunc, &v, &to.0),
+        let bits = v.ty.cast_elements(&to.0).map(|(a, b)| (a.float_bits(), b.float_bits()));
+        match bits {
+            Some((Some(a), Some(b))) if b < a => self.cast("fptrunc", c::LLVMBuildFPTrunc, &v, &to.0),
             _ => err(format!("fptrunc from {} to {}", v.ty, to.0)),
         }
     }
 
     fn fpext(&self, v: Value, to: PyType) -> PyResult<Value> {
         self.open()?;
-        match (v.ty.float_bits(), to.0.float_bits()) {
-            (Some(a), Some(b)) if b > a => self.cast("fpext", c::LLVMBuildFPExt, &v, &to.0),
+        let bits = v.ty.cast_elements(&to.0).map(|(a, b)| (a.float_bits(), b.float_bits()));
+        match bits {
+            Some((Some(a), Some(b))) if b > a => self.cast("fpext", c::LLVMBuildFPExt, &v, &to.0),
             _ => err(format!("fpext from {} to {}", v.ty, to.0)),
         }
     }
 
     fn fptosi(&self, v: Value, to: PyType) -> PyResult<Value> {
         self.open()?;
-        if !v.ty.is_float() || !to.0.is_int() {
+        if !v.ty.cast_elements(&to.0).is_some_and(|(a, b)| a.is_float() && b.is_int()) {
             return err(format!("fptosi from {} to {}", v.ty, to.0));
         }
         self.cast("fptosi", c::LLVMBuildFPToSI, &v, &to.0)
@@ -1388,7 +1391,7 @@ impl Cx<'_> {
 
     fn fptoui(&self, v: Value, to: PyType) -> PyResult<Value> {
         self.open()?;
-        if !v.ty.is_float() || !to.0.is_int() {
+        if !v.ty.cast_elements(&to.0).is_some_and(|(a, b)| a.is_float() && b.is_int()) {
             return err(format!("fptoui from {} to {}", v.ty, to.0));
         }
         self.cast("fptoui", c::LLVMBuildFPToUI, &v, &to.0)
@@ -1396,7 +1399,7 @@ impl Cx<'_> {
 
     fn sitofp(&self, v: Value, to: PyType) -> PyResult<Value> {
         self.open()?;
-        if !v.ty.is_int() || !to.0.is_float() {
+        if !v.ty.cast_elements(&to.0).is_some_and(|(a, b)| a.is_int() && b.is_float()) {
             return err(format!("sitofp from {} to {}", v.ty, to.0));
         }
         self.cast("sitofp", c::LLVMBuildSIToFP, &v, &to.0)
@@ -1404,7 +1407,7 @@ impl Cx<'_> {
 
     fn uitofp(&self, v: Value, to: PyType) -> PyResult<Value> {
         self.open()?;
-        if !v.ty.is_int() || !to.0.is_float() {
+        if !v.ty.cast_elements(&to.0).is_some_and(|(a, b)| a.is_int() && b.is_float()) {
             return err(format!("uitofp from {} to {}", v.ty, to.0));
         }
         self.cast("uitofp", c::LLVMBuildUIToFP, &v, &to.0)

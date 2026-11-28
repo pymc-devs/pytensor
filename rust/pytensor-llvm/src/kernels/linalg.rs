@@ -46,10 +46,6 @@ pub trait Float:
     fn abs(self) -> Self;
     fn ln(self) -> Self;
     fn from_f64(x: f64) -> Self;
-
-    /// `self + a * b`, fused when the caller was compiled with FMA (see
-    /// `gemv_short_rows`).
-    fn madd<const FMA: bool>(self, a: Self, b: Self) -> Self;
 }
 
 macro_rules! float {
@@ -73,11 +69,6 @@ macro_rules! float {
             #[inline(always)]
             fn from_f64(x: f64) -> Self {
                 x as $t
-            }
-
-            #[inline(always)]
-            fn madd<const FMA: bool>(self, a: Self, b: Self) -> Self {
-                if FMA { a.mul_add(b, self) } else { self + a * b }
             }
         }
     )*};
@@ -216,7 +207,7 @@ impl<T: Float> FaerKernel for Dot<T> {
         let mut out = args.outputs.array::<T>(ctx, 0, self.mode, shape)?;
         // a vector on the left is a row, one on the right a column; the result of
         // vector . matrix is a row
-        matmul(ctx, &a, &b, &mut out, sa.len() == 1, par);
+        matmul(&a, &b, &mut out, sa.len() == 1, par);
         Ok(())
     }
 
@@ -231,162 +222,18 @@ impl<T: Float> FaerKernel for Dot<T> {
     }
 }
 
-/// Rows up to this length go through `gemv_short_rows`; longer ones through faer.
-const SHORT_ROW: usize = 64;
-
 /// `out = a b`, with `a` a matrix or a row, `b` a matrix or a column, `out` of the
 /// product's shape (a vector result is a row if `out_as_row`).
 #[inline(always)]
 fn matmul<T: Float>(
-    ctx: &mut PtCtx,
     a: &Array<T>,
     b: &Array<T>,
     out: &mut ArrayMut<T>,
     out_as_row: bool,
     par: Par,
 ) {
-    let (lhs, rhs, mut dst) = (a.matrix(true), b.matrix(false), out.matrix_mut(out_as_row));
-    let (m, n) = (lhs.nrows(), rhs.ncols());
-    // matrix times vector: (the matrix, the vector, the result)
-    let gemv = if n == 1 {
-        Some((lhs, rhs.col(0), dst.rb_mut().col_mut(0)))
-    } else if m == 1 {
-        Some((
-            rhs.transpose(),
-            lhs.row(0).transpose(),
-            dst.rb_mut().row_mut(0).transpose_mut(),
-        ))
-    } else {
-        None
-    };
-    if let Some((matrix, x, y)) = gemv {
-        let (rows, k) = (matrix.nrows(), matrix.ncols());
-        // contiguous short rows (X @ beta with X row-major), where general kernels
-        // do poorly
-        if matrix.col_stride() == 1 && k <= SHORT_ROW && rows >= 4 {
-            let x = if x.row_stride() == 1 {
-                x.as_ptr()
-            } else {
-                let adjacent = scratch::<T>(ctx, k);
-                for (j, value) in adjacent.iter_mut().enumerate() {
-                    value.write(x[j]);
-                }
-                adjacent.as_ptr() as *const T
-            };
-            // SAFETY: `matrix` has `rows` rows of `k` adjacent elements, `row_stride`
-            // apart; `x` points to `k` adjacent initialized elements (the vector's
-            // own, or the copy just made); `y` has `rows` elements `row_stride`
-            // apart, ours to write.
-            unsafe {
-                simd::gemv_short_rows(
-                    rows,
-                    k,
-                    matrix.as_ptr(),
-                    matrix.row_stride(),
-                    x,
-                    y.as_ptr_mut(),
-                    y.row_stride(),
-                )
-            };
-            return;
-        }
-    }
+    let (lhs, rhs, dst) = (a.matrix(true), b.matrix(false), out.matrix_mut(out_as_row));
     faer::linalg::matmul::matmul(dst, faer::Accum::Replace, lhs, rhs, T::one_impl(), par);
-}
-
-/// The hand-written loops, on raw pointers.
-mod simd {
-    // raw-pointer work is the whole body of these functions, so unsafe operations
-    // aren't wrapped one by one; the one entry point documents what they need
-    #![allow(unsafe_op_in_unsafe_fn)]
-
-    use super::Float;
-
-    /// y = A x for A with contiguous, short rows (k small), where general gemv kernels do
-    /// poorly: 4 rows at a time, 4 independent lanes along each row (so LLVM vectorizes
-    /// without reassociating), x contiguous.
-    #[inline(always)]
-    unsafe fn gemv_short_rows_impl<T: Float, const FMA: bool>(
-        m: usize,
-        k: usize,
-        a: *const T,
-        rsa: isize,
-        x: *const T,
-        y: *mut T,
-        incy: isize,
-    ) {
-        const L: usize = 4;
-        let kl = k - k % L;
-        let mut i = 0;
-        while i + 4 <= m {
-            let rows = [0, 1, 2, 3].map(|r| a.offset((i + r) as isize * rsa));
-            let mut acc = [[T::default(); L]; 4];
-            let mut j = 0;
-            while j < kl {
-                for r in 0..4 {
-                    for l in 0..L {
-                        acc[r][l] = acc[r][l].madd::<FMA>(*rows[r].add(j + l), *x.add(j + l));
-                    }
-                }
-                j += L;
-            }
-            for r in 0..4 {
-                let mut s = (acc[r][0] + acc[r][1]) + (acc[r][2] + acc[r][3]);
-                for j in kl..k {
-                    s = s.madd::<FMA>(*rows[r].add(j), *x.add(j));
-                }
-                *y.offset((i + r) as isize * incy) = s;
-            }
-            i += 4;
-        }
-        while i < m {
-            let row = a.offset(i as isize * rsa);
-            let mut s = T::default();
-            for j in 0..k {
-                s = s.madd::<FMA>(*row.add(j), *x.add(j));
-            }
-            *y.offset(i as isize * incy) = s;
-            i += 1;
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn gemv_short_rows_avx2<T: Float>(
-        m: usize,
-        k: usize,
-        a: *const T,
-        rsa: isize,
-        x: *const T,
-        y: *mut T,
-        incy: isize,
-    ) {
-        gemv_short_rows_impl::<T, true>(m, k, a, rsa, x, y, incy)
-    }
-
-    /// `y = A x` for `m` rows of `k` adjacent elements, `rsa` elements apart, `x` of `k`
-    /// adjacent elements, and `y` of `m` elements `incy` apart. (The crate is built for
-    /// baseline x86-64; this picks the AVX2+FMA version when the machine has it.)
-    ///
-    /// # Safety
-    /// The pointers are valid for those elements, and `y` overlaps neither `A` nor `x`.
-    pub unsafe fn gemv_short_rows<T: Float>(
-        m: usize,
-        k: usize,
-        a: *const T,
-        rsa: isize,
-        x: *const T,
-        y: *mut T,
-        incy: isize,
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                return gemv_short_rows_avx2(m, k, a, rsa, x, y, incy);
-            }
-        }
-        gemv_short_rows_impl::<T, false>(m, k, a, rsa, x, y, incy)
-    }
 }
 
 // ------------------------------------------------------------------ Cholesky

@@ -445,6 +445,36 @@ def test_dot_static_lengths(dtype):
     assert f.maker.linker.stats.n_rust_kernels == 1
 
 
+def test_dot_of_other_dtypes():
+    """Operands of other dtypes than the float result: generated code converts them as
+    it loads them, faer gets converted copies. In every layout, with lengths only known
+    at run time, and static ones: a row times an int32 matrix of weights, and the
+    transposed weights, column-major, times a vector."""
+    x, w = pt.matrix("x"), pt.matrix("w", dtype="int32")
+    u, s = pt.vector("u", dtype="float32"), pt.vector("s", dtype="uint8")
+    m = pt.matrix("m", dtype="bool")
+    r, ws = pt.tensor("r", shape=(1, 19)), pt.tensor("ws", dtype="int32", shape=(19, 13))
+    outs = [pt.dot(x, w), pt.dot(w, u), pt.dot(x, s), pt.dot(u, m)]
+    f = pytensor.function(
+        [x, w, u, s, m, r, ws],
+        [*outs, pt.dot(r, ws), pt.dot(ws.T, r[0])],
+        mode=NO_FALLBACK,
+    )
+    assert [o.dtype for o in outs] == ["float64", "float64", "float64", "float32"]
+    rv, wsv = rng.normal(size=(1, 19)), rng.integers(-3, 4, size=(19, 13), dtype="int32")
+    for i, j, k in [(13, 11, 9), (3, 0, 2), (50, 50, 50)]:
+        xv, uv = rng.normal(size=(i, j)), rng.normal(size=k).astype("float32")
+        wv = rng.integers(-3, 4, size=(j, k), dtype="int32")
+        sv, mv = rng.integers(0, 256, size=j, dtype="uint8"), rng.random((k, i)) < 0.5
+        for xl in _layouts(xv):
+            for wl in _layouts(wv):
+                got = f(xl, wl, uv, sv, mv, rv, wsv)
+                want = [xv @ wv, wv @ uv, xv @ sv, uv @ mv, rv @ wsv, wsv.T @ rv[0]]
+                for g, w_ in zip(got, want, strict=True):
+                    tol = 1e-4 if g.dtype == "float32" else 1e-10
+                    np.testing.assert_allclose(g, w_, rtol=tol, atol=tol * (j + 1))
+
+
 def test_batched_dot():
     """matmul of stacks of small matrices: BatchedDot (and Blockwise for a broadcast
     batch) loops over generated products, with static and dynamic lengths."""

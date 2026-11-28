@@ -199,8 +199,8 @@ def test_compiled_module_keeps_its_ir():
 
 
 def test_vectors():
-    """Vector arithmetic, splats and reductions; vector loads and stores need only the
-    element's alignment."""
+    """Vector arithmetic, splats, casts and reductions; vector loads and stores need
+    only the element's alignment."""
     v4 = ir.Type.vector(ir.f64, 4)
     assert (v4.lanes, v4.element, str(v4)) == (4, ir.f64, "<4 x double>")
     m, f, b = _function([ir.ptr, ir.f64], ir.f64)
@@ -208,14 +208,19 @@ def test_vectors():
     # one element past the start: not 32-byte aligned
     x = b.load(v4, b.gep(ir.f64, p, 1))
     y = b.intrinsic(ir.Intrinsic.FmulAdd, [x, b.splat(s, 4), 1.0])  # literal: a splat
+    # casts convert element by element, between vectors of one length
+    i4 = ir.Type.vector(ir.i32, 4)
+    y = b.fadd(y, b.sitofp(b.splat(b.i32(-1), 4), v4))
+    with pytest.raises(ValueError, match="sitofp from <4 x i32> to double"):
+        b.sitofp(b.zero(i4), ir.f64)
     b.store(b.insert_element(y, 0.0, 3), b.gep(ir.f64, p, 1))
     with pytest.raises(ValueError, match="element 4 of a vector of 4"):
         b.extract_element(y, 4)
     b.ret(b.fadd(b.reduce_fadd(y), b.extract_element(y, 0)))
     buf = (ctypes.c_double * 5)(*range(5))
     fn = _compile(m, ctypes.c_double, ctypes.c_void_p, ctypes.c_double)
-    assert fn(buf, 2.0) == (3 + 5 + 7 + 9) + 3
-    assert list(buf) == [0, 3, 5, 7, 0]
+    assert fn(buf, 2.0) == (2 + 4 + 6 + 8) + 2
+    assert list(buf) == [0, 2, 4, 6, 0]
 
 
 def test_stubs_list_the_builders_methods():
