@@ -417,6 +417,14 @@ def _emit_steps(
     release_after = release_after or {}
     owned: dict[ValueId, Slot] = {}  # slots whose owner is a runtime buffer
     layouts: dict[ValueId, Layout] = {}  # of what the steps produced
+    # The owners of `owned`, in a table a failing step releases them from: one loop
+    # over the table, the same for every step. Releasing the slots one by one there
+    # would emit, at every step, a release of every buffer held at that point.
+    capacity = sum(len(step.outputs) for step in steps)
+    held = b.alloca(ir.Type.array(ir.ptr, max(capacity, 1)))
+    if capacity:
+        b.store(b.zero(ir.Type.array(ir.ptr, capacity)), held)
+    held_at: dict[ValueId, int] = {}  # the entry of each slot of `owned`
     if profile is not None:
         cells = linked(cg, profile)
         profiling = b.ne(b.load(ir.i64, cells), b.i64(0))
@@ -531,6 +539,7 @@ def _emit_steps(
                     slot = Slot.alloca(b, ndim)
                     if not in_scratch:
                         owned[value_id] = slot
+                        held_at[value_id] = len(held_at)
                 args.append(slot.pointer)
                 slot_reads.append(_SlotRead(value_id, slot, output, in_scratch))
 
@@ -545,11 +554,17 @@ def _emit_steps(
                     b.gep(ir.i64, cells, PROFILE_ITEMS + n),
                     b.sub(b.rt_clock_ns(), b.load(ir.i64, start)),
                 )
+        # the slots are written also when the call fails
+        for read in slot_reads:
+            if read.value_id in owned:
+                entry = b.gep(ir.ptr, held, held_at[read.value_id])
+                b.store(read.slot.owner(b), entry)
         failed = b.ne(rc, 0)
         with b.if_(failed):
             b.rt_error_context(ctx, " ".join(step.description.split())[:200])
-            for slot in owned.values():
-                slot.release(b, ctx)
+            if held_at:
+                with b.loop(b.i64(len(held_at))) as i:
+                    b.rt_decref(ctx, b.load(ir.ptr, b.gep(ir.ptr, held, i)))
             b.ret(rc)
 
         for value_id, pointer, scalar_ir_type in scalar_reads:
@@ -574,6 +589,7 @@ def _emit_steps(
             slot = owned.pop(value_id, None)
             if slot is not None:
                 slot.release(b, ctx)
+                b.store(b.null(), b.gep(ir.ptr, held, held_at[value_id]))
     return written, list(owned.values())
 
 

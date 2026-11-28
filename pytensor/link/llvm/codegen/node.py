@@ -22,7 +22,11 @@ from pytensor.link.llvm.codegen.interface import (
 from pytensor.link.llvm.codegen.num import constant, store
 from pytensor.link.llvm.codegen.types import ir, ir_type, memory_type
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.implementation import GENERATED, Implementation
+from pytensor.link.llvm.planning.implementation import (
+    GENERATED,
+    Implementation,
+    OwnModule,
+)
 from pytensor.link.llvm.planning.signature import (
     Output,
     Passing,
@@ -98,28 +102,38 @@ def node_function(
     signature: Signature,
     scratch_outputs: Collection[int] = frozenset(),
     parallel: bool | None = None,
+    exported: bool = False,
 ) -> NodeFunction:
-    """Build the LLVM function of `node` in `unit`, always inlined: its parameters from
-    `signature` (`node_signature` for `implementation`), its body written by
-    `implementation`.
+    """Build the LLVM function of `node` in `unit`, always inlined unless `exported`:
+    its parameters from `signature` (`node_signature` for `implementation`), its body
+    written by `implementation`.
 
     * `scratch_outputs`: positions of the outputs that are temporaries of the code
       around it: they go into its scratch memory instead of runtime buffers, where the
       implementation allocates through codegen (`NodeFunction.in_scratch`);
     * `parallel`: may its loops run in parallel? (None: as `unit`'s options say; the
-      code around it passes False inside a parallel loop).
+      code around it passes False inside a parallel loop);
+    * `exported`: the function is exported instead, for the code of other modules to
+      call (`kernel.build_own_module`), and not forced inline.
+
+    The function of a step compiled in a module of its own (`OwnModule`) calls that
+    module's exported node function with its own parameters.
     """
     function = unit.module.function(
         name,
         param_types(signature),
         ir.i32,
-        inline=ir.Inline.Always,
+        exported=exported,
+        inline=ir.Inline.Default if exported else ir.Inline.Always,
         debug_name=_debug_name(node),
     )
     b = function.builder()
     params = iter(function.params)
     ctx, config = next(params), next(params)
     cg = Codegen(b, ctx, config, unit, name=name, parallel=parallel)
+    if isinstance(implementation, OwnModule):
+        _call_own_module(cg, implementation, signature, list(params))
+        return NodeFunction(function, signature, unit.links)
     folded, writable = signature.folded_values, signature.writable
     in_scratch = (
         frozenset(scratch_outputs)
@@ -142,6 +156,33 @@ def node_function(
     if not b.terminated:
         b.ret(0)
     return NodeFunction(function, signature, unit.links, in_scratch=in_scratch)
+
+
+def _call_own_module(
+    cg: Codegen,
+    implementation: OwnModule,
+    signature: Signature,
+    params: Sequence[ir.Value],
+) -> None:
+    """The body of the function of a step compiled in a module of its own: a call of
+    that module's node function (`NODE`), which has the same parameters, through the
+    link table. Its scratch memory is released after the call, also when it fails, as
+    around a kernel."""
+    from pytensor.link.llvm.codegen.call import linked
+    from pytensor.link.llvm.codegen.kernel_module import NODE
+
+    b = cg.b
+    module = cg.unit.own_modules[implementation]
+    if module.signature != signature:
+        raise AssertionError(
+            f"{implementation.description}: its module was built for another signature"
+        )
+    index = cg.links.link_function(module, NODE)
+    mark = b.rt_scratch_mark(cg.ctx)
+    rc = b.call_ptr(linked(cg, index), [cg.ctx, linked(cg, index + 1), *params], ir.i32)
+    assert rc is not None
+    b.rt_scratch_release(cg.ctx, mark)
+    b.ret(rc)
 
 
 def build_node_function(

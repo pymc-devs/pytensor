@@ -14,6 +14,7 @@ from pytensor.link.llvm.codegen.context import Codegen
 from pytensor.link.llvm.codegen.errors import ExceptionTable
 from pytensor.link.llvm.codegen.kernel_module import (
     KERNEL,
+    NODE,
     CodegenOptions,
     KernelModule,
     PlanGraph,
@@ -242,10 +243,12 @@ def build_own_module(
     exceptions: ExceptionTable,
 ) -> KernelModule:
     """Build the module of a step the planner compiles on its own (`OwnModule`): its
-    node function, from the step's signature, wrapped as a kernel.
+    node function, from the step's signature, exported as `NODE` and wrapped as a
+    kernel.
 
-    The program builds these before its own function, which calls them, and links them
-    with it. For example, an Elemwise of the program without a Rust kernel becomes a
+    The program builds these before its own function, which calls their node
+    functions directly, with the parameters of the step's signature, and links them
+    with it. The kernel is for callers outside generated code. For example, an Elemwise of the program without a Rust kernel becomes a
     module `node_Elemwise` specialized for its inputs' layouts. Their error codes go
     into the program's `exceptions`."""
     implementation = step.implementation
@@ -255,7 +258,10 @@ def build_own_module(
     unit = KernelModule.new(
         f"node_{type(node.op).__name__}", options, plan_graph, exceptions
     )
-    function = node_function(unit, "node", node, implementation.inner, step.signature)
+    function = node_function(
+        unit, NODE, node, implementation.inner, step.signature, exported=True
+    )
+    unit.signature = step.signature
     unit.description = implementation.description
     unit.module.label = "ptl:" + " ".join(implementation.description.split())[:160]
     build_kernel_wrapper(unit, function)

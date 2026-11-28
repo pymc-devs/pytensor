@@ -161,7 +161,8 @@ def test_large_static_temporaries_of_a_batch_loop_are_taken_once():
     x = pt.matrix("x", shape=(5, 200))
     f = pytensor.function([x], Blockwise(core, signature="(n)->(n)")(x), mode=STRICT)
     ir = f.maker.linker.ir(optimized=True)
-    kernel = next(fn for fn in ir.split("\ndefine")[1:] if "@ptl_rt_scratch(" in fn)
+    functions = [fn.split("\n}\n")[0] for fn in ir.split("\ndefine")[1:]]
+    kernel = next(fn for fn in functions if "@ptl_rt_scratch(" in fn)
     entry, rest = kernel.split("\n\n", 1)
     assert entry.count("@ptl_rt_scratch(") > 0
     assert "@ptl_rt_scratch(" not in rest

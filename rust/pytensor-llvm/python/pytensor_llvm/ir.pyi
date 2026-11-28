@@ -284,7 +284,9 @@ class Builder:
     def splat(self, value: Value, n: int) -> Value:
         """A vector of `n` copies of `value`."""
     def extract_element(self, vector: Value, index: Operand) -> Value: ...
-    def insert_element(self, vector: Value, value: Operand, index: Operand) -> Value: ...
+    def insert_element(
+        self, vector: Value, value: Operand, index: Operand
+    ) -> Value: ...
     def reduce_fadd(self, vector: Value) -> Value:
         """The sum of the elements of a float vector."""
     def fold(

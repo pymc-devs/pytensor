@@ -1,14 +1,17 @@
-"""Calls from generated code to other kernels.
+"""Calls from generated code to kernels, and the link table.
 
-Rust kernels, numba kernels and separately compiled code all have the kernel ABI.
-Generated code calls them all the same way (`call_kernel`): it packs the arguments into
-`PtArray`s (with the number of axes and the dtype of each), calls the kernel through its
-entry in the link table and reads back what the kernel wrote. A node run by such a kernel
-has a node function like any other, whose body is the call (`implementation.RustKernel`,
-`NumbaKernel`, `OwnModule`), so units, programs and generated loops can contain it.
+Rust and numba kernels have the kernel ABI. Generated code calls them all the same way
+(`call_kernel`): it packs the arguments into `PtArray`s (with the number of axes and
+the dtype of each), calls the kernel through its entry in the link table and reads back
+what the kernel wrote. A node run by such a kernel has a node function like any other,
+whose body is the call (`implementation.RustKernel`, `NumbaKernel`), so units, programs
+and generated loops can contain it.
 
-The addresses (of the kernel and of its config) aren't part of the IR: they are entries
-of the calling kernel's link table, which is its config.
+Generated code of another module (`implementation.OwnModule`) is called directly
+instead, with the parameters of its node function (`LinkTable.link_function`).
+
+The addresses (of a kernel or function, and of its config) aren't part of the IR: they
+are entries of the calling code's link table, which is its config.
 """
 
 from __future__ import annotations
@@ -59,11 +62,6 @@ class Kernel:
     uses_pool: bool = False
 
 
-#: What generated code calls: a kernel available now, or generated code in a module of
-#: its own (`KernelModule`), compiled with the code calling it and linked then (`link`).
-type Callee = Kernel | KernelModule
-
-
 @dataclass
 class LinkTable:
     """The config of a generated kernel: pointer-sized entries holding the kernels it
@@ -77,21 +75,30 @@ class LinkTable:
     entries: list[int] = field(default_factory=list)
     _keep: list[object] = field(default_factory=list)
     _table: np.ndarray | None = None
-    #: (entry, module) of the modules linked, whose entries `link` writes
-    _modules: list[tuple[int, KernelModule]] = field(default_factory=list)
+    #: (entry, module, function) of the module functions linked, whose entries `link`
+    #: writes
+    _modules: list[tuple[int, KernelModule, str]] = field(default_factory=list)
     #: (itemsize, contents) -> entry of the arrays linked (equal ones share one)
     _arrays: dict[tuple[int, bytes], int] = field(default_factory=dict)
 
-    def link_kernel(self, callee: Callee) -> int:
+    def link_kernel(self, callee: Kernel) -> int:
         """The entry of `callee`'s address (its config is in the next entry)."""
         self._check_open()
         k = len(self.entries)
-        if isinstance(callee, Kernel):
-            self.entries += [callee.address, callee.config]
-        else:
-            self.entries += [0, 0]
-            self._modules.append((k, callee))
+        self.entries += [callee.address, callee.config]
         self._keep.append(callee)
+        return k
+
+    def link_function(self, module: KernelModule, symbol: str) -> int:
+        """The entry of the address of `module`'s exported function `symbol` (the
+        module's config is in the next entry), written when the modules are linked.
+        For calls into generated code of another module, such as its node function
+        (`NODE`), with that function's own parameters."""
+        self._check_open()
+        k = len(self.entries)
+        self.entries += [0, 0]
+        self._modules.append((k, module, symbol))
+        self._keep.append(module)
         return k
 
     def link_array(self, array: np.ndarray, share: bool = True) -> int:
@@ -116,12 +123,13 @@ class LinkTable:
             self._table = np.array(self.entries or [0], dtype=np.uint64)
 
     def write_module_entries(self) -> None:
-        """Write the address and config of every module linked (once all are fixed and
-        compiled: `link`)."""
+        """Write the address and config of every module function linked (once all
+        modules are fixed and compiled: `link`)."""
         table = self._fixed()
-        for k, module in self._modules:
-            table[k : k + 2] = [module.address, module.config]
-            self.entries[k : k + 2] = [module.address, module.config]
+        for k, module, symbol in self._modules:
+            entries = [module.address_of(symbol), module.config]
+            table[k : k + 2] = entries
+            self.entries[k : k + 2] = entries
 
     @property
     def address(self) -> int:
@@ -164,7 +172,7 @@ class _Argument(NamedTuple):
 
 def call_kernel(
     cg: Codegen,
-    kernel: Callee,
+    kernel: Kernel,
     inputs: Sequence[KernelInput],
     outputs: Sequence[OutputDestination | None],
 ) -> None:
@@ -191,7 +199,21 @@ def call_kernel(
     args_of: list[_Argument] = []
     n_inputs = 0
 
-    def storage(values: Sequence[ir.Value]) -> ir.Value:
+    def storage(values: Sequence[ir.Value], read_only: bool = False) -> ir.Value:
+        """Memory holding `values` (a shape or strides). Constant ones that the kernel
+        only reads are a constant table of the module: storing them one by one in
+        every call is most of the code of a call with many arguments."""
+        constants = [v.const_int for v in values]
+        if (
+            read_only
+            and values
+            and all(
+                # exact through `const_array`, which takes floats
+                c is not None and abs(c) < 2**53
+                for c in constants
+            )
+        ):
+            return cg.unit.int_table(b, constants)  # type: ignore[arg-type]
         p = b.alloca(ir.Type.array(i64, max(len(values), 1)))
         for k, v in enumerate(values):
             b.store(v, b.gep(i64, p, k))
@@ -205,8 +227,8 @@ def call_kernel(
             args_of.append(
                 _Argument(
                     a.data,
-                    storage(a.shape),
-                    storage(a.strides),
+                    storage(a.shape, read_only=True),
+                    storage(a.strides, read_only=True),
                     len(a.shape),
                     scalar_type,
                 )
@@ -223,8 +245,8 @@ def call_kernel(
             args_of.append(
                 _Argument(
                     array.data,
-                    storage(array.shape),
-                    storage(array.strides),
+                    storage(array.shape, read_only=True),
+                    storage(array.strides, read_only=True),
                     len(array.shape),
                     array.scalar_type,
                 )
@@ -253,7 +275,7 @@ def call_kernel(
             )
         else:
             raise NotImplementedError(
-                f"{_name(kernel)}: a {type(destination).__name__} output"
+                f"{kernel.description}: a {type(destination).__name__} output"
             )
 
     args = b.alloca(ir.Type.array(ptarray, max(len(args_of), 1)))
@@ -269,7 +291,7 @@ def call_kernel(
         ptrs.append(p)
 
     index = cg.links.link_kernel(kernel)
-    if isinstance(kernel, Kernel) and kernel.uses_pool:
+    if kernel.uses_pool:
         cg.unit.uses_pool = True
     fn = linked(cg, index)
     config = linked(cg, index + 1)
@@ -310,12 +332,7 @@ def call_kernel(
         b.rt_decref(cg.ctx, owner)
 
 
-def _name(callee: Callee) -> str:
-    return callee.description if isinstance(callee, Kernel) else callee.module.name
-
-
 __all__ = [
-    "Callee",
     "Kernel",
     "LinkTable",
 ]
