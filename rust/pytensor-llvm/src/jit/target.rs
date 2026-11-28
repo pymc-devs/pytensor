@@ -76,6 +76,30 @@ pub fn vfabi_variants() -> Vec<(char, u32)> {
     }
 }
 
+/// The SIMD registers code for this target should be written for: (width in bits,
+/// number of registers). Emitters that keep tiles of a computation in registers, like
+/// Dot's microkernels, size them with it.
+///
+/// x86-64: AVX-512's 32 registers of 512 bits, AVX's 16 of 256, else SSE's 16 of 128.
+/// aarch64: NEON's 32 registers of 128 bits.
+pub fn simd() -> (u32, u32) {
+    match std::env::consts::ARCH {
+        "x86_64" => {
+            let (_, features) = target_cpu();
+            let has = |f: &str| features.split(',').any(|x| x == f);
+            if has("+avx512f") {
+                (512, 32)
+            } else if has("+avx") {
+                (256, 16)
+            } else {
+                (128, 16)
+            }
+        }
+        "aarch64" => (128, 32),
+        _ => (128, 16),
+    }
+}
+
 pub fn target_machine(opt: u32) -> Result<TargetMachine, String> {
     let triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;

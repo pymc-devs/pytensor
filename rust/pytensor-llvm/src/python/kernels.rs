@@ -135,21 +135,35 @@ macro_rules! for_float {
     };
 }
 
-/// numpy's dot of vectors and matrices (faer).
+/// numpy's dot of vectors and matrices (faer). `out_layout`: the layout to write the
+/// result in (faer writes any strides), by default faer's own, column-major. Generated
+/// code computing small products itself passes the layout it would produce, so that
+/// both give the same.
 #[pyclass(module = "pytensor_llvm.runtime", extends = RustKernel, frozen)]
 pub struct Dot;
 
 #[pymethods]
 impl Dot {
     #[new]
+    #[pyo3(signature = (mode, dtype, parallel, in_layouts, out_ndims, out_layout = None))]
     fn new(
         mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         parallel: bool,
         in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
+        out_layout: Option<Layout>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let layouts = faer(&in_layouts, &out_ndims);
+        let layouts = match out_layout {
+            Some(layout) if out_ndims == [layout.ndim()] => vec![layout],
+            Some(layout) => {
+                return err(format!(
+                    "Dot: an output layout of {} axes for outputs of {out_ndims:?}",
+                    layout.ndim()
+                ));
+            }
+            None => faer(&in_layouts, &out_ndims),
+        };
         let k = for_float!(dtype, "Dot", T => RustKernel::of(
             linalg::Dot::<T> { parallel, mode, layouts, element: PhantomData },
             vec![mode],
@@ -469,7 +483,7 @@ impl PivotToPermutations {
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("PivotToPermutations(inverse={inverse})");
-        // (a vector: there is only one order)
+        // The result is a vector: there is only one order.
         let layouts = faer(&in_layouts, &out_ndims);
         fn make<I: crate::kernels::Element + TryInto<usize>>(
             mode: OutputMode,

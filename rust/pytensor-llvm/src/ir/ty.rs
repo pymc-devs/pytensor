@@ -14,6 +14,8 @@ pub enum Ty {
     Ptr,
     Struct(Arc<[Ty]>),
     Array(Arc<Ty>, u64),
+    /// `<n x elem>`, of an integer or float element
+    Vector(Arc<Ty>, u32),
 }
 
 impl Ty {
@@ -27,6 +29,24 @@ impl Ty {
 
     pub fn is_bool(&self) -> bool {
         *self == Ty::Int(1)
+    }
+
+    /// A vector of floats?
+    pub fn is_float_vector(&self) -> bool {
+        matches!(self, Ty::Vector(e, _) if e.is_float())
+    }
+
+    /// A float, or a vector of floats: what float arithmetic takes.
+    pub fn is_float_like(&self) -> bool {
+        self.is_float() || self.is_float_vector()
+    }
+
+    /// The element type of a vector; any other type is its own.
+    pub fn scalar(&self) -> &Ty {
+        match self {
+            Ty::Vector(e, _) => e,
+            t => t,
+        }
     }
 
     pub fn int_bits(&self) -> Option<u32> {
@@ -72,6 +92,7 @@ impl Ty {
                     c::LLVMStructTypeInContext(ctx, f.as_mut_ptr(), f.len() as u32, 0)
                 }
                 Ty::Array(elem, n) => c::LLVMArrayType2(elem.to_llvm(ctx), *n),
+                Ty::Vector(elem, n) => c::LLVMVectorType(elem.to_llvm(ctx), *n),
             }
         }
     }
@@ -96,6 +117,7 @@ impl std::fmt::Display for Ty {
                 write!(f, " }}")
             }
             Ty::Array(elem, n) => write!(f, "[{n} x {elem}]"),
+            Ty::Vector(elem, n) => write!(f, "<{n} x {elem}>"),
         }
     }
 }
@@ -146,6 +168,37 @@ impl PyType {
             return Err(pyo3::exceptions::PyValueError::new_err("array of void"));
         }
         Ok(PyType(Ty::Array(Arc::new(elem.0), n)))
+    }
+
+    /// A vector of `n` elements of `elem`, an integer or float type: what SIMD
+    /// registers hold. Arithmetic on vectors works element by element (`b.fmul(x, y)`,
+    /// `b.intrinsic(ir.Intrinsic.FmulAdd, [a, x, y])`); `b.splat`, `b.extract_element`
+    /// and `b.reduce_fadd` go between vectors and scalars. For example
+    /// `ir.Type.vector(ir.f64, 4)` is `<4 x double>`, one AVX register.
+    #[staticmethod]
+    fn vector(elem: PyType, n: u32) -> PyResult<Self> {
+        if !(elem.0.is_int() || elem.0.is_float()) || n == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "a vector of {n} x {}",
+                elem.0
+            )));
+        }
+        Ok(PyType(Ty::Vector(Arc::new(elem.0), n)))
+    }
+
+    /// The number of elements of a vector type (None for other types).
+    #[getter]
+    fn lanes(&self) -> Option<u32> {
+        match &self.0 {
+            Ty::Vector(_, n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The element type of a vector type; other types are their own.
+    #[getter]
+    fn element(&self) -> PyType {
+        PyType(self.0.scalar().clone())
     }
 
     #[getter]

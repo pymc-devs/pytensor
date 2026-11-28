@@ -119,8 +119,9 @@ def test_take_out_of_bounds_raises():
     x = pt.vector("x")
     y = pt.vector("y")
     v = pt.lvector("v")
-    # (checked after the loop, which is vectorized: a bad index far into it too; an
-    # AdvancedSubtensor, and a FusedElemwise reading through the index)
+    # Indices are checked after the loop, which is vectorized, so a bad index far into
+    # it is caught too. One step is an AdvancedSubtensor, the other a FusedElemwise
+    # reading through the index.
     f = pytensor.function([x, y, v], [x[v], (pt.exp(x[v]) * y).sum()], mode=NO_FALLBACK)
     assert [s.split("{")[0] for s in steps(f)] == ["AdvancedSubtensor", "FusedElemwise"]
     long = np.zeros(1000, dtype="int64")
@@ -394,6 +395,69 @@ def test_linalg(dtype):
         pytensor.function([a], inv(a), mode=NO_FALLBACK)(singular)
 
 
+def _layouts(v):
+    """`v` C-contiguous, column-major, and with a step on every axis."""
+    spread = np.repeat(v, 2, axis=-1)[..., ::2]
+    return [v, np.asfortranarray(v), spread]
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_dot(dtype):
+    """Products of matrices and vectors with lengths only known at run time, so that
+    the kernel follows from the strides at run time (row- and column-major vector
+    kernels, dot products along k, the scalar loop for steps) and the lengths (faer
+    from 46 on), with lengths that don't fill the tiles."""
+    x, y = pt.matrix("x", dtype=dtype), pt.matrix("y", dtype=dtype)
+    u = pt.vector("u", dtype=dtype)
+    f = pytensor.function(
+        [x, y, u],
+        [pt.dot(x, y), pt.dot(x, u), pt.dot(u, y), pt.dot(u, u)],
+        mode=NO_FALLBACK,
+    )
+    tol = 1e-10 if dtype == "float64" else 1e-4
+    for m, k, n in [(13, 11, 9), (3, 0, 2), (1, 5, 1), (50, 50, 50)]:
+        xv, yv, uv = (
+            rng.normal(size=shape).astype(dtype) for shape in [(m, k), (k, n), k]
+        )
+        want = [xv @ yv, xv @ uv, uv @ yv, uv @ uv]
+        for xl in _layouts(xv):
+            for yl in _layouts(yv):
+                for got, w in zip(f(xl, yl, uv), want, strict=True):
+                    np.testing.assert_allclose(got, w, rtol=tol, atol=tol * k)
+    with pytest.raises(ValueError, match="not aligned"):
+        f(xv, yv[1:], uv)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_dot_static_lengths(dtype):
+    """Static lengths: the kernel is chosen when generating the code, the tiles have
+    static remainders, and large products are a faer step of the program."""
+    shapes = [(13, 7, 5), (2, 2, 2), (9, 1, 30), (1, 30, 9), (64, 64, 64)]
+    xs = [pt.tensor(dtype=dtype, shape=(m, k)) for m, k, _ in shapes]
+    ys = [pt.tensor(dtype=dtype, shape=(k, n)) for _, k, n in shapes]
+    values = [rng.normal(size=(m, k)).astype(dtype) for m, k, _ in shapes]
+    values += [
+        np.asfortranarray(rng.normal(size=(k, n)).astype(dtype)) for _, k, n in shapes
+    ]
+    tol = 1e-10 if dtype == "float64" else 1e-4
+    outs = [pt.dot(x, y) for x, y in zip(xs, ys, strict=True)]
+    f = compare([*xs, *ys], outs, values, rtol=tol, atol=tol)
+    assert f.maker.linker.stats.n_rust_kernels == 1
+
+
+def test_batched_dot():
+    """matmul of stacks of small matrices: BatchedDot (and Blockwise for a broadcast
+    batch) loops over generated products, with static and dynamic lengths."""
+    x, y = pt.tensor3("x"), pt.tensor3("y")
+    xs, ys = pt.tensor("xs", shape=(5, 3, 4)), pt.tensor("ys", shape=(1, 4, 6))
+    xv, yv = rng.normal(size=(5, 3, 4)), rng.normal(size=(5, 4, 6))
+    compare(
+        [x, y, xs, ys],
+        [pt.matmul(x, y), pt.matmul(xs, ys)],
+        [xv, yv, xv, yv[:1]],
+    )
+
+
 def test_blockwise():
     """Batch loops around a generated core, a Rust kernel and a core returning a view
     whose length the signature doesn't give (its core shape does); broadcast batch
@@ -498,14 +562,14 @@ def test_fused_elemwise_in_memory_order():
         pt.inc_subtensor(a[idx], pt.exp(rows)),
     ]
     mode = NO_FALLBACK.clone(link_kwargs={"input_layout": "c", "check_layouts": True})
-    # (several chunks of increments, fused.CHUNK)
+    # Long enough for several chunks of increments (fused.CHUNK).
     values = [
         rng.random((5, 7)),
         rng.random((5, 700)),
         np.sort(rng.integers(-7, 7, 600)),
     ]
     f = compare([m, n, idx], outs, values, mode)
-    # (the reductions in one loop, the indexed read and increment in another)
+    # The reductions run in one loop, the indexed read and increment in another.
     assert sum(s.count("FusedElemwise") for s in steps(f)) == 2
 
 
@@ -525,7 +589,7 @@ def test_fused_elemwise_indexed_increments():
         [*outs(idx), *outs(pt.as_tensor(const_idx))],
         [rng.random(5), rng.random(10), np.array([4, 4, 2, 0, 0, 0, 4, -2, 3, 3])],
     )
-    # (in a unit with the scalar it reads, y[0])
+    # It runs in a unit with the scalar it reads, y[0].
     assert any("FusedElemwise" in s for s in steps(f))
     # several chunks (fused.CHUNK), the last one partial, with runs across their ends
     n = 600

@@ -134,6 +134,9 @@ pub enum Intrinsic {
     Minimum,
     Copysign,
     Fma,
+    /// `a * b + c`, fused where the target has fused multiply-adds. `Fma` always
+    /// fuses, so it is a slow library call where the target hasn't them.
+    FmulAdd,
 }
 
 impl Intrinsic {
@@ -151,13 +154,14 @@ impl Intrinsic {
             Intrinsic::Minimum => "llvm.minimum",
             Intrinsic::Copysign => "llvm.copysign",
             Intrinsic::Fma => "llvm.fma",
+            Intrinsic::FmulAdd => "llvm.fmuladd",
         }
     }
 
     fn arity(self) -> usize {
         match self {
             Intrinsic::Maximum | Intrinsic::Minimum | Intrinsic::Copysign => 2,
-            Intrinsic::Fma => 3,
+            Intrinsic::Fma | Intrinsic::FmulAdd => 3,
             _ => 1,
         }
     }
@@ -324,8 +328,8 @@ pub struct BuilderState {
     regions: RefCell<Vec<Region>>,
     /// alias information for this function's array accesses (`alias_domain`)
     alias: RefCell<Option<AliasInfo>>,
-    /// the `if` that just ended: its conditional branch and the block after it
-    /// (`else_` may follow while nothing was added there)
+    /// the `if` that just ended: its conditional branch and the block after it.
+    /// `else_` may follow while nothing was added there.
     last_if: Cell<Option<(LLVMValueRef, LLVMBasicBlockRef)>>,
     /// float instructions get only `contract`, not the module's fast-math flags
     strict_fp: Cell<bool>,
@@ -541,11 +545,10 @@ impl Cx<'_> {
     }
 
     fn mk(&self, raw: LLVMValueRef, ty: Ty) -> Value {
-        // SAFETY: `raw` is a live value of this module. A folded result is a constant:
-        // it belongs to no function (so parallel regions don't capture it).
-        let konst = unsafe {
-            !c::LLVMIsAConstantInt(raw).is_null() || !c::LLVMIsAConstantFP(raw).is_null()
-        };
+        // SAFETY: `raw` is a live value of this module. A folded result is a constant,
+        // and so is a vector of constants: it belongs to no function, so parallel
+        // regions don't capture it.
+        let konst = unsafe { !c::LLVMIsAConstant(raw).is_null() };
         Value {
             m: self.shared.clone(),
             raw: self.h(raw),
@@ -560,6 +563,14 @@ impl Cx<'_> {
 
     /// `x` as a value of type `ty`: itself, or the literal as a constant of `ty`.
     fn lit(&self, what: &str, x: Operand, ty: &Ty) -> PyResult<Value> {
+        if let (Ty::Vector(elem, n), false) = (ty, matches!(x, Operand::Value(_))) {
+            // a literal for a vector: the vector of it in every element
+            let element = self.lit(what, x, elem)?;
+            let mut lanes = vec![self.raw(&element)?; *n as usize];
+            // SAFETY: a constant vector of constants of one type.
+            let r = unsafe { c::LLVMConstVector(lanes.as_mut_ptr(), *n) };
+            return Ok(self.konst(r, ty.clone()));
+        }
         match x {
             Operand::Value(v) => Ok(v),
             Operand::Bool(v) if ty.is_int() => self.const_int(PyType(ty.clone()), v as i128),
@@ -804,7 +815,7 @@ impl Cx<'_> {
         let (a, b) = self.pair(what, a, b)?;
         let (a, b) = (&a, &b);
         self.same_type(what, a, b)?;
-        if !a.ty.is_float() {
+        if !a.ty.is_float_like() {
             return err(format!("{what} needs floats, got {}", a.ty));
         }
         // SAFETY: two float values of the same type in this function.
@@ -1249,7 +1260,7 @@ impl Cx<'_> {
 
     fn fneg(&self, a: Value) -> PyResult<Value> {
         self.open()?;
-        if !a.ty.is_float() {
+        if !a.ty.is_float_like() {
             return err(format!("fneg of {}", a.ty));
         }
         // SAFETY: a float value of this function.
@@ -1399,6 +1410,102 @@ impl Cx<'_> {
         self.cast("uitofp", c::LLVMBuildUIToFP, &v, &to.0)
     }
 
+    fn splat(&self, value: Value, n: u32) -> PyResult<Value> {
+        self.open()?;
+        if !(value.ty.is_int() || value.ty.is_float()) || n == 0 {
+            return err(format!("splat of {} into {n} elements", value.ty));
+        }
+        let ty = Ty::Vector(Arc::new(value.ty.clone()), n);
+        let v = self.v(&value)?;
+        // SAFETY: insert the scalar into element 0 of a poison vector of its type, then
+        // shuffle element 0 into every element (an all-zero i32 mask).
+        let r = unsafe {
+            let vt = self.lt(&ty);
+            let zero = c::LLVMConstInt(self.lt(&Ty::Int(32)), 0, 0);
+            let one = c::LLVMBuildInsertElement(self.b, c::LLVMGetPoison(vt), v, zero, NONAME);
+            let mask = c::LLVMConstNull(c::LLVMVectorType(self.lt(&Ty::Int(32)), n));
+            c::LLVMBuildShuffleVector(self.b, one, c::LLVMGetPoison(vt), mask, NONAME)
+        };
+        Ok(self.mk(r, ty))
+    }
+
+    /// The element type and length of vector `v`, for `what`.
+    fn vector_of(&self, what: &str, v: &Value) -> PyResult<(Ty, u32)> {
+        match &v.ty {
+            Ty::Vector(e, n) => Ok(((**e).clone(), *n)),
+            t => err(format!("{what} of {t}, which isn't a vector")),
+        }
+    }
+
+    fn lane_index(&self, what: &str, n: u32, index: Operand) -> PyResult<Value> {
+        let index = self.lit(what, index, &Ty::Int(32))?;
+        if !index.ty.is_int() {
+            return err(format!("{what}: an index of type {}", index.ty));
+        }
+        if let Some(k) = self.ci(&index)
+            && !(0..n as i64).contains(&k)
+        {
+            return err(format!("{what}: element {k} of a vector of {n}"));
+        }
+        Ok(index)
+    }
+
+    fn extract_element(&self, vector: Value, index: Operand) -> PyResult<Value> {
+        self.open()?;
+        let (elem, n) = self.vector_of("extract_element", &vector)?;
+        let index = self.lane_index("extract_element", n, index)?;
+        // SAFETY: extracting an element of a vector value.
+        let r = unsafe {
+            c::LLVMBuildExtractElement(self.b, self.v(&vector)?, self.v(&index)?, NONAME)
+        };
+        Ok(self.mk(r, elem))
+    }
+
+    fn insert_element(&self, vector: Value, value: Operand, index: Operand) -> PyResult<Value> {
+        self.open()?;
+        let (elem, n) = self.vector_of("insert_element", &vector)?;
+        let value = self.lit("insert_element", value, &elem)?;
+        if value.ty != elem {
+            return err(format!(
+                "insert_element of a {} into a vector of {elem}",
+                value.ty
+            ));
+        }
+        let index = self.lane_index("insert_element", n, index)?;
+        // SAFETY: inserting a value of the element type into a vector value.
+        let r = unsafe {
+            c::LLVMBuildInsertElement(
+                self.b,
+                self.v(&vector)?,
+                self.v(&value)?,
+                self.v(&index)?,
+                NONAME,
+            )
+        };
+        Ok(self.mk(r, vector.ty))
+    }
+
+    fn reduce_fadd(&self, vector: Value) -> PyResult<Value> {
+        self.open()?;
+        let (elem, _) = self.vector_of("reduce_fadd", &vector)?;
+        if !elem.is_float() {
+            return err(format!("reduce_fadd of a vector of {elem}"));
+        }
+        let name = "llvm.vector.reduce.fadd";
+        // SAFETY: declaring the reduction for this vector type, and calling it with -0.0,
+        // the identity of fadd, as the start value.
+        let (f, fnty, start) = unsafe {
+            let id = c::LLVMLookupIntrinsicID(name.as_ptr() as *const _, name.len());
+            let mut tys = [self.lt(&vector.ty)];
+            let f = c::LLVMGetIntrinsicDeclaration(self.m.module, id, tys.as_mut_ptr(), 1);
+            (f, c::LLVMGlobalGetValueType(f), c::LLVMConstReal(self.lt(&elem), -0.0))
+        };
+        let mut raw = [start, self.v(&vector)?];
+        let r = self.call_raw(fnty, f, &mut raw, &elem).unwrap();
+        self.fast(self.raw(&r)?);
+        Ok(r)
+    }
+
     fn alias_domain(&self, name: &str) -> PyResult<()> {
         self.open()?;
         let prefix = format!("pt.{}.{name}", self.m.name);
@@ -1439,7 +1546,7 @@ impl Cx<'_> {
         // SAFETY: a load of a first-class type through a pointer value.
         let p = self.v(&ptr)?;
         let r = unsafe { c::LLVMBuildLoad2(self.b, self.lt(&ty.0), p, NONAME) };
-        if let Some(a) = align {
+        if let Some(a) = align.or_else(|| element_alignment(&ty.0)) {
             // SAFETY: setting the alignment of the load just built.
             unsafe { c::LLVMSetAlignment(r, a) };
         }
@@ -1455,7 +1562,7 @@ impl Cx<'_> {
         // SAFETY: a store of a first-class value through a pointer.
         let p = self.v(&ptr)?;
         let r = unsafe { c::LLVMBuildStore(self.b, self.v(&value)?, p) };
-        if let Some(a) = align {
+        if let Some(a) = align.or_else(|| element_alignment(&value.ty)) {
             // SAFETY: setting the alignment of the store just built.
             unsafe { c::LLVMSetAlignment(r, a) };
         }
@@ -1607,7 +1714,7 @@ impl Cx<'_> {
             ));
         }
         let t = args[0].ty.clone();
-        if !t.is_float() || args.iter().any(|a| a.ty != t) {
+        if !t.is_float_like() || args.iter().any(|a| a.ty != t) {
             return err(format!(
                 "{} needs float arguments of one type",
                 which.name()
@@ -2139,6 +2246,37 @@ impl Builder {
 
     fn fneg(&self, py: Python<'_>, a: Value) -> PyResult<Value> {
         self.with(py, |cx| cx.fneg(a))
+    }
+
+    // ------------------------------------------------------------ vectors
+
+    /// A vector of `n` copies of `value` (an integer or float): `b.splat(x, 4)` is
+    /// `<x, x, x, x>`, to multiply a vector by a scalar.
+    fn splat(&self, py: Python<'_>, value: Value, n: u32) -> PyResult<Value> {
+        self.with(py, |cx| cx.splat(value, n))
+    }
+
+    /// Element `index` (an i32/i64 value or an int) of `vector`.
+    fn extract_element(&self, py: Python<'_>, vector: Value, index: Operand) -> PyResult<Value> {
+        self.with(py, |cx| cx.extract_element(vector, index))
+    }
+
+    /// `vector` with element `index` replaced by `value`.
+    fn insert_element(
+        &self,
+        py: Python<'_>,
+        vector: Value,
+        value: Operand,
+        index: Operand,
+    ) -> PyResult<Value> {
+        self.with(py, |cx| cx.insert_element(vector, value, index))
+    }
+
+    /// The sum of the elements of a float vector: a horizontal reduction, as a tree
+    /// with the module's fast-math flags (else in element order). For example the end
+    /// of a dot product accumulated in a vector.
+    fn reduce_fadd(&self, py: Python<'_>, vector: Value) -> PyResult<Value> {
+        self.with(py, |cx| cx.reduce_fadd(vector))
     }
 
     // ------------------------------------------------------------ comparisons
@@ -3134,6 +3272,19 @@ const MEM_ARG: u64 = 0b11;
 const MEM_INACCESSIBLE: u64 = 0b11 << 2;
 /// `allockind("alloc,uninitialized")` (LLVM's `AllocFnKind`)
 const ALLOC_UNINITIALIZED: u64 = 1 | 8;
+
+/// The alignment loads and stores of a vector get by default: their element's. LLVM's
+/// default would be the whole vector's, which elements of an array don't have.
+fn element_alignment(ty: &Ty) -> Option<u32> {
+    match ty {
+        Ty::Vector(elem, _) => Some(match &**elem {
+            Ty::Int(bits) => bits.div_ceil(8).max(1),
+            Ty::F32 => 4,
+            _ => 8,
+        }),
+        _ => None,
+    }
+}
 
 fn enum_attr(m: &ModuleState, kind: &str, value: u64) -> llvm_sys::prelude::LLVMAttributeRef {
     // SAFETY: enum attribute kinds are looked up by name in the module's context.

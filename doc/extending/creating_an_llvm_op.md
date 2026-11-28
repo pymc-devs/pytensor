@@ -143,6 +143,7 @@ optimized = compiled.optimized_ir()
 | Choosing | `b.select(cond, x, y)` |
 | Conversions | `sext`, `zext`, `trunc`, `sitofp`, `uitofp`, `fptosi`, `fptoui`, `fpext`, `fptrunc` |
 | Memory | `b.load(type, ptr)`, `b.store(value, ptr)`, `b.gep(elem_type, ptr, index)`, `b.gep_bytes(ptr, offset)`, `b.alloca(type)` |
+| Vectors | `ir.Type.vector(ir.f64, 4)`; float arithmetic on vectors; `b.splat(x, 4)`, `b.extract_element(v, i)`, `b.insert_element(v, x, i)`, `b.reduce_fadd(v)`, `b.intrinsic(ir.Intrinsic.FmulAdd, [x, y, acc])`; `ir.target_simd()` (rarely needed: LLVM vectorizes loops) |
 | Control flow | `with b.loop(n) as i:`, `with b.if_(cond):`, `with b.else_():`, `b.fold(n, init, body)`, `b.if_else(cond, then, else_)`, `b.ret(value)` |
 
 Five things are worth knowing before writing an emitter.

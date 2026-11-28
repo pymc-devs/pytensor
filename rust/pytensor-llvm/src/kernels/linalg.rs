@@ -123,6 +123,7 @@ macro_rules! faer_kernels {
                 &self.layouts
             }
 
+            #[inline(always)]
             fn run(&self, ctx: &mut PtCtx, args: Args) -> KernelResult {
                 run_faer(self, self.parallel, ctx, args)
             }
@@ -162,6 +163,7 @@ faer_kernels!(
     MatrixPinv
 );
 
+#[inline(always)]
 fn run_faer<K: FaerKernel>(
     kernel: &K,
     parallel: bool,
@@ -204,14 +206,14 @@ impl<T: Float> FaerKernel for Dot<T> {
         if sa.last() != sb.first() {
             return Err(format!("Dot: shapes {sa:?} and {sb:?} are not aligned").into());
         }
-        let mut shape = Vec::new();
-        if sa.len() == 2 {
-            shape.push(sa[0]);
-        }
-        if sb.len() == 2 {
-            shape.push(sb[1]);
-        }
-        let mut out = args.outputs.array::<T>(ctx, 0, self.mode, &shape)?;
+        let lengths = [sa[0], sb[sb.len() - 1]];
+        let shape = match (sa.len(), sb.len()) {
+            (2, 2) => &lengths[..],
+            (2, 1) => &lengths[..1],
+            (1, 2) => &lengths[1..],
+            _ => &[],
+        };
+        let mut out = args.outputs.array::<T>(ctx, 0, self.mode, shape)?;
         // a vector on the left is a row, one on the right a column; the result of
         // vector . matrix is a row
         matmul(ctx, &a, &b, &mut out, sa.len() == 1, par);
@@ -234,6 +236,7 @@ const SHORT_ROW: usize = 64;
 
 /// `out = a b`, with `a` a matrix or a row, `b` a matrix or a column, `out` of the
 /// product's shape (a vector result is a row if `out_as_row`).
+#[inline(always)]
 fn matmul<T: Float>(
     ctx: &mut PtCtx,
     a: &Array<T>,

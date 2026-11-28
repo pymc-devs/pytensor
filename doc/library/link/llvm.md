@@ -120,7 +120,8 @@ so they come only from how a value is produced:
 
 * new memory has the layout the op's `llvm_layout` declares (default C-contiguous;
   Elemwise follows its inputs); for an op with a Rust kernel that is the layout the
-  kernel chose (the faer kernels: column-major; Sort: its input's order where known),
+  kernel chose (the faer kernels: column-major; Sort: its input's order where known;
+  Dot: what its generated code writes, `dot_layout`),
   Scan allocates C-contiguous, graph outputs the caller provides are C-contiguous,
   constants are stored in their own memory order (packed, else C);
 * a view's layout follows from its input's, as the op's `llvm_layout` declares it
@@ -227,7 +228,11 @@ calls (`OwnModule` steps) get their addresses; nothing is patched later.
 Inside generated code the planner decides per node (`Planner.graph`, given the
 input layouts): generate it if its op has an emitter that supports the node
 (inlined: preferred; decided by `can_generate`, nothing is generated to find out),
-else its Rust kernel, else a numba kernel. Inside generated code every OpFromGraph is
+else its Rust kernel, else a numba kernel. Dot and BatchedDot are generated
+(`dispatch/dot.py`) except for products large enough for faer: their Rust kernel only
+applies to products whose static lengths make them large, and where the lengths are only
+known at run time the generated code calls faer for large ones itself. Inside generated
+code every OpFromGraph is
 inlined, except a Blockwise or random variable with its core shapes
 (`OpWithCoreShape`), which is a loop of its own. A unit (and a program) releases the
 buffers the kernels it calls
@@ -619,6 +624,14 @@ A small LLVM wrapper (`rust/pytensor-llvm/src/ir`) on top of `llvm-sys`:
 * `value.named("n")` names a value in the IR text, for reading dumps.
 * Things that need care are Rust methods: libm calls with vector variants,
   intrinsics, runtime calls.
+* SIMD vectors, for code that keeps values in registers itself (LLVM vectorizes loops
+  on its own, but doesn't block a matrix product into registers):
+  `ir.Type.vector(ir.f64, 4)`, float arithmetic and intrinsics on vectors (a literal
+  operand becomes a vector of it), `b.splat`, `b.extract_element`,
+  `b.insert_element`, `b.reduce_fadd`, and `ir.Intrinsic.FmulAdd`, which fuses where the
+  target can. Vector loads and stores need only their element's alignment.
+  `ir.target_simd()` is the width and number of the target's registers, to size tiles
+  with (`dispatch/dot.py`).
 * `Module.compile()` verifies, optimizes, generates machine code and adds it to the JIT.
 * The package ships type stubs (`ir.pyi`, ... next to its `__init__.py`, with
   `py.typed`), so editors and type checkers know the builder.

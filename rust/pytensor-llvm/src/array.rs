@@ -32,7 +32,7 @@ use std::marker::PhantomData;
 /// # Safety
 /// If `a.ndim` is in `1..=MAX_NDIM`, `a.shape` and `a.strides` are null or point to
 /// `a.ndim` i64s each, readable and not written for `'a`.
-#[inline]
+#[inline(always)]
 unsafe fn header<'a>(a: &PtArray) -> Result<(&'a [i64], &'a [i64], DType), String> {
     let ndim = a.ndim as usize;
     let (Some(dtype), true) = (
@@ -138,7 +138,7 @@ impl<'a> PtArrayRef<'a> {
     /// `a.shape` and `a.strides` point to `a.ndim` i64s each that nothing writes during
     /// `'a`, and with them the invariant of the type holds. `a.owner` is null or a live
     /// buffer during `'a`.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn from_raw(a: &PtArray) -> Result<PtArrayRef<'a>, String> {
         // SAFETY: the function's contract.
         let (shape, strides, dtype) = unsafe { header(a)? };
@@ -567,7 +567,7 @@ impl<'a> OutSlot<'a> {
     /// # Safety
     /// The invariant of the type: see there. Only the header is checked (the number
     /// of axes, the dtype code, non-null shape and strides).
-    #[inline]
+    #[inline(always)]
     pub unsafe fn from_raw(raw: &'a mut PtArray) -> Result<OutSlot<'a>, String> {
         // SAFETY: the function's contract (the storage is ours during `'a`; the
         // slices made here are dropped at once).
@@ -655,7 +655,7 @@ impl<'a> OutSlot<'a> {
     }
 
     /// The memory the caller provides.
-    #[inline]
+    #[inline(always)]
     pub fn provided(self) -> Result<PtArrayMut<'a>, String> {
         let (data, dtype) = (self.raw.data, self.dtype);
         let (shape, strides) = self.into_storage();

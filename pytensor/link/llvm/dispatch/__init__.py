@@ -11,18 +11,20 @@ imports it.
   CheckAndRaise;
 * `shape`: views (DimShuffle, type casts like ViewOp, SpecifyShape) and DeepCopyOp;
 * `extra`: CumOp, ExtractDiag, Split;
+* `dot`: Dot, generated for small products, by faer for large ones;
 * `random`: random variables (draws from the call context's random state);
 * `scan`: Scan as a generated loop;
 * `blockwise`: Blockwise as a generated loop over the batch, running the core graph;
 * `ofg`: compiled units (OpFromGraph), which run their inner graph.
 """
 
-# (the Rust kernels say the layouts of what they compute: `llvm_layout` of their ops)
+# The Rust kernels say the layouts of what they compute, as `llvm_layout` of their ops.
 import pytensor.link.llvm.kernels.rust
 from pytensor.link.llvm.dispatch import (
     advanced,
     basic,
     blockwise,
+    dot,
     elemwise,
     extra,
     fused,

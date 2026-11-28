@@ -266,7 +266,8 @@ def _blocks(node, lays):
         for ln in unit.module.ir().splitlines()
         if ln and ln[0] not in " ;}" and ":" in ln
     ]
-    # (loops, run-time choices between loop variants: if_else blocks; checks are if_)
+    # Loops, and run-time choices between loop variants, which are if_else blocks.
+    # Checks are if_ blocks and aren't counted.
     return sum(
         lb.startswith(("loop", "fold")) and ".exit" not in lb for lb in labels
     ), sum(lb.startswith("else") for lb in labels)
@@ -337,8 +338,9 @@ def test_fused_loop_has_its_own_layouts_inside_generated_code():
     from pytensor.link.llvm.dispatch.fused import fusable
     from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 
-    # (generated code inlines OpFromGraphs, but a FusedElemwise run as one loop is a
-    # node of its own: not the layouts of its inner graph, transposed like the inputs)
+    # Generated code inlines OpFromGraphs, but a FusedElemwise run as one loop is a
+    # node of its own. Its output gets the layout of its loop, transposed like the
+    # inputs, not the layouts of its inner graph.
     x = pt.dmatrix("x")
     y = pt.dmatrix("y")
     mode = CHECKED.clone(link_kwargs={"input_layout": "c"})
@@ -435,7 +437,8 @@ def test_view_layout_is_checked_at_run_time():
 
 def test_kernels_choose_their_output_layouts():
     """Rust kernels are made for their inputs' layouts and choose their outputs':
-    a sort follows its input's memory order, faer works column-major."""
+    a sort follows its input's memory order, faer works column-major, except for Dot,
+    which writes what generated code would for smaller products."""
     from pytensor.link.llvm.kernels.rust import rust_implementation
     from pytensor.link.llvm.planning.signature import Passing, node_outputs
 
@@ -450,9 +453,11 @@ def test_kernels_choose_their_output_layouts():
         assert declared(pt.sort(x), [lay]).layout == lay
     o = declared(pt.sort(x), [None])
     assert o.passing is Passing.CALLEE_SLOT and o.layout == C(2)
-    a = pt.tensor("a", shape=(3, 4))
-    o = declared(pt.dot(a, a.T), None)
+    # large enough for faer
+    a, c = pt.tensor("a", shape=(48, 64)), pt.tensor("c", shape=(64, 48))
+    o = declared(pt.dot(a.T, c.T), [T2, T2])
     assert o.passing is Passing.CALLER_BUFFER and o.layout == T2
+    assert declared(pt.dot(c, a), [C(2), C(2)]).layout == C(2)
     # and the outputs are made so
     mode = CHECKED.clone(link_kwargs={"input_layout": "c"})
     f = pytensor.function([x], [pt.linalg.inv(x), pt.sort(x.T)], mode=mode)

@@ -102,6 +102,7 @@ class Options:
             check_layouts=self.check_layouts,
             fastmath=self.fastmath,
             debug_info=self.debug_info,
+            linalg_parallel=self.linalg_parallel,
         )
 
     def __post_init__(self):
@@ -669,9 +670,9 @@ def compile_program(fgraph, options: Options | None = None):
         for k, result in zip(outs, res, strict=True):
             full[k] = result[()] if k in scalars else result
         for pos, src in sources.items():
-            # (a constant generator: a copy each call, as `DeepCopyOp` makes)
+            # A constant generator is copied on each call, as `DeepCopyOp` does.
             full[pos] = args[src] if isinstance(src, int) else copy.deepcopy(src)
-        # (a function without outputs returns None, as the JIT linker expects)
+        # A function without outputs returns None, as the JIT linker expects.
         return full or None
 
     return prog, call, stats
@@ -701,7 +702,7 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
     unit = KernelModule.new("program", opts.codegen, planner.graph, exceptions)
     unit.own_modules = modules
     profile = np.zeros(PROFILE_ITEMS + len(steps), dtype=np.uint64)
-    # (returned outputs are handed over in any layout)
+    # Returned outputs are handed over in any layout.
     outputs = []
     for k, passing in zip(out_ids, modes, strict=True):
         # Outputs with data are always tensors: scalar outputs are returned as

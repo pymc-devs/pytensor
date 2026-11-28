@@ -13,6 +13,15 @@ pub mod ty;
 use pyo3::prelude::*;
 use ty::{PyType, Ty};
 
+/// The SIMD registers of the JIT's target, `(width in bits, number of registers)`:
+/// `(256, 16)` on x86-64 with AVX2, `(512, 32)` with AVX-512. Emitters that keep tiles
+/// of a computation in registers size them with it. The code they generate is for this
+/// target, which is part of the object cache's key.
+#[pyfunction]
+fn target_simd() -> (u32, u32) {
+    crate::jit::target::simd()
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyType>()?;
     m.add_class::<module::Module>()?;
@@ -45,6 +54,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add(name, PyType(t))?;
     }
     m.add_function(wrap_pyfunction!(testing::call_kernel, m)?)?;
+    m.add_function(wrap_pyfunction!(target_simd, m)?)?;
     m.add_function(wrap_pyfunction!(module::compile_many, m)?)?;
     Ok(())
 }

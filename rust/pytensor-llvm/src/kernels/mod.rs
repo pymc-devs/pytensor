@@ -220,6 +220,11 @@ pub unsafe extern "C" fn numba_entry(
 }
 
 /// The arguments of one call.
+///
+/// Taking the arguments apart is on the way of every kernel call, so its steps are
+/// `#[inline(always)]`: as separate functions, each returning a `Result` through
+/// memory, they cost more than the checks they make. A 2 x 2 Dot called through
+/// `entry` took about 120 ns that way, against 30 ns for faer's own product.
 pub struct Args<'a> {
     pub inputs: Inputs<'a>,
     pub outputs: Outputs<'a>,
@@ -235,6 +240,7 @@ impl<'a> Args<'a> {
     /// * the first `n_inputs` are arrays to read (`PtArrayRef::from_raw`),
     /// * the others are outputs to produce (`OutSlot::from_raw`), and memory that is
     ///   provided for an output overlaps no input and no other output.
+    #[inline(always)]
     pub unsafe fn from_raw(
         args: *mut PtArray,
         n_inputs: i32,
@@ -281,7 +287,7 @@ impl<'a> Inputs<'a> {
     }
 
     /// Input `i`, whatever its elements are.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> Result<PtArrayRef<'a>, String> {
         let Some(raw) = self.arrays.get(i) else {
             return Err(no_argument("input", i, self.arrays.len()));
@@ -294,7 +300,7 @@ impl<'a> Inputs<'a> {
     }
 
     /// Input `i`, an array of `T`.
-    #[inline]
+    #[inline(always)]
     pub fn array<T: Element>(&self, i: usize) -> Result<Array<'a, T>, String> {
         match Array::new(self.get(i)?) {
             Ok(array) => Ok(array),
@@ -340,7 +346,7 @@ impl<'a> Outputs<'a> {
     }
 
     /// Output `o`, to produce.
-    #[inline]
+    #[inline(always)]
     pub fn slot(&mut self, o: usize) -> Result<OutSlot<'_>, String> {
         let n = self.arrays.len();
         let Some(raw) = self.arrays.get_mut(o) else {
@@ -363,7 +369,7 @@ impl<'a> Outputs<'a> {
 
     /// Memory for output `o`, an array of `dtype` and `shape`: the provided memory
     /// (whose shape must match), or a new buffer in the output's layout.
-    #[inline]
+    #[inline(always)]
     pub fn untyped(
         &mut self,
         ctx: &mut PtCtx,
@@ -378,6 +384,7 @@ impl<'a> Outputs<'a> {
     }
 
     /// Memory for output `o`, an array of `T` and `shape`.
+    #[inline(always)]
     pub fn array<T: Element>(
         &mut self,
         ctx: &mut PtCtx,
@@ -392,6 +399,7 @@ impl<'a> Outputs<'a> {
     }
 
     /// The layout of output `o` (`Kernel::output_layouts`).
+    #[inline(always)]
     fn layout(&self, o: usize) -> Result<&'a Layout, String> {
         self.layouts
             .get(o)
@@ -465,6 +473,7 @@ impl<'s> Output<'s> {
 
 /// Memory for output `o` from its slot: the provided memory (whose shape must match),
 /// or a new buffer in `layout`.
+#[inline(always)]
 fn produce<'s>(
     slot: OutSlot<'s>,
     o: usize,
@@ -563,7 +572,7 @@ fn matrix_parts(
 
 impl<'a, T: Element> Array<'a, T> {
     /// `raw` as an array of `T`, if that is what it is.
-    #[inline]
+    #[inline(always)]
     pub fn new(raw: PtArrayRef<'a>) -> Result<Array<'a, T>, String> {
         check_dtype::<T>(raw.dtype())?;
         Ok(Array {
