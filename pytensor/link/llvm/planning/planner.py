@@ -126,10 +126,6 @@ class Values:
             return k
         raise ValueError(f"variable {var} used before it is defined")
 
-    def folded(self, k) -> bool:
-        """0-d constants are folded into compiled units."""
-        return k in self.consts and self.consts[k].ndim == 0
-
     def constants_of(self, readers, extra=()) -> dict:
         """{value id: (type, data)} of the constants `readers` (flat nodes or steps)
         read, and of the value ids `extra`."""
@@ -175,7 +171,7 @@ def flatten(
 def _inlined_outputs(values: Values, inner, node, inner_scope, scope) -> None:
     """The outputs of an inlined OpFromGraph are the values of its inner outputs. Where
     the inner graph passes an input through, or returns one variable twice, a value
-    stands for several variables of the outer graph: the graph's `ViewFeature` knows."""
+    stands for several variables of the outer graph."""
     for inner_output, output in zip(inner.outputs, node.outputs, strict=True):
         scope[output] = values.of(inner_output, inner_scope)
 
@@ -570,7 +566,7 @@ class Planner:
         kernel = numba_kernel(node, None if not any(orders) else orders)
         self.stats.n_numba += 1
         self.stats.numba.append(str(node.op))
-        destroyed = getattr(node.op, "destroy_map", None) or {}
+        destroyed = node.op.destroy_map
         return NumbaKernel(
             Kernel(
                 runtime().numba_entry(), kernel.address, f"numba: {node.op}", kernel
