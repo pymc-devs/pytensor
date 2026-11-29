@@ -336,7 +336,12 @@ def loop_shape(cg: Codegen, spec: FusedSpec, inputs: Sequence[Array]) -> list[ir
     nd = spec.ndim
     candidates: list[list[ir.Value]] = [[] for _ in range(nd)]
 
-    def indexed(x: Array, indices: Indices, every: bool, etype_shape=None) -> None:
+    def indexed(
+        x: Array,
+        indices: Indices,
+        every: bool,
+        etype_shape: tuple[int | None, ...] = (),
+    ) -> None:
         for position in indices.inputs:
             idx = inputs[position]
             for d, a in zip(range(idx.ndim), indices.loop_axes(idx.ndim), strict=True):

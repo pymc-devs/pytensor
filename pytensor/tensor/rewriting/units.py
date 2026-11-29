@@ -33,6 +33,7 @@ backend passes as the 0-d array the argument arrives in; a scalar output leaves 
 
 from __future__ import annotations
 
+import typing
 from math import prod
 
 from pytensor.compile import optdb
@@ -94,8 +95,9 @@ def _size(v) -> int | None:
     """The number of elements of `v`, if its type says (1 for a scalar)."""
     if isinstance(v.type, ScalarType):
         return 1
-    if isinstance(v.type, TensorType) and None not in v.type.shape:
-        return prod(v.type.shape)
+    if isinstance(v.type, TensorType):
+        shape = v.type.shape
+        return None if None in shape else prod(typing.cast(tuple[int, ...], shape))
     return None
 
 
