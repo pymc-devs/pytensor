@@ -19,11 +19,10 @@ from `llvm_layout`, `node_outputs`), and what runs a node must give its outputs
 layouts that imply them (`conforms`). A Rust kernel that doesn't is not used.
 
 The program's graph (`Planner.program`) and graphs inside generated code
-(`Planner.graph`) are planned the same way, with a different rule for each node:
-
-* A node of the program prefers a Rust kernel: there is nothing to compile.
-* Inside generated code, generated code is preferred: it is inlined into its
-  surroundings, a kernel is a call.
+(`Planner.graph`) are planned the same way, with one rule for every node: it is
+generated if its emitter supports it (`can_generate`), else it calls a kernel, Rust or
+numba. An emitter that wants a kernel for some nodes calls it from its code. In the
+program's graph, generated code is compiled in a module of its own.
 """
 
 from __future__ import annotations
@@ -63,7 +62,6 @@ from pytensor.link.llvm.planning.signature import (
 from pytensor.link.llvm.registry import can_generate, has_emitter
 from pytensor.link.llvm.types import ScalarRepr, TensorRepr, is_absent, repr_of
 from pytensor.scalar.basic import ScalarType
-from pytensor.scan.op import Scan
 from pytensor.tensor.basic import TensorFromScalar
 from pytensor.tensor.blockwise import OpWithCoreShape
 from pytensor.tensor.rewriting.units import unboxed_output
@@ -210,14 +208,10 @@ class Planner:
     One planner plans one program: its graph (`program`), and the inner graphs its
     generated code runs (`graph`: a Scan's loop body, a Blockwise's core, a compiled
     unit). Both go the same way: the graph is flattened into flat nodes, and for each
-    one it is decided how it runs. The rule differs:
-
-    * the program's nodes prefer a Rust kernel (there is nothing to compile). Generated
-      code for one is compiled in a module of its own (`modules`, compiled with the
-      program), and the program calls it. Nodes may overwrite inputs their op destroys,
-      where the graph's DestroyHandler allows it;
-    * inside generated code, generated code is preferred: it is inlined, while a kernel
-      is a call."""
+    one it is decided how it runs, by the same rule (see the module). Generated code for
+    a node of the program is compiled in a module of its own, which the program calls.
+    Nodes of the program may overwrite inputs their op destroys, where the graph's
+    DestroyHandler allows it."""
 
     opts: Options
     stats: Stats
@@ -389,17 +383,15 @@ class Planner:
         )
 
     def _inside(self, node, in_layouts, binding) -> Implementation:
-        """How a node inside generated code runs: generated (and inlined) if possible,
+        """How a node inside generated code runs: generated if its emitter supports it,
         else a call of its kernel."""
-        if isinstance(node.op, Scan):
-            return GENERATED
         if can_generate(node):
             return GENERATED
         return self._kernel(node, in_layouts, binding)
 
     def _program_step(self, flat, layouts) -> Step:
-        """How a flat node of the program runs: a Rust kernel if it has one, else
-        generated code compiled on its own, else a numba kernel."""
+        """How a flat node of the program runs: as inside generated code (`_inside`),
+        with generated code compiled in a module of its own."""
         node = flat.node
         in_layouts = [self.layout(k, layouts) for k in flat.inputs]
         if _is_unit(node):
@@ -421,32 +413,17 @@ class Planner:
             if pos not in folded
         ):
             raise NotImplementedError("scalar node outside a unit")
-        # A Rust kernel first: there is nothing to compile. Not for a Scan or Blockwise
-        # (its inner graph is inlined into the generated loop), and not with folded
-        # constants (a kernel would need them as arguments). Like generated code, it
-        # may overwrite the writable inputs.
-        nested = isinstance(node.op, Scan | OpWithCoreShape)
         writable = self._writable_inputs(flat, folded)
-        if not folded and not nested:
-            rust = self._rust(node, in_layouts, binding, writable)
-            if rust is not None:
-                return self._kernel_step(flat, rust, layouts, writable)
         if can_generate(node):
             return self._generated_step(flat, folded, in_layouts, layouts, writable)
-        if nested or writable:
-            rust = self._rust(node, in_layouts, binding, writable)
-            if rust is not None:
-                return self._kernel_step(flat, rust, layouts, writable)
-        if not self.opts.numba_fallback:
-            raise _no_implementation(node)
-        numba = self._numba(node, binding)
-        # it overwrites the inputs its op destroys: that is what the graph asks for,
-        # where nothing else may see the memory (as in `_writable_inputs`). Else it gets
-        # copies.
-        writable = frozenset(
-            i for i in numba.always_overwrites if self._may_destroy(flat, i)
-        )
-        return self._kernel_step(flat, numba, layouts, writable)
+        kernel = self._kernel(node, in_layouts, binding, writable)
+        if kernel.always_overwrites:
+            # it overwrites the inputs its op destroys where nothing else may see the
+            # memory; the others it gets copies of
+            writable = frozenset(
+                i for i in kernel.always_overwrites if self._may_destroy(flat, i)
+            )
+        return self._kernel_step(flat, kernel, layouts, writable)
 
     def _kernel_step(
         self, flat, implementation: Implementation, layouts, writable=frozenset()
@@ -594,9 +571,12 @@ class Planner:
             destroys=frozenset(i for ins in destroyed.values() for i in ins),
         )
 
-    def _kernel(self, node, in_layouts, binding) -> Implementation:
-        """The kernel for a node we don't generate: Rust, else numba."""
-        rust = self._rust(node, in_layouts, binding)
+    def _kernel(
+        self, node, in_layouts, binding, writable=frozenset()
+    ) -> Implementation:
+        """The kernel for a node we don't generate: Rust, else numba. `writable`: the
+        inputs a Rust kernel may overwrite."""
+        rust = self._rust(node, in_layouts, binding, writable)
         if rust is not None:
             return rust
         if not self.opts.numba_fallback:

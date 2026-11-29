@@ -23,7 +23,6 @@ from pytensor.link.llvm.codegen.call import Kernel
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.implementation import OutputDeclaration, RustKernel
 from pytensor.link.llvm.registry import llvm_layout
-from pytensor.tensor.math import Dot
 
 
 def runtime():
@@ -110,33 +109,6 @@ def rust_kernel_declarations(kernel, node) -> tuple[OutputDeclaration, ...]:
             OutputDeclaration(Layout.from_spec(spec, shape), mode == "provided")
         )
     return tuple(declarations)
-
-
-@rust_kernel.register(Dot)
-def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
-    """faer, for products its lengths make large (`dispatch.dot.faer_is_better`). The
-    others are generated, and so are those only the run time knows are large: their
-    code calls faer then. Either way the result has the layout generated code gives it
-    (`dot_layout`)."""
-    from pytensor.link.llvm.dispatch.dot import dot_layout, faer_decision
-
-    a, b = node.inputs
-    out = node.outputs[0]
-    if not (1 <= a.type.ndim <= 2 and 1 <= b.type.ndim <= 2):
-        return None
-    if not (a.type.dtype == b.type.dtype == out.type.dtype in ("float64", "float32")):
-        return None
-    if not faer_decision(node):
-        return None
-    dt = np.dtype(out.type.dtype)
-    layouts = [None, None] if in_layouts is None else list(in_layouts)
-    return runtime().Dot(
-        fresh_modes(node, slots)[0],
-        dt,
-        linalg_parallel,
-        *made_for(node, in_layouts),
-        dot_layout(node, layouts).to_spec(),
-    )
 
 
 def _linalg_dtype(node, int_outputs=()):
@@ -418,9 +390,7 @@ def _declare_layouts():
         ]
 
     for cls in rust_kernel.registry:
-        # Dot declares its own (dispatch/dot.py): generated code computes the
-        # products faer doesn't, in the same layout
-        if cls is not object and cls is not Dot:
+        if cls is not object:
             llvm_layout.register(cls, declared)
 
 

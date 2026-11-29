@@ -430,8 +430,8 @@ def test_dot(dtype):
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_dot_static_lengths(dtype):
-    """Static lengths: the kernel is chosen when generating the code, the tiles have
-    static remainders, and large products are a faer step of the program."""
+    """Static lengths: the kernel (or faer) is chosen when generating the code, and the
+    tiles have static remainders."""
     shapes = [(13, 7, 5), (2, 2, 2), (9, 1, 30), (1, 30, 9), (64, 64, 64)]
     xs = [pt.tensor(dtype=dtype, shape=(m, k)) for m, k, _ in shapes]
     ys = [pt.tensor(dtype=dtype, shape=(k, n)) for _, k, n in shapes]
@@ -441,8 +441,7 @@ def test_dot_static_lengths(dtype):
     ]
     tol = 1e-10 if dtype == "float64" else 1e-4
     outs = [pt.dot(x, y) for x, y in zip(xs, ys, strict=True)]
-    f = compare([*xs, *ys], outs, values, rtol=tol, atol=tol)
-    assert f.maker.linker.stats.n_rust_kernels == 1
+    compare([*xs, *ys], outs, values, rtol=tol, atol=tol)
 
 
 def test_dot_of_other_dtypes():
