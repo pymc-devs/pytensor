@@ -43,6 +43,7 @@ from pytensor.link.llvm.codegen.kernel_module import (
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.implementation import (
     GENERATED,
+    Graph,
     Implementation,
     NumbaKernel,
     OwnModule,
@@ -521,7 +522,7 @@ _WIDTH = 88
 def _kind(implementation: Implementation) -> str:
     """For the dump: what kind of implementation runs a step. Generated code is an
     LLVM module of its own, unless it is inlined into the code around it."""
-    if implementation is GENERATED:
+    if implementation is GENERATED or isinstance(implementation, Graph):
         return "LLVM, inlined"
     if isinstance(implementation, OwnModule):
         return "LLVM module"

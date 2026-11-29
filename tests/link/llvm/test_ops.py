@@ -536,7 +536,7 @@ def test_blockwise():
     # in a compiled unit, with static shapes and checked layouts
     s = pt.tensor("s", shape=(3, 4, 5), dtype="float32")
     i, j = s.type(), x.type()
-    unit = OpFromGraph([i, j], [cum(i), diag(j) * 2], execution=Execution.COMPILED)
+    unit = OpFromGraph([i, j], [cum(i), diag(j) * 2], execution=Execution.ONE_MODULE)
     checked = NO_FALLBACK.clone(
         link_kwargs={"input_layout": "c", "check_layouts": True}
     )
@@ -731,7 +731,6 @@ def test_fused_elemwise_with_scalar_io_is_not_fused():
     # outputs. Such a node isn't generated, and it still runs as one node (a kernel),
     # never as its inner graph.
     from pytensor.link.llvm.dispatch.fused import fused_supported
-    from pytensor.link.llvm.registry import inlined
     from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 
     x = pt.vector("x")
@@ -741,7 +740,6 @@ def test_fused_elemwise_with_scalar_io_is_not_fused():
     op = node.op.with_scalar_io(set(), {0})
     scalar_node = op.make_node(*node.inputs)
     assert not fused_supported(op, scalar_node)
-    assert not inlined(op, inside_unit=True)
 
 
 def test_scan_sit_sot_mit_sot_nit_sot():
@@ -855,7 +853,7 @@ def test_dimshuffle_checks_dropped_axes(unit):
     x = pt.matrix("x")
     out = x.dimshuffle(1)
     if unit:
-        out = OpFromGraph([x], [out * 2], execution=Execution.COMPILED)(x)
+        out = OpFromGraph([x], [out * 2], execution=Execution.ONE_MODULE)(x)
     f = compare([x], out, [rng.random((1, 3))])
     with pytest.raises(ValueError, match="cannot drop axis 0"):
         f(np.ones((2, 3)))

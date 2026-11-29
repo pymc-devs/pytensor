@@ -31,13 +31,9 @@ A node of the graph runs in one of three ways:
   graph with an op the backend doesn't know still runs. It costs numba's compile time
   and the op can't be compiled together with its neighbors.
 
-Which one the planner picks depends on where the node is. A node of the program's
-top level prefers a Rust kernel, since there is nothing to compile, then generated
-code, then numba. A node inside generated code, such as a node of a compiled unit or
-of a Scan's loop body, prefers generated code, which is inlined into its
-surroundings, then a Rust kernel, then numba. An op with an emitter therefore gets
-generated code wherever it has no Rust kernel, and inside units and loops even where
-it has one.
+The planner picks the same way wherever the node is: generated code if the op's emitter
+supports the node, else its Rust kernel, else numba. An emitter can call an existing
+implementation itself for some of its nodes, as Dot's calls faer for large products.
 
 An op whose emitter handles only some of its nodes says which with a check,
 `llvm_supports`, and the planner uses another way for the others. Supporting only the

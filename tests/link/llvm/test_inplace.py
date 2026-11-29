@@ -327,7 +327,7 @@ def test_a_numba_kernel_overwrites_only_what_is_safe():
 def test_a_numba_kernel_inside_generated_code_overwrites_a_copy():
     # inside a compiled unit nothing grants it the unit's input
     v = pt.matrix("v")
-    unit = OpFromGraph([v], [Twice()(v)], execution=Execution.COMPILED)
+    unit = OpFromGraph([v], [Twice()(v)], execution=Execution.ONE_MODULE)
     x = pt.matrix("x")
     f, stats = compiled([x], unit(x))
     assert len(stats.numba) == 1

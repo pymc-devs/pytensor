@@ -88,7 +88,7 @@ def test_units_with_static_temporaries(n):
     z = pt.cumsum(y[::-1] * 2.0)
     out = pt.concatenate([y, z]).sum() + pt.cumprod(z / (1 + abs(z)))[-1]
     xo = pt.vector("xo", shape=(n,))
-    unit = OpFromGraph([x], [out], execution=Execution.COMPILED, inline=False)
+    unit = OpFromGraph([x], [out], execution=Execution.ONE_MODULE, inline=False)
     f = pytensor.function([xo], unit(xo), mode=STRICT)
     assert len(f.maker.linker.program.steps) == 1
 
@@ -119,7 +119,7 @@ def test_units_free_their_temporaries_of_dynamic_shape():
     y = pt.cumsum(pt.exp(x))
     out = pt.cumsum(y[::-1] * 2.0).sum()
     xo = pt.vector("xo")
-    unit = OpFromGraph([x], [out], execution=Execution.COMPILED, inline=False)
+    unit = OpFromGraph([x], [out], execution=Execution.ONE_MODULE, inline=False)
     f = pytensor.function([xo], unit(xo), mode=STRICT)
     # (a view's slot has no memory to free: after optimization no call is left for it)
     ir = f.maker.linker.ir(optimized=True)

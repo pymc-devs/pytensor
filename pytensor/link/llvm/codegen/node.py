@@ -84,10 +84,12 @@ def _output_type(output: Output) -> ir.Type:
 
 def _debug_name(node: Apply) -> str:
     """The name of the function of `node` in debug information: the node with the names
-    of its inputs (shortened). A compiled unit is named after the nodes inside it."""
-    from pytensor.compile.builders import Execution
+    of its inputs (shortened). An OpFromGraph is named after the nodes inside it."""
+    from pytensor.compile.builders import FinalizedOpFromGraph, OpFromGraph
 
-    if getattr(node.op, "execution", None) is Execution.COMPILED:
+    if isinstance(node.op, OpFromGraph) and not isinstance(
+        node.op, FinalizedOpFromGraph
+    ):
         text = "unit: " + ", ".join(str(n) for n in node.op.fgraph.toposort())
     else:
         text = str(node)

@@ -23,6 +23,7 @@ import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from pytensor.compile.builders import FinalizedOpFromGraph, OpFromGraph
 from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.graph.traversal import io_toposort
 from pytensor.link.llvm.analysis.work import llvm_work
@@ -94,7 +95,9 @@ def blockwise_core(node) -> tuple[list, list]:
 
     The core op is applied to new variables of the core types. Its `make_node` may add
     nodes of its own (e.g. a `ScalarFromTensor`), so the result is a graph, not a single
-    node. A constant input that isn't batched stays a constant (its core part).
+    node. A core op that is a plain OpFromGraph is its graph: the loop runs its nodes
+    (their temporaries are the loop body's, taken once). A constant input that isn't
+    batched stays a constant (its core part).
 
     Every call for the same node returns the same variables: the planner caches the
     graphs it resolves by their variables."""
@@ -115,7 +118,12 @@ def _make_core(node) -> tuple[list, list]:
             core_inputs.append(
                 tensor(dtype=inp.type.dtype, shape=inp.type.shape[batch_ndim:])
             )
-    return core_inputs, op.core_op.make_node(*core_inputs).outputs
+    core_op = op.core_op
+    if isinstance(core_op, OpFromGraph) and not isinstance(
+        core_op, FinalizedOpFromGraph
+    ):
+        return core_inputs, list(core_op.fgraph.bind(core_inputs))
+    return core_inputs, core_op.make_node(*core_inputs).outputs
 
 
 def blockwise_core_layouts(node, in_layouts) -> list:

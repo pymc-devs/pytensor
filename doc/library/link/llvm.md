@@ -16,22 +16,23 @@ generated function, which calls the code of its parts.
 
 {doc}`/extending/creating_an_llvm_op` shows how to implement an op.
 
-How much is compiled together is decided in the graph: an `OpFromGraph` with
-`execution=Execution.COMPILED` becomes a unit (one kernel), and the `llvm_units`
-rewrite groups small nodes into units.
+How much is compiled together is decided in the graph: the program compiles each of its
+nodes in a module of its own (`Execution.MODULE_PER_NODE`), an `OpFromGraph` all of its
+nodes in one (`Execution.ONE_MODULE`, a unit), and the `llvm_units` rewrite splits the
+graph into units.
 
 ## Glossary
 
 *Compile time*
 
 * **graph, node, variable**: PyTensor's.
-* **planner** (`planning/planner.py`): decides how every node of a graph runs. It names values by
-  **value ids** (`ValueId`), flattens the graph into **flat nodes** (`FlatNode`; among them
-  **units**: compiled OpFromGraphs, several nodes generated as one kernel), and turns
-  each into a **step** (`Step`: the node, its **implementation** and the signature that
-  follows from it). The result is a **planned graph** (`PlannedGraph`, in
-  `planning/plan.py`). A step of a program is a call of a kernel: a node's (Rust,
-  numba), or generated code compiled in a module of its own (`OwnModule`).
+* **planner** (`planning/planner.py`): decides how every node of a graph runs. It names
+  values by **value ids** (`ValueId`), and turns each node into a **step** (`Step`: the
+  node, its **implementation** and the signature that follows from it). The result is a
+  **planned graph** (`PlannedGraph`, in `planning/plan.py`). An OpFromGraph's
+  implementation is its inner graph, planned the same way (`Graph`; a **unit**: an
+  OpFromGraph whose nodes are compiled in one module). A step of the program that
+  generates code is a module of its own (`OwnModule`).
 * **emitter**: the code generation of one op (`llvm_emit`), working with a `Codegen`
   (the builder and the parameters of the kernel being generated).
 * **node function**: the LLVM function generated for one node, inlined into kernels.
@@ -40,8 +41,8 @@ rewrite groups small nodes into units.
 * **passing** (`Passing`): how a tensor output is passed (section 3): into a caller
   buffer, or through a callee slot (new memory, or a view of an input it may alias);
   scalar outputs go through a pointer, values without data aren't passed.
-* **stages** (section 8): flatten, decide how each node runs, generate the program's
-  function, compile and link.
+* **stages** (section 8): decide how each node runs, generate the program's function,
+  compile and link.
 
 *Run time*
 
@@ -218,18 +219,15 @@ code shares) becomes one kernel. The modules of a program are compiled and linke
 together (`link`): then every table is fixed, and the entries of the modules a program
 calls (`OwnModule` steps) get their addresses; nothing is patched later.
 
-Inside generated code the planner decides per node (`Planner.graph`, given the
-input layouts): generate it if its op has an emitter that supports the node
-(inlined: preferred; decided by `can_generate`, nothing is generated to find out),
-else its Rust kernel, else a numba kernel. Dot and BatchedDot are generated
-(`dispatch/dot.py`) except for products large enough for faer: their Rust kernel only
-applies to products whose static lengths make them large, and where the lengths are only
-known at run time the generated code calls faer for large ones itself. Inside generated
-code every OpFromGraph is
-inlined, except a Blockwise or random variable with its core shapes
-(`OpWithCoreShape`), which is a loop of its own. A unit (and a program) releases the
-buffers the kernels it calls
-allocate for values inside it when it returns (also on errors).
+Every node is planned the same way, wherever it is (`dispatch/fallback.py`): it is
+generated if its op has an emitter that supports the node (decided by `can_generate`,
+nothing is generated to find out), else it calls its Rust kernel, else its numba
+implementation, through the kernel ABI. Dot and BatchedDot are generated
+(`dispatch/dot.py`): the generated code calls faer for products large enough for it,
+deciding when the code is generated where the lengths are static, else at run time. An
+OpFromGraph runs its inner graph, planned for it (`Graph`), and is never inlined: a
+rewrite does that where it is wanted. A unit (and a program) releases the buffers the
+kernels it calls allocate for values inside it when it returns (also on errors).
 
 ### Aliasing
 
@@ -345,27 +343,23 @@ input that isn't writable, a view whose layout contradicts the declared one, a v
 an output the `view_map` doesn't list, an output never produced). Beyond that implementations are trusted:
 an emitter that writes to an input through a raw pointer is a bug nothing catches.
 
-**In place.** The planner decides which inputs a node may overwrite
-(`Planner._writable_inputs`): inputs its op destroys, where nothing else can see the
-memory:
-
-* the node is one of the graph being planned, and that graph has a DestroyHandler
-  (PyTensor then guarantees the destroyed variable isn't a protected input or constant
-  and isn't read afterwards, views included);
-* the value is not a constant, appears once among the node's inputs, and doesn't stand
-  for several variables (an inlined OpFromGraph that hands an input on makes two
-  variables one value; PyTensor doesn't know);
-* it shares no memory with the node's other inputs (PyTensor's `ViewFeature` says which
-  graph variables a value's memory may lie in).
+**In place.** The planner decides which inputs a node may overwrite, the same way in
+every graph, by liveness (`planner._Liveness`): an input its op destroys, whose memory
+is the graph's own (new memory one of its nodes made, or an input the graph may
+overwrite: one an OpFromGraph's `destroy_map` declares where the code around it lets it,
+or one of the program's that a node destroys, which the caller allowed), and that
+nothing needs after the node: no value in that memory is read by a later node, read by
+the node through another input, or an output of the graph. The order of the nodes is
+the graph's (the program's respects the DestroyHandler's orderings: readers before what
+overwrites), and liveness is right in any order: `destroy_map` only lets an op
+overwrite, so a node that may not gets a copy.
 
 The emitter asks `may_overwrite` and then writes over them: Elemwise (every
 element is read before it is written), IncSubtensor, AdvancedIncSubtensor and Scan (its
 state buffers) do; an emitter that calls `allocate` instead produces new memory, which
-is always correct. Nodes inside units, in inlined inner graphs, in Scan bodies and
-Blockwise cores never work in place. A numba kernel does what PyTensor's numba implementation does, which
-overwrites destroyed inputs; where the conditions above don't hold, and always inside
-units, the node function passes it copies (`NumbaKernel.always_overwrites`, of the
-inputs that aren't writable).
+is always correct. A numba kernel does what PyTensor's numba implementation does, which
+overwrites destroyed inputs; where it may not, the node function passes it copies
+(`NumbaKernel.always_overwrites`, of the inputs that aren't writable).
 
 An output that may be the input's memory is a returned output that may alias it, as a
 view: its buffer stays alive until the last reader of either (`planning/memory.py`).
@@ -665,27 +659,15 @@ On top of it, in Python (`codegen/`):
 `program.py` turns a FunctionGraph into a program: one generated function (with the
 kernel ABI) that calls a kernel per step, in order (`compile_program`).
 
-How every node runs is decided by the `Planner` (`planning/planner.py`), the same way for the
-program's graph (`Planner.program`) and for the inner graphs of nodes (`Planner.graph`):
-the graph becomes a list of flat nodes over value ids (`flatten`, `Values`), and for
-each it is decided how it runs, given the layouts of its inputs: a Rust kernel
-(`kernels/rust.py`), generated code (`dispatch/`), or a numba kernel. Only the rule
-differs:
-
-* **The program's graph**: OpFromGraphs are inlined, except compiled ones (units),
-  which are nodes of their own; nodes touching ScalarType values are grouped into units;
-  FusedElemwise stays one node when its pattern is supported. A node prefers a Rust
-  kernel (nothing to compile); generated code for it (a node, a unit) is a module of
-  its own, which the program calls (`OwnModule`). This is also where in-place work is
-  granted.
-* **Generated or not** is decided from the op: it has an emitter, and that emitter
-  supports the node (`llvm_supports`: a check registered by emitters that handle only
-  some nodes, e.g. dtypes, index patterns). Nothing is generated to find out, and an
-  emitter never refuses while generating; a node inside a unit that no emitter supports
-  calls its kernel there.
-* **Inner graphs** (of a unit, a Scan, a Blockwise) are planned when their emitter asks
-  (below): every OpFromGraph is inlined except an `OpWithCoreShape`, and generated
-  code (inlined) is preferred to a kernel.
+How every node runs is decided by the `Planner` (`planning/planner.py`), the same way for
+the program's graph (`Planner.program`) and for inner graphs (`Planner.graph`: a unit's,
+a Scan's loop body, a Blockwise's core, planned when what runs them asks): each node in
+order, given the layouts of its inputs, is generated code, or a call of its Rust or
+numba implementation (`dispatch/fallback.py`); an OpFromGraph is its planned inner
+graph. Where a graph's nodes are compiled is the graph's property: the program compiles
+each node that generates code in a module of its own, which it calls (`OwnModule`),
+every other graph all of its nodes in its module. Nodes reading or making ScalarType
+values are in units (the units rewrite), which they don't leave.
 
 Then:
 

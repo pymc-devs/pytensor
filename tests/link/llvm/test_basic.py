@@ -110,7 +110,7 @@ def test_compiled_ofg_calls_kernels():
     A = pt.matrix("A")
     v = pt.vector("v")
     inner = OpFromGraph(
-        [A, v], [((A @ v) ** 2).sum(), A @ v], execution=Execution.COMPILED
+        [A, v], [((A @ v) ** 2).sum(), A @ v], execution=Execution.ONE_MODULE
     )
     out = inner(A, v)
     f = compare([A, v], out, [rng.random((4, 3)), rng.random(3)])
@@ -137,7 +137,7 @@ def test_debug_info():
     x = pt.dmatrix("x")
     y = pt.dvector("y")
     unit = OpFromGraph(
-        [y], [pt.cumsum(pt.exp(y))], execution=Execution.COMPILED, inline=False
+        [y], [pt.cumsum(pt.exp(y))], execution=Execution.ONE_MODULE, inline=False
     )
     mode = LLVM.clone(link_kwargs={"debug_info": True})
     f = pytensor.function([x, y], [(pt.log(x) * y).sum(axis=1), unit(y)], mode=mode)
@@ -236,18 +236,18 @@ def test_units_include_copies():
 
 def test_nested_ofg_kinds():
     x = pt.vector("x")
-    compiled = OpFromGraph([x], [pt.exp(x) + 1], execution=Execution.COMPILED)
+    compiled = OpFromGraph([x], [pt.exp(x) + 1], execution=Execution.ONE_MODULE)
     y = pt.vector("y")
     inlined = OpFromGraph([y], [compiled(y).sum() * pt.log1p(y)])
     z = pt.vector("z")
-    outer = OpFromGraph([z], [inlined(z) - 1], execution=Execution.COMPILED)
+    outer = OpFromGraph([z], [inlined(z) - 1], execution=Execution.ONE_MODULE)
     compare([z], outer(z), [rng.random(5)])
 
 
 def test_numba_fallback_inside_compiled_unit():
     x = pt.vector("x")
     # cumsum has no native implementation yet: called from the unit via the trampoline
-    inner = OpFromGraph([x], [pt.cumsum(pt.exp(x)) * 2], execution=Execution.COMPILED)
+    inner = OpFromGraph([x], [pt.cumsum(pt.exp(x)) * 2], execution=Execution.ONE_MODULE)
     compare([x], inner(x), [rng.random(8)])
 
 
@@ -255,7 +255,7 @@ def test_shape_error_inside_unit_and_function_still_works():
     x = pt.vector("x")
     y = pt.vector("y")
     inner = OpFromGraph(
-        [x, y], [pt.exp(x) + y, (x * y).sum()], execution=Execution.COMPILED
+        [x, y], [pt.exp(x) + y, (x * y).sum()], execution=Execution.ONE_MODULE
     )
     f = pytensor.function([x, y], inner(x, y), mode=LLVM)
     with pytest.raises(Exception, match="shape mismatch"):
@@ -283,7 +283,7 @@ def test_outputs_alias_inputs_views_and_each_other():
 def test_kernel_outputs_of_units():
     # dynamic shapes inside a compiled unit: outputs are allocated by the unit
     x = pt.vector("x")
-    inner = OpFromGraph([x], [pt.exp(x), x.sum()], execution=Execution.COMPILED)
+    inner = OpFromGraph([x], [pt.exp(x), x.sum()], execution=Execution.ONE_MODULE)
     f = compare([x], inner(x), [rng.random(11)])
     for n in [0, 1, 1000]:
         r = f(np.ones(n))

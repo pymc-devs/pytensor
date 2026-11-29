@@ -145,7 +145,7 @@ def test_unit_draws_from_the_callers_state():
     a = pt.dscalar("a")
     r = pt.random.type.random_generator_type("r")
     inner = OpFromGraph(
-        [a, r], [a + rb.normal(0, 1, size=(4,), rng=r)], execution=Execution.COMPILED
+        [a, r], [a + rb.normal(0, 1, size=(4,), rng=r)], execution=Execution.ONE_MODULE
     )
     x = pt.dscalar("x")
     rng = pytensor.shared(np.random.default_rng(0))

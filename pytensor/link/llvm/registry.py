@@ -24,7 +24,6 @@ from __future__ import annotations
 from functools import singledispatch
 from typing import TYPE_CHECKING
 
-from pytensor.compile.builders import Execution, FinalizedOpFromGraph, OpFromGraph
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.types import element_type, is_absent, repr_of
 
@@ -100,19 +99,6 @@ def supported_types(node: Apply) -> bool:
     return True
 
 
-def inlined(op: Op, inside_unit: bool) -> bool:
-    """Is a node of `op` replaced by its inner graph when it is planned?
-
-    A plain OpFromGraph is: its inner graph is what it means. A
-    `FinalizedOpFromGraph` (a FusedElemwise, a Blockwise with its core shapes, ...)
-    never is: its inner graph is how it is implemented, and its node runs like any
-    other's. A compiled unit is inlined inside generated code (`inside_unit`), and is
-    one node of the program."""
-    if not isinstance(op, OpFromGraph) or isinstance(op, FinalizedOpFromGraph):
-        return False
-    return inside_unit or op.execution is not Execution.COMPILED
-
-
 def can_generate(node: Apply) -> bool:
     """Has `node` an emitter that supports it?"""
     return has_emitter(node.op) and llvm_supports(node.op, node)
@@ -121,7 +107,6 @@ def can_generate(node: Apply) -> bool:
 __all__ = [
     "can_generate",
     "has_emitter",
-    "inlined",
     "llvm_emit",
     "llvm_layout",
     "llvm_supports",

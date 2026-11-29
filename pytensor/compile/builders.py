@@ -133,13 +133,17 @@ def construct_nominal_fgraph(
 
 
 class Execution(enum.Enum):
-    """How a backend runs an `OpFromGraph` it does not inline.
-
-    Backends that don't distinguish ways of running it ignore it.
+    """Where a backend that compiles graphs compiles the nodes of an `OpFromGraph`'s
+    inner graph (the LLVM backend). Backends that don't distinguish ways of running it
+    ignore it.
     """
 
-    #: The inner graph is compiled as one function (the LLVM backend calls this a unit).
-    COMPILED = "compiled"
+    #: All of them in one module, the graph's (the LLVM backend calls it a unit). The
+    #: default for an OpFromGraph a backend runs.
+    ONE_MODULE = "one_module"
+    #: Each in a module of its own, which the graph's module calls (the program's graph,
+    #: whose modules are compiled in parallel).
+    MODULE_PER_NODE = "module_per_node"
 
 
 class OpFromGraph(HasInnerFunction, Op):
@@ -262,8 +266,9 @@ class OpFromGraph(HasInnerFunction, Op):
             If True, the Op's inner graph is inlined during compilation. If False (default), a
             pre-compiled function is used instead.
         execution : Execution, optional
-            For backends that compile graphs: ``COMPILED`` compiles the inner graph as one
-            function. ``None`` leaves it to the backend.
+            For backends that compile graphs: where the nodes of the inner graph are
+            compiled, ``ONE_MODULE`` or ``MODULE_PER_NODE``. ``None`` leaves it to the
+            backend.
         pullback
             Overrides the :meth:`Op.pullback` (vector-Jacobian product) method.
 

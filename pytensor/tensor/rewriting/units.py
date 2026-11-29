@@ -1,8 +1,9 @@
 """Split a graph into compiled units (for the LLVM backend).
 
 A late rewrite that wraps parts of the graph in
-``OpFromGraph(execution=Execution.COMPILED)``: the backend generates each one as one
-function, compiled in a module of its own (in parallel with the others).
+``OpFromGraph(execution=Execution.ONE_MODULE)``: the backend compiles each node of the
+program in a module of its own (in parallel with the others), and a unit's nodes in
+its module.
 
 Nodes are *heavy* or *light*. A light node does almost no work: it returns views of its
 inputs (DimShuffle, basic Subtensor, Reshape, ...), or all its inputs and outputs are
@@ -406,7 +407,7 @@ class GroupIntoUnits(GraphRewriter):
                 inputs,
                 outs,
                 inline=False,
-                execution=Execution.COMPILED,
+                execution=Execution.ONE_MODULE,
                 name="unit",
                 view_map=view_map,
                 destroy_map=_unit_destroys(inputs, outs),
