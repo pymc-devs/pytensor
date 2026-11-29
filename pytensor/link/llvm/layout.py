@@ -15,8 +15,8 @@ identity order" (`Layout.c(ndim)`); numpy's other contiguity rules hold as well
 (length-1 axes and empty arrays are ignored when checking).
 
 Layouts are claims the generated code relies on: a value claimed PACKED is read without
-its strides. Where the layout of each value of a graph comes from is in
-analysis/layout.py.
+its strides. Each value of a graph has the layout what makes it declares: the planner
+records it as it decides how each node runs (planning/planner.py).
 """
 
 from __future__ import annotations

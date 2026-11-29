@@ -42,7 +42,6 @@ from pytensor.graph.basic import Constant
 from pytensor.graph.fg import Output
 from pytensor.graph.rewriting.basic import GraphRewriter
 from pytensor.graph.traversal import toposort_with_orderings
-from pytensor.link.llvm.analysis.layout import AttachLayoutFeature
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import (
     ScalarFromTensor,
@@ -448,6 +447,5 @@ class GroupIntoUnits(GraphRewriter):
                 )
 
 
-# opt-in by name (the LLVM linker requires them)
-optdb.register("llvm_layouts", AttachLayoutFeature(), position=-0.5)
+# opt-in by name (the LLVM linker requires it)
 optdb.register("llvm_units", GroupIntoUnits(), position=200)

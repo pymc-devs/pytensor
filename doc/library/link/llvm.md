@@ -136,19 +136,12 @@ so they come only from how a value is produced:
 * graph inputs are DYNAMIC. With `input_layout="c"` they are C-contiguous: Python calls
   copy other arrays, the C API rejects them.
 
-These layouts belong to the graph. Its `LayoutFeature` gives every variable's,
-`fgraph.llvm_layout(var)` (what follows from the ops, `node_outputs`), like
-the DestroyHandler does for views; the `llvm_layouts` rewrite, which the linker
-requires, attaches it before any other rewrite, so rewrites can consult it, and a
-compiled function's graph keeps it (`f.maker.fgraph.llvm_layout(var)`). Replacing a
-node's input invalidates its layouts downstream (a weaker layout can make derived facts
-wrong, not just stale).
-
-The planner takes the layouts of the graph's values from the feature (and gets those of
-the values inside inlined OpFromGraphs the same way). They are binding: what
-runs a node must give its outputs those layouts, or layouts that imply them. A Rust
-kernel that doesn't is not used; a numba kernel allocates its outputs packed in them; a
-unit returns an output that lies in an input's memory as a view (its declared layout is
+These layouts follow from what runs each node, and nothing decides them before: the
+planner records each value's layout as it decides how the node making it runs, in the
+order of the graph (`Planner.program`, `Planner.graph`; values inside inlined
+OpFromGraphs alike). A compiled unit's outputs get theirs from its inner graph, planned
+for the unit's input layouts, the same plan its code is then generated from; a unit
+returns an output that lies in an input's memory as a view (its declared layout is
 one the view's implies). The
 planner specializes every generated kernel for its inputs' layouts, and compiled units do
 the same for the values inside them. A Scan's loop body gets the layouts of what the loop
@@ -719,10 +712,8 @@ written as ranges, like `%4-%9`. The plan itself stays available after compiling
 **Inner graphs.** An emitter whose node runs an inner graph gets it from
 `cg.graph_function(inputs, outputs, in_layouts)` (`codegen/graph.py`): the graph's
 nodes planned for the layouts of the values it will pass (`Planner.graph`, cached),
-its constants bound. The layouts of the graph's variables are `graph_layouts`' (the
-function behind the `LayoutFeature`, with every OpFromGraph
-inlined, as generated code runs them); values inside inlined OpFromGraphs get theirs
-from `node_outputs`, as in the planner.
+its constants bound. Its values get their layouts as the program's do: from what makes
+them.
 
 `GraphFunction.emit_call(cg, inputs, outputs)` emits code running it: values for the
 inputs, and per output an output handle or an `OutputDestination`. An output a node of

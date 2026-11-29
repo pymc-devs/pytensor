@@ -606,37 +606,11 @@ without looking at its strides, so a wrong claim gives wrong results, not an err
 * Graph inputs are `DYNAMIC`, unless the function was compiled with
   `input_layout="c"`. Then they are C-contiguous: calls from Python copy arrays that
   aren't, and the C API rejects them.
-* Numba kernels allocate their outputs in the layout of the value they produce.
+* Numba kernels allocate their outputs C-contiguous.
 
-These layouts are binding: whatever runs a node gives its outputs the layouts that
-follow from its op (section "What an op says about its outputs" below). A compiled function's graph has them,
-`f.maker.fgraph.llvm_layout(var)`, and `graph_layouts` shows what the backend derives
-for a graph:
-
-```python
-from pytensor.graph.fg import FunctionGraph
-from pytensor.link.llvm.analysis.layout import graph_layouts
-
-A = pt.matrix("A")
-outs = [A.T, A[1], A[:, ::2], A[::-1], pt.exp(A), pt.exp(A.T)]
-graph = FunctionGraph([A], outs, clone=False)
-
-
-def layouts(input_layouts):
-    found = graph_layouts(graph.inputs, graph.outputs, input_layouts)
-    return [str(found[o]) for o in outs]
-
-
-assert layouts(None) == ["[?, ?]", "[?]", "[?, ?]", "[?, ?]", "C", "C"]
-assert layouts([Layout.c(2)]) == [
-    "[P0, P1]",
-    "C",
-    "[?, 16]",
-    "[?, P0]",
-    "C",
-    "[P0, P1]",
-]
-```
+A value has the layout whatever makes it declares (section "What an op says about its
+outputs" below); the planner records it as it plans each node, and
+`f.maker.linker.program.dump()` shows every value's. For a matrix `A`:
 
 | | input unknown | input C-contiguous |
 |---|---|---|

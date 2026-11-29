@@ -22,7 +22,6 @@ import numpy as np
 from pytensor.link.llvm.codegen.call import Kernel
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.implementation import OutputDeclaration, RustKernel
-from pytensor.link.llvm.registry import llvm_layout
 
 
 def runtime():
@@ -372,26 +371,3 @@ def _register_more():
 
 
 _register_more()
-
-
-def _declare_layouts():
-    """The layouts of the outputs of an op with a Rust kernel are the kernel's choice:
-    `llvm_layout` says what the kernel chooses for the inputs' layouts, so that the
-    planner binds the outputs to them. (Where no kernel applies, e.g. for another
-    dtype, the default: what a numba kernel then allocates.)"""
-
-    def declared(op, node, input_layouts):
-        kernel = rust_kernel(op, node, input_layouts)
-        if kernel is None:
-            return [None] * len(node.outputs)
-        return [
-            Layout.from_spec(spec, var.type.shape)
-            for var, (_, spec) in zip(node.outputs, kernel.outputs(), strict=True)
-        ]
-
-    for cls in rust_kernel.registry:
-        if cls is not object:
-            llvm_layout.register(cls, declared)
-
-
-_declare_layouts()

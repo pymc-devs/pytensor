@@ -30,13 +30,12 @@ class LLVMLinker(JITLinker):
     program's, runs them.
     """
 
-    # llvm_layouts attaches the LayoutFeature (the layouts the planner gives the
-    # values); llvm_units keeps ScalarType values inside compiled units: they don't
-    # cross the kernel ABI; Blockwise and RandomVariable run with their core shapes
-    # computed by the graph (`BlockwiseWithCoreShape`, `RandomVariableWithCoreShape`)
+    # llvm_units splits the graph into compiled units, and keeps ScalarType values
+    # inside them: they don't cross the kernel ABI; Blockwise and RandomVariable run
+    # with their core shapes computed by the graph (`BlockwiseWithCoreShape`,
+    # `RandomVariableWithCoreShape`)
     required_rewrites = (
         "minimum_compile",
-        "llvm_layouts",
         "llvm_units",
         "introduce_explicit_core_shape_blockwise",
         "introduce_explicit_core_shape_rv",

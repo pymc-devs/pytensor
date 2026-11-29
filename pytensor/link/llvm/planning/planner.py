@@ -14,9 +14,10 @@ none of its own.
   to be, and their layouts). The result is a `PlannedGraph`: the graph's `Step`s, in
   order.
 
-The layouts of the outputs are not a choice: they are the binding ones (what follows
-from `llvm_layout`, `node_outputs`), and what runs a node must give its outputs
-layouts that imply them (`conforms`). A Rust kernel that doesn't is not used.
+The layouts of a node's outputs are what runs it declares for its inputs' layouts
+(its emitter's `llvm_layout`, the layouts a Rust kernel chooses, C-contiguous for a
+numba kernel, a compiled unit's inner graph), recorded as the nodes are planned in
+order. Nothing decides them before.
 
 The program's graph (`Planner.program`) and graphs inside generated code
 (`Planner.graph`) are planned the same way, with one rule for every node: it is
@@ -27,7 +28,7 @@ program's graph, generated code is compiled in a module of its own.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -36,13 +37,12 @@ from pytensor.compile.builders import Execution, OpFromGraph
 from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.graph.features import ViewFeature, view_feature
 from pytensor.graph.traversal import io_toposort
-from pytensor.link.llvm.analysis.layout import graph_layouts, layout_feature
 from pytensor.link.llvm.codegen.call import Kernel
 from pytensor.link.llvm.kernels.rust import (
     runtime,
     rust_implementation,
 )
-from pytensor.link.llvm.layout import Layout
+from pytensor.link.llvm.layout import Layout, new_memory_layout
 from pytensor.link.llvm.planning.implementation import (
     GENERATED,
     Implementation,
@@ -55,7 +55,6 @@ from pytensor.link.llvm.planning.memory import plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, Step, ValueId
 from pytensor.link.llvm.planning.signature import (
     known_layouts,
-    node_outputs,
     node_signature,
 )
 from pytensor.link.llvm.registry import can_generate, has_emitter, inlined
@@ -219,12 +218,12 @@ class Planner:
     def program(self, fgraph) -> PlannedGraph:
         """Decide how every node of the program's graph `fgraph` runs.
 
-        The layouts of the graph's variables are what its `LayoutFeature` says. A scalar
-        input arrives as a 0-d array (scalars don't cross the kernel ABI): its value id
-        in `PlannedGraph.in_ids` is that array's. A scalar output (`ScalarFromTensor`
-        of a 0-d array, from the units rewrite) leaves as that array."""
+        The inputs' layouts are what the `input_layout` option says; every other value
+        has the layout what makes it declares (`_steps`). A scalar input arrives as a
+        0-d array (scalars don't cross the kernel ABI): its value id in
+        `PlannedGraph.in_ids` is that array's. A scalar output (`ScalarFromTensor` of a
+        0-d array, from the units rewrite) leaves as that array."""
         values = self.values
-        layout_feature(fgraph).set_input_layout(self.opts.input_layout)
         scope: dict = {}
         in_ids = []
         boxed = {}  # scalar input -> the 0-d array it arrives in
@@ -255,11 +254,14 @@ class Planner:
         flat_nodes = flatten(values, nodes, scope, of_the_graph=True)
         out_ids = [values.of(unboxed.get(var, var), scope) for var in fgraph.outputs]
         layouts: dict = {k: Layout.c(0) for k in boxed.values()}
-        for v, k in scope.items():
-            layout = fgraph.llvm_layout(v)
-            if layout is not None and k not in values.consts:
-                layouts.setdefault(k, layout)
-        steps = [self._program_step(flat, layouts) for flat in flat_nodes]
+        c = self.opts.input_layout == "c"
+        for v, k in zip(fgraph.inputs, in_ids, strict=True):
+            if v not in boxed and hasattr(v.type, "ndim") and not is_absent(v.type):
+                layouts[k] = Layout.c(v.type.ndim) if c else Layout.dynamic(v.type.ndim)
+        steps = []
+        for flat in flat_nodes:
+            steps.append(step := self._program_step(flat, layouts))
+            _record(step, layouts)
         constants = values.constants_of(steps, out_ids)
         memory = plan_memory(steps, in_ids, out_ids, constants.keys())
         return PlannedGraph(in_ids, out_ids, steps, constants, layouts, memory)
@@ -277,8 +279,7 @@ class Planner:
         is the graph's own (a temporary, or an input the graph may overwrite: one at
         the positions `writable`, which a compiled unit's `destroy_map` declares).
 
-        The layouts of the graph's variables come from `graph_layouts`, with
-        OpFromGraphs inlined (that is what generated code does with them).
+        Every value has the layout what makes it declares.
 
         The result is cached: the same graph with the same input layouts is planned
         only once."""
@@ -295,11 +296,11 @@ class Planner:
         nodes = io_toposort(inputs, outputs)
         flat_nodes = flatten(values, nodes, scope, inside_unit=True)
         out_ids = [values.of(var, scope) for var in outputs]
-        known = graph_layouts(inputs, outputs, in_layouts, inlined=True)
-        layouts: dict = {}
-        for v, k in scope.items():
-            if known.get(v) is not None and k not in values.consts:
-                layouts.setdefault(k, known[v])
+        layouts: dict = {
+            k: layout
+            for k, layout in zip(in_ids, in_layouts, strict=True)
+            if layout is not None and k not in values.consts
+        }
         reads: dict = {}
         for flat in flat_nodes:
             for k in flat.inputs:
@@ -314,6 +315,7 @@ class Planner:
         for flat in flat_nodes:
             step = self._inner_step(flat, layouts, mine)
             steps.append(step)
+            _record(step, layouts)
             for k, output in zip(step.outputs, step.signature.outputs, strict=True):
                 # (new memory, or memory of such values it was the last to read)
                 aliased = [flat.inputs[i] for i in output.aliased_inputs]
@@ -337,15 +339,6 @@ class Planner:
             return Layout.of_const(self.values.consts[k])
         return layouts.get(k)
 
-    def _binding(self, node, value_ids, in_layouts, layouts) -> list:
-        """The layouts the values `value_ids` must have: the outputs of a flat node
-        running `node` with inputs in `in_layouts`. Those not in `layouts` yet are what
-        `node_outputs` gives them, and are added to it."""
-        for k, output in zip(value_ids, node_outputs(node, in_layouts), strict=True):
-            if output.layout is not None:
-                layouts.setdefault(k, output.layout)
-        return [self.layout(k, layouts) for k in value_ids]
-
     # ------------------------------------------------------------ deciding, per node
 
     def _inner_step(self, flat, layouts, overwritable=frozenset()) -> Step:
@@ -354,20 +347,18 @@ class Planner:
         that are among the values `overwritable` (`graph`)."""
         node = flat.node
         in_layouts = [self.layout(k, layouts) for k in flat.inputs]
-        binding = self._binding(node, flat.outputs, in_layouts, layouts)
         writable = frozenset(
             i
             for ins in node.op.destroy_map.values()
             for i in ins
             if flat.inputs[i] in overwritable
         )
-        implementation = self._inside(node, in_layouts, binding, writable)
+        implementation = self._inside(node, in_layouts, writable)
         signature = node_signature(
             node, in_layouts, implementation=implementation, writable=writable
         )
         if any(writable & set(o.aliased_inputs) for o in signature.outputs):
             self.stats.inplace.append(str(node.op))
-        check_conforms(node, signature.outputs, binding)
         description = (
             str(node.op) if implementation is GENERATED else implementation.description
         )
@@ -381,14 +372,12 @@ class Planner:
             description,
         )
 
-    def _inside(
-        self, node, in_layouts, binding, writable=frozenset()
-    ) -> Implementation:
+    def _inside(self, node, in_layouts, writable=frozenset()) -> Implementation:
         """How a node inside generated code runs: generated if its emitter supports it,
         else a call of its kernel."""
         if can_generate(node):
             return GENERATED
-        return self._kernel(node, in_layouts, binding, writable)
+        return self._kernel(node, in_layouts, writable)
 
     def _program_step(self, flat, layouts) -> Step:
         """How a flat node of the program runs: as inside generated code (`_inside`),
@@ -398,7 +387,6 @@ class Planner:
         if _is_unit(node):
             writable = self._writable_inputs(flat, {})
             return self._generated_step(flat, {}, in_layouts, layouts, writable)
-        binding = self._binding(node, flat.outputs, in_layouts, layouts)
         types = self.values.types
         # constant scalar inputs are folded into the code
         folded = {
@@ -417,7 +405,7 @@ class Planner:
         writable = self._writable_inputs(flat, folded)
         if can_generate(node):
             return self._generated_step(flat, folded, in_layouts, layouts, writable)
-        kernel = self._kernel(node, in_layouts, binding, writable)
+        kernel = self._kernel(node, in_layouts, writable)
         if kernel.always_overwrites:
             # it overwrites the inputs its op destroys where nothing else may see the
             # memory; the others it gets copies of
@@ -436,8 +424,6 @@ class Planner:
         )
         if any(writable & set(o.aliased_inputs) for o in signature.outputs):
             self.stats.inplace.append(str(flat.node.op))
-        binding = self._binding(flat.node, flat.outputs, in_layouts, layouts)
-        check_conforms(flat.node, signature.outputs, binding)
         return Step(
             flat.node,
             flat.inputs,
@@ -456,20 +442,27 @@ class Planner:
         scalar inputs compiled into the code; `writable`: the inputs it may overwrite
         (`_writable_inputs`)."""
         node = flat.node
-        signature = node_signature(node, in_layouts, folded=folded, writable=writable)
-        # An output overwrites a writable input only where its layout allows that. (A
-        # unit's nodes that do are counted when its inner graph is planned.)
-        if not _is_unit(node) and any(
-            writable & set(o.aliased_inputs) for o in signature.outputs
-        ):
-            self.stats.inplace.append(str(node.op))
         if _is_unit(node):
             self.stats.n_units += 1
             nodes = node.op.fgraph.toposort()
             names = ", ".join(str(n.op) for n in nodes)
             desc = f"unit[{len(nodes)}]: {names[:120]}"
+            declarations = self._unit_outputs(node, in_layouts, writable)
         else:
-            desc = str(node.op) + _layouts_note(
+            declarations = tuple(
+                GENERATED.outputs(node, known_layouts(node, in_layouts))
+            )
+            desc = str(node.op)
+        implementation = OwnModule(declarations, desc)
+        signature = node_signature(
+            node,
+            in_layouts,
+            folded=folded,
+            writable=writable,
+            implementation=implementation,
+        )
+        if not _is_unit(node):
+            desc += _layouts_note(
                 [
                     representation
                     for representation in signature.inputs
@@ -477,11 +470,13 @@ class Planner:
                     and representation.ndim > 0
                 ]
             )
-        implementation = OwnModule(
-            tuple(GENERATED.outputs(node, known_layouts(node, in_layouts))), desc
-        )
-        binding = self._binding(node, flat.outputs, in_layouts, layouts)
-        check_conforms(node, signature.outputs, binding)
+            implementation = replace(implementation, description=desc)
+        # An output overwrites a writable input only where its layout allows that. (A
+        # unit's nodes that do are counted when its inner graph is planned.)
+        if not _is_unit(node) and any(
+            writable & set(o.aliased_inputs) for o in signature.outputs
+        ):
+            self.stats.inplace.append(str(node.op))
         return Step(
             node,
             flat.inputs,
@@ -491,6 +486,21 @@ class Planner:
             signature,
             desc,
         )
+
+    def _unit_outputs(self, node, in_layouts, writable) -> tuple:
+        """What a compiled unit's outputs are: as its inner graph, planned for the
+        unit's input layouts (the plan codegen uses), makes them, where new memory can
+        have that layout (the unit copies an output that isn't in its inputs' memory:
+        `new_memory_layout`)."""
+        inner = node.op.fgraph
+        body = self.graph(inner.inputs, inner.outputs, list(in_layouts), writable)
+        declarations = []
+        for k, var in zip(body.out_ids, node.outputs, strict=True):
+            layout = self.layout(k, body.layouts)
+            if layout is not None:
+                layout = new_memory_layout(layout, var.type)
+            declarations.append(OutputDeclaration(layout))
+        return tuple(declarations)
 
     # ------------------------------------------------------------ in place
 
@@ -530,40 +540,22 @@ class Planner:
 
     # ------------------------------------------------------------ kernels
 
-    def _rust(
-        self, node, in_layouts, binding, writable=frozenset()
-    ) -> RustKernel | None:
-        """The node's Rust kernel, if it has one that gives its outputs the `binding`
-        layouts, made for the node overwriting the `writable` inputs."""
+    def _rust(self, node, in_layouts, writable=frozenset()) -> RustKernel | None:
+        """The node's Rust kernel, if it has one, made for the node overwriting the
+        `writable` inputs. It chooses its outputs' layouts."""
         implementation = rust_implementation(
             node, in_layouts, self.opts.linalg_parallel, writable
         )
-        if implementation is None:
-            return None
-        if not conforms(
-            node, node_outputs(node, in_layouts, writable, implementation), binding
-        ):
-            return None
-        self.stats.n_rust_kernels += 1
+        if implementation is not None:
+            self.stats.n_rust_kernels += 1
         return implementation
 
-    def _numba(self, node, binding) -> NumbaKernel:
-        """The node's numba implementation as a kernel. It allocates its outputs, packed
-        in the `binding` layouts (C-contiguous where they aren't packed: they must be
-        implied by it)."""
+    def _numba(self, node) -> NumbaKernel:
+        """The node's numba implementation as a kernel. It allocates its outputs,
+        C-contiguous."""
         from pytensor.link.llvm.kernels.numba import numba_kernel
 
-        layouts = [
-            None if layout is None else _allocated_layout(node.op, var, layout)
-            for var, layout in zip(node.outputs, binding, strict=True)
-        ]
-        orders = [
-            None
-            if layout is None or layout.is_c(var.type.shape)
-            else tuple(layout.order)
-            for var, layout in zip(node.outputs, layouts, strict=True)
-        ]
-        kernel = numba_kernel(node, None if not any(orders) else orders)
+        kernel = numba_kernel(node, None)
         self.stats.n_numba += 1
         self.stats.numba.append(str(node.op))
         destroyed = node.op.destroy_map
@@ -571,21 +563,19 @@ class Planner:
             Kernel(
                 runtime().numba_entry(), kernel.address, f"numba: {node.op}", kernel
             ),
-            tuple(OutputDeclaration(layout, False) for layout in layouts),
+            tuple(OutputDeclaration(None, False) for _ in node.outputs),
             destroys=frozenset(i for ins in destroyed.values() for i in ins),
         )
 
-    def _kernel(
-        self, node, in_layouts, binding, writable=frozenset()
-    ) -> Implementation:
+    def _kernel(self, node, in_layouts, writable=frozenset()) -> Implementation:
         """The kernel for a node we don't generate: Rust, else numba. `writable`: the
         inputs a Rust kernel may overwrite."""
-        rust = self._rust(node, in_layouts, binding, writable)
+        rust = self._rust(node, in_layouts, writable)
         if rust is not None:
             return rust
         if not self.opts.numba_fallback:
             raise _no_implementation(node)
-        return self._numba(node, binding)
+        return self._numba(node)
 
 
 def _no_implementation(node) -> NotImplementedError:
@@ -632,37 +622,8 @@ def _layouts_note(reprs):
     return " {" + ", ".join(parts) + "}"
 
 
-def _allocated_layout(op, var, layout: Layout) -> Layout:
-    """The layout a kernel allocates `var` in to give it the layout `lay`: `lay` if it
-    is packed, else C-contiguous (which must imply it)."""
-    shape, size = var.type.shape, var.type.numpy_dtype.itemsize
-    if layout.fully_packed(shape):
-        return layout
-    if not Layout.c(var.type.ndim).implies(layout, shape, size):
-        raise NotImplementedError(
-            f"{op}: new memory can't have the layout {layout.describe(shape)}"
-        )
-    return Layout.c(var.type.ndim)
-
-
-def conforms(node, outputs, binding) -> bool:
-    """Do the `outputs` (`Output`s) of something running `node` have layouts that
-    imply the `binding` ones?"""
-    return all(
-        layout is None
-        or output.layout.implies(layout, var.type.shape, var.type.numpy_dtype.itemsize)
-        for var, output, layout in zip(node.outputs, outputs, binding, strict=True)
-    )
-
-
-def check_conforms(node, outputs, binding):
-    """`conforms`, or an error: what runs `node` was chosen to give its outputs the
-    binding layouts."""
-    if not conforms(node, outputs, binding):
-        actual = [
-            None if output.layout is None else str(output.layout) for output in outputs
-        ]
-        wanted = [None if layout is None else str(layout) for layout in binding]
-        raise AssertionError(
-            f"{node.op}: outputs with layouts {actual}, not implying {wanted}"
-        )
+def _record(step: Step, layouts: dict) -> None:
+    """Record the layouts of what `step` makes: what its implementation declares."""
+    for k, output in zip(step.outputs, step.signature.outputs, strict=True):
+        if output.is_tensor:
+            layouts[k] = output.tensor.layout

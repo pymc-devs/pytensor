@@ -1,29 +1,12 @@
-"""OpFromGraph: a compiled unit (`execution=COMPILED`) runs its inner graph.
+"""OpFromGraph: a compiled unit (`execution=COMPILED`) runs its inner graph. The
+planner plans that graph, and the unit's outputs have the layouts it makes them in.
 
 Other OpFromGraphs never get to code generation: the planner inlines them.
 """
 
-from pytensor.compile.builders import Execution, OpFromGraph
-from pytensor.link.llvm.analysis.layout import graph_layouts
+from pytensor.compile.builders import OpFromGraph
 from pytensor.link.llvm.codegen.array import Array
-from pytensor.link.llvm.layout import new_memory_layout
-from pytensor.link.llvm.registry import llvm_emit, llvm_layout
-
-
-@llvm_layout.register(OpFromGraph)
-def _(op, node, input_layouts):
-    """The layouts of the inner outputs. Inlined, that is what they are; a compiled
-    unit has them where new memory can, since it copies an output that isn't in its
-    inputs' memory (`new_memory_layout`)."""
-    inner = op.fgraph
-    inner_layouts = graph_layouts(inner.inputs, inner.outputs, input_layouts)
-    layouts = [inner_layouts[output] for output in op.fgraph.outputs]
-    if op.execution is Execution.COMPILED:
-        return [
-            None if layout is None else new_memory_layout(layout, output.type)
-            for layout, output in zip(layouts, node.outputs, strict=True)
-        ]
-    return layouts
+from pytensor.link.llvm.registry import llvm_emit
 
 
 @llvm_emit.register(OpFromGraph)

@@ -9,7 +9,6 @@ import pytest
 import pytensor
 import pytensor.tensor as pt
 from pytensor.compile.mode import get_mode
-from pytensor.tensor.elemwise import DimShuffle
 
 
 ir = pytest.importorskip("pytensor_llvm.ir")
@@ -215,31 +214,7 @@ def test_specialized_signature_passes_fewer_strides():
     assert sl.inputs[0].stride_axes == (0,)
 
 
-# ------------------------------------------------------------------ the feature and the rewrite
-
-
-def test_feature_predicts_and_invalidates():
-    from pytensor.graph.fg import FunctionGraph
-    from pytensor.link.llvm.analysis.layout import LayoutFeature
-
-    x = pt.dmatrix("x")
-    t = x.T
-    y = pt.exp(t[1:])
-    z = y.T[:, :2]
-    fg = FunctionGraph([x], [z], clone=False)
-    fg.attach_feature(LayoutFeature(input_layout="c"))
-    assert fg.llvm_layout(x) == C(2)
-    assert str(fg.llvm_layout(t)) == "[P0, P1]"
-    assert str(fg.llvm_layout(t[1:].owner.outputs[0])) == "[P0, ?]"
-    assert fg.llvm_layout(y) == C(2)
-    assert (
-        str(fg.llvm_layout(z)) == "[P0, P1]"
-    )  # slicing the outermost packed axis keeps it packed
-    # replacing y by a transposed (C-contiguous) input changes everything downstream
-    u = pt.dmatrix("u")
-    fg.add_input(u)
-    fg.replace(y, u.T, import_missing=True)
-    assert str(fg.llvm_layout(fg.outputs[0])) == "[?, P0]"
+# ------------------------------------------------------------------ the compiled graph
 
 
 def test_compiled_graph_has_the_layouts_of_its_values():
@@ -247,11 +222,7 @@ def test_compiled_graph_has_the_layouts_of_its_values():
     # static and dynamic lengths: reshapes into provided and allocated memory
     outs = [x.reshape((2, 3)).T.reshape((6,)), x.reshape((2, -1)).T.reshape((-1,))]
     f = pytensor.function([x], outs, mode=LLVM.excluding("llvm_units"))
-    fg = f.maker.fgraph
-    for n in fg.apply_nodes:
-        if isinstance(n.op, DimShuffle):
-            assert str(fg.llvm_layout(n.outputs[0])) == "[P0, P1]"
-    # the reshapes were generated for that layout: they copy
+    # the transposes are [P0, P1], and the reshapes were generated for that: they copy
     assert f.maker.linker.program.descriptions.count("Reshape{1} {[P0, P1], C}") == 2
     expected = np.arange(6.0).reshape(2, 3).T.ravel()
     for r in f(np.arange(6.0)):
@@ -334,33 +305,6 @@ def test_elemwise_output_follows_its_inputs():
     g = pytensor.function([x, y, z], pt.exp(x.T) + y.T - z, mode=mode)
     zv = rng.normal(size=(6, 4))
     np.testing.assert_allclose(g(xv, yv, zv), np.exp(xv.T) + yv.T - zv)
-
-
-def test_fused_loop_has_its_own_layouts_inside_generated_code():
-    from pytensor.link.llvm.analysis.layout import graph_layouts
-    from pytensor.link.llvm.dispatch.fused import fused_supported
-    from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
-
-    # Generated code inlines OpFromGraphs, but a FusedElemwise is a node of its own.
-    # Its output gets the layout of its loop, not the layouts of its inner graph.
-    x = pt.dmatrix("x")
-    y = pt.dmatrix("y")
-    mode = CHECKED.clone(link_kwargs={"input_layout": "c"})
-    f = pytensor.function([x, y], [pt.exp(x.T) * y.T, (x.T * y.T).sum()], mode=mode)
-    fgraph = f.maker.fgraph
-    inlined = graph_layouts(fgraph.inputs, fgraph.outputs, [C(2), C(2)], inlined=True)
-    # (it is in a unit, with the transposes it reads)
-    (unit,) = [n for n in fgraph.apply_nodes if n.op.name == "unit"]
-    (node,) = [n for n in unit.op.fgraph.apply_nodes if isinstance(n.op, FusedElemwise)]
-    assert fused_supported(node.op, node)
-    inner = graph_layouts(
-        unit.op.fgraph.inputs,
-        unit.op.fgraph.outputs,
-        [inlined[v] for v in unit.inputs],
-        inlined=True,
-    )
-    loop = node_outputs(node, [inner[v] for v in node.inputs])
-    assert [inner[v] for v in node.outputs] == [o.layout for o in loop]
 
 
 def test_declared_outputs():

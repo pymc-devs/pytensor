@@ -4,8 +4,7 @@
 
 1. The planner decides how every node of the graph runs (`Planner.program`): a Rust
    kernel, a numba kernel, or code generated for it, compiled in a module of its own.
-   The layouts of the values come from the graph's `LayoutFeature`
-   (`analysis/layout.py`).
+   Each value gets the layout what makes it declares.
 2. The program's function runs the planned graph (`build_graph_function`,
    codegen/graph.py): it calls the steps in order, with its temporaries of a fixed size
    in the frames the plan lays out (`planning/memory.py`). What is decided here is its
