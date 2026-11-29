@@ -89,7 +89,7 @@ impl<T: Sortable> Kernel for Sort<T> {
 mod tests {
     use super::*;
     use crate::abi::PtArray;
-    use crate::kernels::entry;
+    use crate::kernels::{Config, entry};
 
     fn array(data: &mut [f64], shape: &mut [i64], strides: &mut [i64]) -> PtArray {
         PtArray {
@@ -123,7 +123,7 @@ mod tests {
                 args.as_mut_ptr(),
                 1,
                 1,
-                &kernel as *const _ as *const u8,
+                &Config::new(&kernel, 0) as *const Config as *const u8,
             )
         };
         assert_eq!(code, 0);
@@ -145,7 +145,7 @@ mod tests {
                 args.as_mut_ptr(),
                 1,
                 1,
-                &kernel as *const _ as *const u8,
+                &Config::new(&kernel, 0) as *const Config as *const u8,
             )
         };
         assert_eq!(code, crate::runtime::ERR_VALUE);

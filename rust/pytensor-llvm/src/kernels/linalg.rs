@@ -122,13 +122,15 @@ macro_rules! faer_kernels {
             fn uses_pool(&self) -> bool {
                 self.parallel
             }
+
         }
     )*};
 }
 
 /// The layouts of the outputs of the faer kernels (of `out_ndims` axes each), for
-/// inputs with `in_layouts`: column-major, faer's own order. (They are written through
-/// faer matrices, which take any strides, but faer computes in column-major order.)
+/// inputs with `in_layouts`: column-major, faer's own order. For the decompositions,
+/// whose outputs are new matrices; an output that has an input's shape and may be
+/// written in place of it gets the input's layout (`python::kernels::like_input`).
 pub fn faer_layouts(out_ndims: &[usize], in_layouts: &[Option<Layout>]) -> Vec<Layout> {
     let _ = in_layouts;
     out_ndims
@@ -225,13 +227,7 @@ impl<T: Float> FaerKernel for Dot<T> {
 /// `out = a b`, with `a` a matrix or a row, `b` a matrix or a column, `out` of the
 /// product's shape (a vector result is a row if `out_as_row`).
 #[inline(always)]
-fn matmul<T: Float>(
-    a: &Array<T>,
-    b: &Array<T>,
-    out: &mut ArrayMut<T>,
-    out_as_row: bool,
-    par: Par,
-) {
+fn matmul<T: Float>(a: &Array<T>, b: &Array<T>, out: &mut ArrayMut<T>, out_as_row: bool, par: Par) {
     let (lhs, rhs, dst) = (a.matrix(true), b.matrix(false), out.matrix_mut(out_as_row));
     faer::linalg::matmul::matmul(dst, faer::Accum::Replace, lhs, rhs, T::one_impl(), par);
 }
@@ -255,24 +251,27 @@ impl<T: Float> FaerKernel for Cholesky<T> {
     }
 
     fn run(&self, ctx: &mut PtCtx, mut args: Args, par: Par) -> KernelResult {
-        let a = args.inputs.array::<T>(0)?;
-        let &[n, columns] = a.shape() else {
-            return Err(format!("Cholesky: input must be a matrix, got {} axes", a.ndim()).into());
+        let mut out = args
+            .outputs
+            .from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 0)?;
+        let &[n, columns] = out.shape() else {
+            return Err(
+                format!("Cholesky: input must be a matrix, got {} axes", out.ndim()).into(),
+            );
         };
         if n != columns {
             return Err(format!("Cholesky: input must be square, got {n}x{columns}").into());
         }
         let n = n as usize;
-        let mut out = args.outputs.array::<T>(ctx, 0, self.mode, a.shape())?;
-        let (mut source, mut factor) = (a.matrix(false), out.matrix_mut(false));
+        let mut factor = out.matrix_mut(false);
         // upper: factor the transpose (A^T = A, its lower triangle is A's upper one)
         if !self.lower {
-            (source, factor) = (source.transpose(), factor.transpose_mut());
+            factor = factor.transpose_mut();
         }
-        // (all of it: faer's small-matrix code reads whole rows, the output may be fresh)
+        // the other triangle zeroed: faer's small-matrix code reads whole rows
         for j in 0..n {
-            for i in 0..n {
-                factor[(i, j)] = if i >= j { source[(i, j)] } else { T::ZERO };
+            for i in 0..j {
+                factor[(i, j)] = T::ZERO;
             }
         }
         let work = cholesky_in_place_scratch::<T>(n, par, Default::default());
@@ -318,7 +317,7 @@ impl<T: Float> FaerKernel for SolveTriangular<T> {
     }
 
     fn run(&self, ctx: &mut PtCtx, mut args: Args, par: Par) -> KernelResult {
-        let (a, b) = (args.inputs.array::<T>(0)?, args.inputs.array::<T>(1)?);
+        let a = args.inputs.array::<T>(0)?;
         let &[n, columns] = a.shape() else {
             return Err(
                 format!("SolveTriangular: A must be a matrix, got {} axes", a.ndim()).into(),
@@ -327,20 +326,22 @@ impl<T: Float> FaerKernel for SolveTriangular<T> {
         if n != columns {
             return Err(format!("SolveTriangular: A must be square, got {n}x{columns}").into());
         }
-        if !matches!(b.ndim(), 1 | 2) || b.shape()[0] != n {
+        // b's values, solved in place
+        let mut out = args
+            .outputs
+            .from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 1)?;
+        if !matches!(out.ndim(), 1 | 2) || out.shape()[0] != n {
             return Err(format!(
                 "SolveTriangular: shapes of A ({n}x{n}) and b ({:?}) are incompatible",
-                b.shape()
+                out.shape()
             )
             .into());
         }
-        let mut out = args.outputs.array::<T>(ctx, 0, self.mode, b.shape())?;
         let matrix = a.matrix(false);
         if !self.unit_diagonal && (0..n as usize).any(|i| matrix[(i, i)] == T::ZERO) {
             out.matrix_mut(false).fill(T::NAN);
             return Ok(());
         }
-        out.copy_from(&b)?;
         let x = out.matrix_mut(false);
         match (self.lower, self.unit_diagonal) {
             (true, false) => tri::solve_lower_triangular_in_place(matrix, x, par),
@@ -375,14 +376,13 @@ fn matrix_shape<T: Element>(a: &Array<T>) -> Result<(usize, usize), String> {
     }
 }
 
-/// Checks that `b` is a right-hand side (vector or matrix) for an `n` x `n` system.
-fn check_rhs<T: Element>(n: usize, b: &Array<T>) -> Result<(), String> {
-    if !matches!(b.ndim(), 1 | 2) || b.shape()[0] as usize != n {
+/// Checks that a right-hand side of shape `b` (vector or matrix) fits an `n` x `n`
+/// system.
+fn check_rhs(n: usize, b: &[i64]) -> Result<(), String> {
+    if !matches!(b.len(), 1 | 2) || b[0] as usize != n {
         return Err(format!(
-            "shapes of A ({n}x{n}) and b ({:?}) are incompatible",
-            b.shape()
-        )
-        .into());
+            "shapes of A ({n}x{n}) and b ({b:?}) are incompatible"
+        ));
     }
     Ok(())
 }
@@ -452,11 +452,13 @@ impl<T: Float> FaerKernel for Solve<T> {
     }
 
     fn run(&self, ctx: &mut PtCtx, mut args: Args, par: Par) -> KernelResult {
-        let (a, b) = (args.inputs.array::<T>(0)?, args.inputs.array::<T>(1)?);
+        let a = args.inputs.array::<T>(0)?;
         let n = square(&a)?;
-        check_rhs(n, &b)?;
-        let mut out = args.outputs.array::<T>(ctx, 0, self.mode, b.shape())?;
-        out.copy_from(&b)?;
+        // b's values, solved in place
+        let mut out = args
+            .outputs
+            .from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 1)?;
+        check_rhs(n, out.shape())?;
         let mut x = out.matrix_mut(false);
         let source = a.matrix(false);
         let k = x.ncols();
@@ -542,11 +544,13 @@ impl<T: Float> FaerKernel for CholeskySolve<T> {
     }
 
     fn run(&self, ctx: &mut PtCtx, mut args: Args, par: Par) -> KernelResult {
-        let (c, b) = (args.inputs.array::<T>(0)?, args.inputs.array::<T>(1)?);
+        let c = args.inputs.array::<T>(0)?;
         let n = square(&c)?;
-        check_rhs(n, &b)?;
-        let mut out = args.outputs.array::<T>(ctx, 0, self.mode, b.shape())?;
-        out.copy_from(&b)?;
+        // b's values, solved in place
+        let mut out = args
+            .outputs
+            .from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 1)?;
+        check_rhs(n, out.shape())?;
         let factor = if self.lower {
             c.matrix(false)
         } else {

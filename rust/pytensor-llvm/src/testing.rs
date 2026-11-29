@@ -9,7 +9,7 @@
 
 use crate::abi::{OutputMode, OwnedBuf, PtArray};
 use crate::dtype::DType;
-use crate::kernels::{Element, Kernel, entry};
+use crate::kernels::{Config, Element, Kernel, entry};
 use crate::runtime::PtCtx;
 
 /// Bytes before and after the memory of a provided output, which must stay untouched.
@@ -269,7 +269,7 @@ pub fn call_in<K: Kernel>(
             args.as_mut_ptr(),
             inputs.len() as i32,
             outputs.len() as i32,
-            kernel as *const K as *const u8,
+            &Config::new(kernel, 0) as *const Config as *const u8,
         )
     };
     ctx.scratch_release(mark);

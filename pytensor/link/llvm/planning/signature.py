@@ -16,7 +16,6 @@ from pytensor.graph.basic import Apply
 from pytensor.graph.features import op_view_parents
 from pytensor.link.llvm.layout import Layout, new_memory_layout
 from pytensor.link.llvm.planning.implementation import GENERATED, Implementation
-from pytensor.link.llvm.registry import has_emitter
 from pytensor.link.llvm.types import (
     NoneRepr,
     Representation,
@@ -174,11 +173,8 @@ def view_inputs(node: Apply, output: int) -> tuple[int, ...]:
 
 def destroyed_inputs(node: Apply, output: int) -> tuple[int, ...]:
     """Return the position of the input output `output` of `node` may be written into
-    (the first the op's `destroy_map` lists that `can_update_in_place`), or ().
-
-    Only for generated code, which can choose to: a kernel's outputs are new memory."""
-    if not has_emitter(node.op):
-        return ()
+    (the first the op's `destroy_map` lists that `can_update_in_place`), or (). The
+    implementation decides whether it is (`Implementation.overwritable`)."""
     for k in node.op.destroy_map.get(output, ()):
         if can_update_in_place(node, output, k):
             return (k,)
@@ -231,9 +227,7 @@ def node_outputs(
             outputs.append(Output(representation))
             continue
         viewed = view_inputs(node, position) if implementation.may_view else ()
-        destroyed = (
-            destroyed_inputs(node, position) if implementation.can_overwrite else ()
-        )
+        destroyed = implementation.overwritable(node, position)
         layout = declaration.layout
         if layout is None:
             ndim = var.type.ndim

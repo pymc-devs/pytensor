@@ -453,7 +453,10 @@ def test_dot_of_other_dtypes():
     x, w = pt.matrix("x"), pt.matrix("w", dtype="int32")
     u, s = pt.vector("u", dtype="float32"), pt.vector("s", dtype="uint8")
     m = pt.matrix("m", dtype="bool")
-    r, ws = pt.tensor("r", shape=(1, 19)), pt.tensor("ws", dtype="int32", shape=(19, 13))
+    r, ws = (
+        pt.tensor("r", shape=(1, 19)),
+        pt.tensor("ws", dtype="int32", shape=(19, 13)),
+    )
     outs = [pt.dot(x, w), pt.dot(w, u), pt.dot(x, s), pt.dot(u, m)]
     f = pytensor.function(
         [x, w, u, s, m, r, ws],
@@ -461,7 +464,10 @@ def test_dot_of_other_dtypes():
         mode=NO_FALLBACK,
     )
     assert [o.dtype for o in outs] == ["float64", "float64", "float64", "float32"]
-    rv, wsv = rng.normal(size=(1, 19)), rng.integers(-3, 4, size=(19, 13), dtype="int32")
+    rv, wsv = (
+        rng.normal(size=(1, 19)),
+        rng.integers(-3, 4, size=(19, 13), dtype="int32"),
+    )
     for i, j, k in [(13, 11, 9), (3, 0, 2), (50, 50, 50)]:
         xv, uv = rng.normal(size=(i, j)), rng.normal(size=k).astype("float32")
         wv = rng.integers(-3, 4, size=(j, k), dtype="int32")

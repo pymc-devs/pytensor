@@ -716,6 +716,31 @@ impl<'a> OutSlot<'a> {
         Ok(unsafe { PtArrayMut::new(data, shape, strides, dtype) })
     }
 
+    /// The output is `input`, an input of the call whose memory the kernel may
+    /// overwrite: the slot gets a view of it (its data, shape and strides, and its
+    /// owner without a new reference: the caller keeps the input alive), and it is
+    /// returned to write.
+    ///
+    /// # Safety
+    /// `input`'s memory is ours to write during `'a`, and nothing else reads or writes
+    /// it then.
+    pub unsafe fn take_input(mut self, input: &PtArrayRef) -> Result<PtArrayMut<'a>, String> {
+        self.not_provided()?;
+        self.check("the kernel takes", input.dtype(), input.ndim())?;
+        let (shape, strides) = self.storage();
+        shape.copy_from_slice(input.shape());
+        strides.copy_from_slice(input.strides());
+        let data = input.as_ptr() as *mut u8;
+        self.raw.data = data;
+        self.raw.owner = input.owner;
+        let dtype = self.dtype;
+        let (shape, strides) = self.into_storage();
+        // SAFETY: the input's array, ours to write (the function's contract), with
+        // its shape and strides in the output's header, which nobody touches during
+        // `'a` (the slot is gone).
+        Ok(unsafe { PtArrayMut::new(data, shape, strides, dtype) })
+    }
+
     /// The output is `array`: its buffer reference goes to the caller.
     pub fn set(mut self, array: OwnedArray) -> Result<(), String> {
         self.not_provided()?;

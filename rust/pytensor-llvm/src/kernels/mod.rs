@@ -35,6 +35,14 @@
 //! What can't be checked is that the memory the arguments describe is there. That is
 //! the contract of the call, which `entry` takes on (see there); it is the one place
 //! that turns the raw arguments into `Args`.
+//!
+//! A kernel may write an output in place of an input where its op destroys the input
+//! and the caller lets it (the planner decides, per call: `Config::writable`). It
+//! produces the output with `Outputs::from_input`, which gives it the output holding
+//! the input's values: the input itself, put into the output's slot, if it may take
+//! it, else new memory with a copy. A kernel that doesn't take its inputs allocates:
+//! slower, but just as right. An input the kernel took can't be read as an input any
+//! more (`Inputs::get` refuses it), nor taken once it was.
 
 pub mod linalg;
 pub mod sort;
@@ -45,6 +53,7 @@ use crate::dtype::DType;
 use crate::layout::Layout;
 use crate::runtime::{ERR_LINALG, ERR_RUNTIME, ERR_VALUE, PtCtx};
 use faer::{MatMut, MatRef};
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 
@@ -130,12 +139,32 @@ pub trait Kernel: Send + Sync + 'static {
     }
 }
 
+/// The config of a call of a Rust kernel (`const void* config` of the kernel ABI):
+/// the kernel, and the inputs the call lets it overwrite (bit i: input i), which the
+/// planner decided for the call. One kernel has a config per set of writable inputs
+/// it is called with (`python::kernels::RustKernel::config_for`).
+pub struct Config {
+    /// the address of the kernel, a `K`
+    pub kernel: usize,
+    pub writable: u64,
+}
+
+impl Config {
+    pub fn new<K: Kernel>(kernel: &K, writable: u64) -> Config {
+        Config {
+            kernel: kernel as *const K as usize,
+            writable,
+        }
+    }
+}
+
 /// The kernel `K` with the kernel ABI (`abi::KernelFn`).
 ///
 /// # Safety
 /// The kernel contract: `ctx` is the live context of the call, used by nobody else
-/// during it, `config` points to a `K`, and `args` holds `n_inputs` arrays, then
-/// `n_outputs` outputs (see `Args::from_raw`).
+/// during it, `config` points to a `Config` of a `K`, and `args` holds `n_inputs`
+/// arrays, then `n_outputs` outputs (see `Args::from_raw`, with the config's
+/// writable inputs).
 ///
 /// A panic in the kernel is caught and reported as an error: it must not unwind into
 /// the generated code that called the kernel.
@@ -147,11 +176,21 @@ pub unsafe extern "C" fn entry<K: Kernel>(
     config: *const u8,
 ) -> i32 {
     // SAFETY: the function's contract.
-    let (kernel, ctx) = unsafe { (&*(config as *const K), &mut *ctx) };
+    let (config, ctx) = unsafe { (&*(config as *const Config), &mut *ctx) };
+    // SAFETY: the function's contract.
+    let kernel = unsafe { &*(config.kernel as *const K) };
     let run = |ctx: &mut PtCtx| {
         // SAFETY: the function's contract.
-        let args = unsafe { Args::from_raw(args, n_inputs, n_outputs, kernel.output_layouts()) }
-            .map_err(KernelError::runtime)?;
+        let args = unsafe {
+            Args::from_raw(
+                args,
+                n_inputs,
+                n_outputs,
+                kernel.output_layouts(),
+                config.writable,
+            )
+        }
+        .map_err(KernelError::runtime)?;
         let arity = (args.inputs.len(), args.outputs.len());
         if arity != kernel.arity() {
             return Err(KernelError::runtime(format!(
@@ -237,7 +276,9 @@ impl<'a> Args<'a> {
     /// # Safety
     /// `args` points to `n_inputs + n_outputs` `PtArray`s (if that is more than
     /// none), ours alone during `'a`:
-    /// * the first `n_inputs` are arrays to read (`PtArrayRef::from_raw`),
+    /// * the first `n_inputs` are arrays to read (`PtArrayRef::from_raw`); those in
+    ///   `writable` (bit i: input i) are arrays to write too (`PtArrayMut`), whose
+    ///   memory no other argument overlaps,
     /// * the others are outputs to produce (`OutSlot::from_raw`), and memory that is
     ///   provided for an output overlaps no input and no other output.
     #[inline(always)]
@@ -246,6 +287,7 @@ impl<'a> Args<'a> {
         n_inputs: i32,
         n_outputs: i32,
         layouts: &'a [Layout],
+        writable: u64,
     ) -> Result<Args<'a>, String> {
         if n_inputs < 0 || n_outputs < 0 {
             return Err(format!(
@@ -263,7 +305,12 @@ impl<'a> Args<'a> {
         };
         let (inputs, outputs) = arrays.split_at_mut(n_inputs);
         Ok(Args {
-            inputs: Inputs { arrays: inputs },
+            inputs: Inputs {
+                arrays: inputs,
+                writable,
+                read: Cell::new(0),
+                taken: 0,
+            },
             outputs: Outputs {
                 arrays: outputs,
                 layouts,
@@ -273,8 +320,16 @@ impl<'a> Args<'a> {
 }
 
 /// The inputs of a call. (Invariant: every one is an array as `Args::from_raw` asks.)
+/// A writable input is either read (`get`) or taken as an output's memory
+/// (`Outputs::from_input`), never both.
 pub struct Inputs<'a> {
     arrays: &'a [PtArray],
+    /// bit i: the call lets the kernel overwrite input i
+    writable: u64,
+    /// bit i: input i was handed out to read, so it can't be taken
+    read: Cell<u64>,
+    /// bit i: input i was taken as an output's memory, so it can't be read
+    taken: u64,
 }
 
 impl<'a> Inputs<'a> {
@@ -286,9 +341,35 @@ impl<'a> Inputs<'a> {
         self.arrays.is_empty()
     }
 
-    /// Input `i`, whatever its elements are.
+    /// Input `i`, whatever its elements are. Not one the kernel took as an output's
+    /// memory (`Outputs::from_input`).
     #[inline(always)]
     pub fn get(&self, i: usize) -> Result<PtArrayRef<'a>, String> {
+        let bit = Self::bit(i);
+        if self.taken & bit != 0 {
+            return Err(taken_input(i));
+        }
+        self.read.set(self.read.get() | bit);
+        self.raw(i)
+    }
+
+    /// The bit of input `i` in `writable`, `read` and `taken` (none past 64 inputs:
+    /// those are never writable).
+    #[inline(always)]
+    fn bit(i: usize) -> u64 {
+        if i < 64 { 1 << i } else { 0 }
+    }
+
+    /// May the kernel take input `i` as an output's memory? If the call lets it
+    /// overwrite the input, and it wasn't handed out to read.
+    fn may_take(&self, i: usize) -> bool {
+        let bit = Self::bit(i);
+        self.writable & bit != 0 && (self.read.get() | self.taken) & bit == 0
+    }
+
+    /// Input `i`, without marking it read.
+    #[inline(always)]
+    fn raw(&self, i: usize) -> Result<PtArrayRef<'a>, String> {
         let Some(raw) = self.arrays.get(i) else {
             return Err(no_argument("input", i, self.arrays.len()));
         };
@@ -322,6 +403,12 @@ fn no_argument(what: &str, i: usize, n: usize) -> String {
 #[inline(never)]
 fn argument_error(what: &str, i: usize, e: String) -> String {
     format!("{what} {i}: {e}")
+}
+
+#[cold]
+#[inline(never)]
+fn taken_input(i: usize) -> String {
+    format!("input {i}: the kernel took it as an output's memory, it can't read it")
 }
 
 fn output_error(o: usize, e: String) -> String {
@@ -396,6 +483,40 @@ impl<'a> Outputs<'a> {
             raw: self.untyped(ctx, o, mode, T::DTYPE, shape)?,
             _t: PhantomData,
         })
+    }
+
+    /// Output `o`, an array of `T` holding the values of input `i`, for kernels that
+    /// compute in place of an input, as a solve does in place of its right-hand side:
+    ///
+    /// ```ignore
+    /// let mut x = args.outputs.from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 1)?;
+    /// ```
+    ///
+    /// The input itself, put into the output's slot, if the call lets the kernel
+    /// overwrite it (and it wasn't read), else the output's memory (provided or new)
+    /// with a copy of the input.
+    pub fn from_input<T: Element>(
+        &mut self,
+        ctx: &mut PtCtx,
+        o: usize,
+        mode: OutputMode,
+        inputs: &mut Inputs<'a>,
+        i: usize,
+    ) -> Result<ArrayMut<'_, T>, String> {
+        let source = Array::<T>::new(inputs.raw(i)?).map_err(|e| argument_error("input", i, e))?;
+        if mode == OutputMode::Allocated && inputs.may_take(i) {
+            inputs.taken |= Inputs::bit(i);
+            let slot = self.slot(o)?;
+            // SAFETY: input `i` is writable and wasn't handed out to read, and now
+            // can't be (`taken`): its memory is ours to write during 'a, which the
+            // view in the output's slot is (`Args::from_raw`).
+            let array = unsafe { slot.take_input(&source.raw) }.map_err(|e| output_error(o, e))?;
+            return ArrayMut::new(array).map_err(|e| output_error(o, e));
+        }
+        inputs.read.set(inputs.read.get() | Inputs::bit(i));
+        let mut out = self.array::<T>(ctx, o, mode, source.shape())?;
+        out.copy_from(&source)?;
+        Ok(out)
     }
 
     /// The layout of output `o` (`Kernel::output_layouts`).
@@ -643,6 +764,10 @@ impl<'a, T: Element> ArrayMut<'a, T> {
         self.raw.shape()
     }
 
+    pub fn ndim(&self) -> usize {
+        self.raw.shape().len()
+    }
+
     pub fn copy_from(&mut self, source: &Array<T>) -> Result<(), String> {
         self.raw.copy_from(&source.raw)
     }
@@ -827,6 +952,88 @@ mod tests {
         }
     }
 
+    /// Negates a vector of f64, in place of its input where the call lets it.
+    struct Negate(Vec<Layout>);
+
+    impl Kernel for Negate {
+        fn arity(&self) -> (usize, usize) {
+            (1, 1)
+        }
+
+        fn output_layouts(&self) -> &[Layout] {
+            &self.0
+        }
+
+        fn run(&self, ctx: &mut PtCtx, mut args: Args) -> KernelResult {
+            let mode = OutputMode::Allocated;
+            let mut out = args
+                .outputs
+                .from_input::<f64>(ctx, 0, mode, &mut args.inputs, 0)?;
+            let n = out.shape()[0] as usize;
+            let mut out = out.matrix_mut(false);
+            for i in 0..n {
+                out[(i, 0)] = -out[(i, 0)];
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_kernel_takes_an_input_the_call_lets_it_overwrite() {
+        let kernel = Negate(vec![Layout::c(1)]);
+        for writable in [1, 0] {
+            let mut values = [1.0, 2.0, 3.0];
+            let (mut shape, mut strides) = ([3i64], [8i64]);
+            let (mut out_shape, mut out_strides) = ([0i64], [0i64]);
+            let array = |data: *mut u8, shape: *mut i64, strides: *mut i64| PtArray {
+                data,
+                shape,
+                strides,
+                owner: std::ptr::null_mut(),
+                ndim: 1,
+                dtype: DType::Float64.code(),
+            };
+            let input = values.as_mut_ptr() as *mut u8;
+            let mut args = [
+                array(input, shape.as_mut_ptr(), strides.as_mut_ptr()),
+                array(
+                    std::ptr::null_mut(),
+                    out_shape.as_mut_ptr(),
+                    out_strides.as_mut_ptr(),
+                ),
+            ];
+            let mut ctx = PtCtx::new();
+            // SAFETY: a live context, a config of the kernel, an input of three f64
+            // that is ours to write, and an output slot to fill.
+            let code = unsafe {
+                entry::<Negate>(
+                    &mut ctx,
+                    args.as_mut_ptr(),
+                    1,
+                    1,
+                    &Config::new(&kernel, writable) as *const Config as *const u8,
+                )
+            };
+            assert_eq!(code, 0);
+            let out = args[1];
+            if writable == 1 {
+                // the input, as a view with its owner (none here)
+                assert!(out.data == input && out.owner.is_null());
+                assert_eq!(values, [-1.0, -2.0, -3.0]);
+                continue;
+            }
+            assert_eq!(values, [1.0, 2.0, 3.0]);
+            // SAFETY: the kernel allocated three f64s and handed over its reference.
+            let (result, _buf) = unsafe {
+                (
+                    std::slice::from_raw_parts(out.data as *const f64, 3),
+                    OwnedBuf::from_raw(out.owner),
+                )
+            };
+            assert_eq!(result, [-1.0, -2.0, -3.0]);
+        }
+    }
+
     struct Call {
         values: [f64; 3],
         // (room for two axes, for the call that claims two)
@@ -883,7 +1090,7 @@ mod tests {
                     args.as_mut_ptr(),
                     n.0,
                     n.1,
-                    &kernel as *const _ as *const u8,
+                    &Config::new(&kernel, 0) as *const Config as *const u8,
                 )
             };
             match code {

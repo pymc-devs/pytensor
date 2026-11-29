@@ -139,9 +139,9 @@ def _column_major(node, in_layouts: Sequence[Layout | None]) -> bool:
     a, b = node.inputs
     la, lb = in_layouts
     axis = a.type.ndim - 2
-    return not _unit(
-        lb, axis + 1, b.type.shape, b.type.numpy_dtype.itemsize
-    ) and _unit(la, axis, a.type.shape, a.type.numpy_dtype.itemsize)
+    return not _unit(lb, axis + 1, b.type.shape, b.type.numpy_dtype.itemsize) and _unit(
+        la, axis, a.type.shape, a.type.numpy_dtype.itemsize
+    )
 
 
 def dot_layout(node, in_layouts: Sequence[Layout | None]) -> Layout:
@@ -250,7 +250,9 @@ class _Matrix:
             return v
         dt = _vector_type(T, width)
         if src in ps.float_types:
-            return b.fpext(v, dt) if value_bits(T) > value_bits(src) else b.fptrunc(v, dt)
+            return (
+                b.fpext(v, dt) if value_bits(T) > value_bits(src) else b.fptrunc(v, dt)
+            )
         # bools are bytes of 0 or 1
         return b.sitofp(v, dt) if src in ps.int_types else b.uitofp(v, dt)
 
@@ -446,7 +448,9 @@ def _fmuladd(b: ir.Builder, x: ir.Value, y: ir.Value, acc: ir.Value) -> ir.Value
 
 
 def _vector_type(
-    scalar_type: ScalarType, width: int, of: Callable[[ScalarType], ir.Type] = value_type
+    scalar_type: ScalarType,
+    width: int,
+    of: Callable[[ScalarType], ir.Type] = value_type,
 ) -> ir.Type:
     """A vector of `width` values of `scalar_type`, a scalar for width 1; `of` gives
     the element type (`memory_type` for what is in memory)."""
@@ -574,7 +578,9 @@ def _columns(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
                 element = B.load(b, T, 1, p, b.add(j0, j))
                 for g, w in enumerate(groups):
                     factor = element if w == 1 else b.splat(element, w)
-                    new[g * cols + j] = _fmuladd(b, column[g], factor, acc[g * cols + j])
+                    new[g * cols + j] = _fmuladd(
+                        b, column[g], factor, acc[g * cols + j]
+                    )
             return new
 
         acc = b.fold(k, acc, step)
@@ -591,9 +597,7 @@ def _columns(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
                     )
 
     def column_block(j0: ir.Value, cols: int) -> None:
-        _row_tiles(
-            b, m, lanes, vectors, lambda i0, groups: tile(i0, j0, groups, cols)
-        )
+        _row_tiles(b, m, lanes, vectors, lambda i0, groups: tile(i0, j0, groups, cols))
 
     _blocks(b, n, width, column_block)
 

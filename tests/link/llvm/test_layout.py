@@ -437,8 +437,9 @@ def test_view_layout_is_checked_at_run_time():
 
 def test_kernels_choose_their_output_layouts():
     """Rust kernels are made for their inputs' layouts and choose their outputs':
-    a sort follows its input's memory order, faer works column-major, except for Dot,
-    which writes what generated code would for smaller products."""
+    a sort follows its input's memory order, and so do faer's results of an input's
+    shape (an inverse, a solve's x), Dot writes what generated code would for smaller
+    products."""
     from pytensor.link.llvm.kernels.rust import rust_implementation
     from pytensor.link.llvm.planning.signature import Passing, node_outputs
 
@@ -462,4 +463,4 @@ def test_kernels_choose_their_output_layouts():
     mode = CHECKED.clone(link_kwargs={"input_layout": "c"})
     f = pytensor.function([x], [pt.linalg.inv(x), pt.sort(x.T)], mode=mode)
     inv, srt = f(np.eye(3) + rng.normal(size=(3, 3)) * 0.1)
-    assert inv.flags.f_contiguous and srt.flags.f_contiguous
+    assert inv.flags.c_contiguous and srt.flags.f_contiguous

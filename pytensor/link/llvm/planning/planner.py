@@ -423,21 +423,20 @@ class Planner:
             raise NotImplementedError("scalar node outside a unit")
         # A Rust kernel first: there is nothing to compile. Not for a Scan or Blockwise
         # (its inner graph is inlined into the generated loop), and not with folded
-        # constants (a kernel would need them as arguments).
+        # constants (a kernel would need them as arguments). Like generated code, it
+        # may overwrite the writable inputs.
         nested = isinstance(node.op, Scan | OpWithCoreShape)
         writable = self._writable_inputs(flat, folded)
-        if not folded and not nested and not writable:
-            rust = self._rust(node, in_layouts, binding)
+        if not folded and not nested:
+            rust = self._rust(node, in_layouts, binding, writable)
             if rust is not None:
-                return self._kernel_step(flat, rust, layouts)
+                return self._kernel_step(flat, rust, layouts, writable)
         if can_generate(node):
             return self._generated_step(flat, folded, in_layouts, layouts, writable)
-        # (a kernel doesn't overwrite its inputs: it can stand in for an in-place node
-        # too)
         if nested or writable:
-            rust = self._rust(node, in_layouts, binding)
+            rust = self._rust(node, in_layouts, binding, writable)
             if rust is not None:
-                return self._kernel_step(flat, rust, layouts)
+                return self._kernel_step(flat, rust, layouts, writable)
         if not self.opts.numba_fallback:
             raise _no_implementation(node)
         numba = self._numba(node, binding)
@@ -457,6 +456,8 @@ class Planner:
         signature = node_signature(
             flat.node, in_layouts, implementation=implementation, writable=writable
         )
+        if any(writable & set(o.aliased_inputs) for o in signature.outputs):
+            self.stats.inplace.append(str(flat.node.op))
         binding = self._binding(flat.node, flat.outputs, in_layouts, layouts)
         check_conforms(flat.node, signature.outputs, binding)
         return Step(
@@ -528,9 +529,10 @@ class Planner:
         )
 
     def _writable_inputs(self, flat, folded) -> frozenset:
-        """The inputs a node's generated code may overwrite: tensors its op destroys,
-        that nothing else can see, and whose memory isn't another input's. Its emitter
-        decides whether it does (codegen/interface.py)."""
+        """The inputs a node may overwrite: tensors its op destroys, that nothing else
+        can see, and whose memory isn't another input's. Its implementation decides
+        whether it does: an emitter (codegen/interface.py), a Rust kernel
+        (`RustKernel`)."""
         node = flat.node
         writable = set()
         for i in {i for ins in node.op.destroy_map.values() for i in ins}:
@@ -547,16 +549,18 @@ class Planner:
 
     # ------------------------------------------------------------ kernels
 
-    def _rust(self, node, in_layouts, binding) -> RustKernel | None:
+    def _rust(
+        self, node, in_layouts, binding, writable=frozenset()
+    ) -> RustKernel | None:
         """The node's Rust kernel, if it has one that gives its outputs the `binding`
-        layouts."""
+        layouts, made for the node overwriting the `writable` inputs."""
         implementation = rust_implementation(
-            node, in_layouts, self.opts.linalg_parallel
+            node, in_layouts, self.opts.linalg_parallel, writable
         )
         if implementation is None:
             return None
         if not conforms(
-            node, node_outputs(node, in_layouts, (), implementation), binding
+            node, node_outputs(node, in_layouts, writable, implementation), binding
         ):
             return None
         self.stats.n_rust_kernels += 1

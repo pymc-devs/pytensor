@@ -96,6 +96,35 @@ def test_set_subtensor_overwrites():
     np.testing.assert_allclose(f(X, -X), expected([x, y], out, X, -X))
 
 
+def test_kernels_write_in_place_of_an_input():
+    """Like generated code, a Rust kernel may write an output into an input its op
+    destroys where the planner lets the node overwrite it: a solve's x into b, a
+    Cholesky factor into its matrix. With dynamic shapes and static ones; the results
+    keep b's layout, and the caller's arrays aren't touched."""
+    L, b, a = pt.matrix("L"), pt.matrix("b"), pt.matrix("a")
+    s = pt.tensor("s", shape=(3, 4))
+    outs = [
+        pt.linalg.solve_triangular(L, b * 2, lower=True),
+        pt.linalg.solve_triangular(L, s * 2, lower=True),
+        pt.linalg.solve(L, b * 2),
+        pt.linalg.cholesky(a @ a.T),
+    ]
+    f, stats = compiled([L, b, a, s], outs)
+    assert sorted(name.split("{")[0] for name in stats.inplace) == [
+        "Cholesky",
+        "Solve",
+        "SolveTriangular",
+    ]
+    Lv = np.tril(np.arange(9.0).reshape(3, 3)) + 3 * np.eye(3)
+    bv, sv = -X, X[::-1].copy()
+    av = np.eye(3) + np.arange(9.0).reshape(3, 3) / 10
+    got = f(Lv, bv, av, sv)
+    for g, w in zip(got, expected([L, b, a, s], outs, Lv, bv, av, sv), strict=True):
+        np.testing.assert_allclose(g, w, rtol=1e-10, atol=1e-12)
+    assert all(g.flags.c_contiguous for g in got)
+    np.testing.assert_array_equal(bv, -X)
+
+
 def test_no_overwriting_what_another_input_may_share_memory_with():
     x = pt.matrix("x")
     z = x * 2

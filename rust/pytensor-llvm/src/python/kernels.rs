@@ -5,11 +5,12 @@ use super::layout::Layout;
 use super::{dtype_of, err};
 use crate::abi::OutputMode;
 use crate::dtype::DType;
-use crate::kernels::{Kernel, linalg};
+use crate::kernels::{Config, Kernel, linalg};
 use numpy::PyArrayDescr;
 use pyo3::PyClassInitializer;
 use pyo3::prelude::*;
 use std::marker::PhantomData;
+use std::sync::Mutex;
 
 /// A Rust kernel: its address and its config (owned by this object).
 ///
@@ -21,8 +22,13 @@ use std::marker::PhantomData;
 #[pyclass(module = "pytensor_llvm.runtime", subclass, frozen)]
 pub struct RustKernel {
     address: usize,
-    config: Box<dyn std::any::Any + Send + Sync>,
-    config_ptr: usize,
+    /// the kernel, a `K`
+    kernel: Box<dyn std::any::Any + Send + Sync>,
+    /// its address
+    kernel_ptr: usize,
+    /// a config per set of writable inputs it was asked for (`config_for`), boxed so
+    /// that their addresses stay
+    configs: Mutex<Vec<Box<Config>>>,
     desc: String,
     /// the mode of each output
     modes: Vec<OutputMode>,
@@ -49,12 +55,13 @@ impl RustKernel {
         if modes.contains(&OutputMode::View) {
             return err(format!("{desc} can't produce a view"));
         }
-        let config: Box<K> = Box::new(kernel);
-        let config_ptr = &*config as *const K as usize;
+        let kernel: Box<K> = Box::new(kernel);
+        let configs = vec![Box::new(Config::new(&*kernel, 0))];
         Ok(RustKernel {
             address: crate::kernels::address::<K>(),
-            config,
-            config_ptr,
+            kernel_ptr: &*kernel as *const K as usize,
+            kernel,
+            configs: Mutex::new(configs),
             desc,
             modes,
             layouts,
@@ -66,6 +73,22 @@ impl RustKernel {
 /// The layouts of the outputs of a faer kernel (`linalg::faer_layouts`).
 fn faer(in_layouts: &[Option<Layout>], out_ndims: &[usize]) -> Vec<Layout> {
     linalg::faer_layouts(out_ndims, in_layouts)
+}
+
+/// The layout of the one output of a kernel that has the shape of input `input`, and
+/// may be written in place of it: the input's, if that is packed, else C-contiguous.
+/// faer writes any strides, and copying the input into its own layout is a plain copy.
+fn like_input(
+    what: &str,
+    in_layouts: &[Option<Layout>],
+    input: usize,
+    out_ndims: &[usize],
+) -> PyResult<Vec<Layout>> {
+    let [ndim] = out_ndims[..] else {
+        return err(format!("{what}: one output, got {out_ndims:?}"));
+    };
+    let like = in_layouts.get(input).and_then(|l| l.as_ref());
+    Ok(vec![Layout::packed_like(like, ndim)])
 }
 
 /// Exactly `N` output modes.
@@ -82,11 +105,38 @@ impl RustKernel {
         self.address
     }
 
-    /// Pointer to the kernel's config, valid while this object lives.
+    /// Pointer to the kernel's config for calls that may overwrite no input, valid
+    /// while this object lives.
     #[getter]
     fn config(&self) -> usize {
-        let _ = &self.config;
-        self.config_ptr
+        let configs = self.configs.lock().unwrap_or_else(|e| e.into_inner());
+        &*configs[0] as *const Config as usize
+    }
+
+    /// Pointer to the kernel's config for calls that let it overwrite the inputs at
+    /// `writable` (argument positions), valid while this object lives. A kernel whose
+    /// op destroys such an input may write an output into it instead of new memory
+    /// (`kernels::Outputs::from_input`); the caller passes that output in a slot.
+    fn config_for(&self, writable: Vec<usize>) -> PyResult<usize> {
+        let _ = &self.kernel;
+        let mut mask = 0u64;
+        for i in writable {
+            if i >= 64 {
+                return err(format!("{}: input {i} can't be writable", self.desc));
+            }
+            mask |= 1 << i;
+        }
+        let mut configs = self.configs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(config) = configs.iter().find(|c| c.writable == mask) {
+            return Ok(&**config as *const Config as usize);
+        }
+        let config = Box::new(Config {
+            kernel: self.kernel_ptr,
+            writable: mask,
+        });
+        let address = &*config as *const Config as usize;
+        configs.push(config);
+        Ok(address)
     }
 
     fn __repr__(&self) -> String {
@@ -233,7 +283,7 @@ impl Cholesky {
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("Cholesky(lower={lower})");
-        let layouts = faer(&in_layouts, &out_ndims);
+        let layouts = like_input("Cholesky", &in_layouts, 0, &out_ndims)?;
         let k = for_float!(dtype, "Cholesky", T => RustKernel::of(
             linalg::Cholesky::<T> { parallel, mode, layouts, lower, element: PhantomData },
             vec![mode],
@@ -260,7 +310,7 @@ impl SolveTriangular {
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("SolveTriangular(lower={lower}, unit_diagonal={unit_diagonal})");
-        let layouts = faer(&in_layouts, &out_ndims);
+        let layouts = like_input("SolveTriangular", &in_layouts, 1, &out_ndims)?;
         let k = for_float!(dtype, "SolveTriangular", T => RustKernel::of(
             linalg::SolveTriangular::<T> {
                 parallel,
@@ -301,7 +351,7 @@ impl Solve {
             other => return err(format!("Solve: assume_a={other:?} is not supported")),
         };
         let desc = format!("Solve(assume_a={assume_a}, lower={lower})");
-        let layouts = faer(&in_layouts, &out_ndims);
+        let layouts = like_input("Solve", &in_layouts, 1, &out_ndims)?;
         let k = for_float!(dtype, "Solve", T => RustKernel::of(
             linalg::Solve::<T> { parallel, mode, layouts, assume, element: PhantomData },
             vec![mode],
@@ -327,7 +377,7 @@ impl CholeskySolve {
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("CholeskySolve(lower={lower})");
-        let layouts = faer(&in_layouts, &out_ndims);
+        let layouts = like_input("CholeskySolve", &in_layouts, 1, &out_ndims)?;
         let k = for_float!(dtype, "CholeskySolve", T => RustKernel::of(
             linalg::CholeskySolve::<T> { parallel, mode, layouts, lower, element: PhantomData },
             vec![mode],
@@ -351,7 +401,7 @@ impl MatrixInverse {
         in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let layouts = faer(&in_layouts, &out_ndims);
+        let layouts = like_input("MatrixInverse", &in_layouts, 0, &out_ndims)?;
         let k = for_float!(dtype, "MatrixInverse", T => RustKernel::of(
             linalg::MatrixInverse::<T> { parallel, mode, layouts, element: PhantomData },
             vec![mode],

@@ -12,16 +12,16 @@ function the same way (`node.node_function`), and the implementation writes its 
 Every implementation declares the same things, for the layouts of the node's inputs:
 the layout of each output and whether it can write into memory the caller provides
 (`OutputDeclaration`), whether its outputs may be views of its inputs (`may_view`), and
-which inputs it overwrites (`can_overwrite`: those the planner lets it,
-`always_overwrites`: these, whatever the planner allows; the node function passes copies
-of those that aren't writable).
+which inputs it overwrites (`overwritable`: an output may be written into those where
+the planner lets it, `always_overwrites`: these, whatever the planner allows; the node
+function passes copies of those that aren't writable).
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Protocol
 
 from pytensor.graph.basic import Apply
 from pytensor.link.llvm.layout import Layout
@@ -60,9 +60,10 @@ class Implementation(Protocol):
         """May its outputs be views of the inputs its op's `view_map` lists?"""
         ...
 
-    @property
-    def can_overwrite(self) -> bool:
-        """May it overwrite the inputs the planner lets it (`Signature.writable`)?"""
+    def overwritable(self, node: Apply, output: int) -> tuple[int, ...]:
+        """The inputs whose memory output `output` of `node` may be written into, of
+        those its op destroys for it (`destroy_map`), where the planner lets the node
+        overwrite them (`Signature.writable`)."""
         ...
 
     @property
@@ -109,9 +110,11 @@ class Generated:
     def may_view(self) -> bool:
         return True
 
-    @property
-    def can_overwrite(self) -> bool:
-        return True
+    def overwritable(self, node: Apply, output: int) -> tuple[int, ...]:
+        # its emitter decides whether it does (`TensorOutput.may_overwrite`)
+        from pytensor.link.llvm.planning.signature import destroyed_inputs
+
+        return destroyed_inputs(node, output)
 
     @property
     def always_overwrites(self) -> frozenset[int]:
@@ -188,17 +191,16 @@ class _KernelCall:
 
     declarations: tuple[OutputDeclaration, ...]
 
-    def callee(self, cg: Codegen) -> Kernel:
-        """What the code `cg` generates calls."""
+    def callee(self, cg: Codegen, signature: Signature) -> Kernel:
+        """What the code `cg` generates calls, for a node function of `signature`."""
         raise NotImplementedError
 
     @property
     def may_view(self) -> bool:
         return False
 
-    @property
-    def can_overwrite(self) -> bool:
-        return False
+    def overwritable(self, node: Apply, output: int) -> tuple[int, ...]:
+        return ()
 
     @property
     def always_overwrites(self) -> frozenset[int]:
@@ -227,24 +229,46 @@ class _KernelCall:
         values: list[KernelInput] = []
         for position, (value, var) in enumerate(zip(inputs, node.inputs, strict=True)):
             if arguments is not None and arguments[position] is None:
-                continue  # (folded into the kernel's code, or without data)
+                continue  # folded into the kernel's code, or without data
             values.append(
                 (value, None if is_absent(var.type) else element_type(var.type))
             )
-        call_kernel(cg, self.callee(cg), values, outputs)
+        call_kernel(cg, self.callee(cg, signature), values, outputs)
 
 
 @dataclass(frozen=True)
 class RustKernel(_KernelCall):
     """A Rust kernel (kernels/rust.py), made for the layouts of the node's inputs: it
     chose the layouts of its outputs, and whether it writes them into memory the caller
-    provides."""
+    provides.
+
+    Like generated code, it may write an output into an input its op destroys where
+    the planner lets the node overwrite it: such an output is passed in a slot, and
+    the kernel is called knowing which inputs it may take (`callee`). A kernel that
+    doesn't take them allocates."""
 
     kernel: Kernel
     declarations: tuple[OutputDeclaration, ...]
 
-    def callee(self, cg: Codegen) -> Kernel:
-        return self.kernel
+    def callee(self, cg: Codegen, signature: Signature) -> Kernel:
+        """The kernel with the config that lets it overwrite the inputs the outputs of
+        `signature` may alias (`config_for`, by argument position)."""
+        writable = sorted(
+            {
+                argument
+                for output in signature.outputs
+                for argument in signature.alias_arguments(output)
+            }
+        )
+        if not writable:
+            return self.kernel
+        made: Any = self.kernel.keepalive  # the pytensor_llvm.runtime.RustKernel
+        return replace(self.kernel, config=made.config_for(writable))
+
+    def overwritable(self, node: Apply, output: int) -> tuple[int, ...]:
+        from pytensor.link.llvm.planning.signature import destroyed_inputs
+
+        return destroyed_inputs(node, output)
 
     @property
     def description(self) -> str:
@@ -262,7 +286,7 @@ class NumbaKernel(_KernelCall):
     #: the inputs its op destroys
     destroys: frozenset[int] = field(default=frozenset(), kw_only=True)
 
-    def callee(self, cg: Codegen) -> Kernel:
+    def callee(self, cg: Codegen, signature: Signature) -> Kernel:
         return self.kernel
 
     @property
@@ -296,9 +320,8 @@ class OwnModule:
     def may_view(self) -> bool:
         return self.inner.may_view
 
-    @property
-    def can_overwrite(self) -> bool:
-        return self.inner.can_overwrite
+    def overwritable(self, node: Apply, output: int) -> tuple[int, ...]:
+        return self.inner.overwritable(node, output)
 
     @property
     def always_overwrites(self) -> frozenset[int]:

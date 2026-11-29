@@ -33,6 +33,10 @@
 //!   into input i's memory, and copies input i's `owner` (no new reference: the caller
 //!   keeps the input alive as long as the view).
 //!
+//! An allocated output may also become a view of an input the call lets the kernel
+//! overwrite (the config says which: `crate::kernels::Config`): a kernel whose op
+//! destroys that input may take it as the output's memory instead of allocating.
+//!
 //! `PtArray` is only the layout. Rust code works with the views of `crate::array`
 //! (`PtArrayRef`, `PtArrayMut`, `OutSlot`): making one from a `PtArray` is the unsafe
 //! step, where the caller vouches for the memory, and everything after is safe.
