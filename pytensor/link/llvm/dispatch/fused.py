@@ -63,6 +63,7 @@ from pytensor.link.llvm.dispatch.elemwise import identity_value
 from pytensor.link.llvm.dispatch.scalar import emit_scalar, scalar_supported
 from pytensor.link.llvm.layout import Layout, Stride
 from pytensor.link.llvm.registry import (
+    LayoutContext,
     llvm_emit,
     llvm_layout,
     llvm_supports,
@@ -292,7 +293,10 @@ def _register() -> None:
 
     @llvm_layout.register(FusedElemwise)
     def _(
-        op: FusedElemwise, node: Apply, input_layouts: list[Layout | None]
+        op: FusedElemwise,
+        node: Apply,
+        input_layouts: list[Layout | None],
+        ctx: LayoutContext,
     ) -> list[Layout | None]:
         # (the default: new memory; not its inner graph's, it isn't inlined)
         return [None] * len(node.outputs)

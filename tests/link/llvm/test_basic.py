@@ -102,7 +102,7 @@ def test_allocated_buffers_are_released_after_their_last_use():
     # only after the step that reads log1p's result, which may have overwritten it;
     # the output never
     for step, done in [(1, "%2"), (3, "%3, %4"), (5, "%5, %6")]:
-        block = rf"^  {step}  Sort\(axis=0\)\n(     .*\n)*?     done   {done}$"
+        block = rf"^  {step}  SortOp\{{.*\}} \{{C\}}\n(     .*\n)*?     done   {done}$"
         assert re.search(block, dump, re.M), dump
 
 
@@ -116,7 +116,7 @@ def test_compiled_ofg_calls_kernels():
     f = compare([A, v], out, [rng.random((4, 3)), rng.random(3)])
     # Dot is generated: the unit is one step, which calls no kernel
     (step,) = info(f)["steps"]
-    assert step.startswith("unit") and not info(f)["stats"].n_rust_kernels
+    assert step.startswith("OpFromGraph") and not info(f)["stats"].n_rust_kernels
 
 
 def test_ir_of_the_generated_code():

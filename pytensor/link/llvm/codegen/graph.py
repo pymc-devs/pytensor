@@ -419,10 +419,17 @@ def _emit_steps(
     layouts: dict[ValueId, Layout] = {}  # of what the steps produced
     # The owners of `owned`, in a table a failing step releases them from: one loop
     # over the table, the same for every step. Releasing the slots one by one there
-    # would emit, at every step, a release of every buffer held at that point.
-    capacity = sum(len(step.outputs) for step in steps)
-    held = b.alloca(ir.Type.array(ir.ptr, max(capacity, 1)))
+    # would emit, at every step, a release of every buffer held at that point. Only
+    # results passed in a slot can own a buffer: without any, there is no table.
+    capacity = sum(
+        1
+        for step in steps
+        for output in step.signature.outputs
+        if output.passing is Passing.CALLEE_SLOT
+    )
+    held = None
     if capacity:
+        held = b.alloca(ir.Type.array(ir.ptr, capacity))
         b.store(b.zero(ir.Type.array(ir.ptr, capacity)), held)
     held_at: dict[ValueId, int] = {}  # the entry of each slot of `owned`
     if profile is not None:
@@ -557,12 +564,14 @@ def _emit_steps(
         # the slots are written also when the call fails
         for read in slot_reads:
             if read.value_id in owned:
+                assert held is not None
                 entry = b.gep(ir.ptr, held, held_at[read.value_id])
                 b.store(read.slot.owner(b), entry)
         failed = b.ne(rc, 0)
         with b.if_(failed):
             b.rt_error_context(ctx, " ".join(step.description.split())[:200])
             if held_at:
+                assert held is not None
                 with b.loop(b.i64(len(held_at))) as i:
                     b.rt_decref(ctx, b.load(ir.ptr, b.gep(ir.ptr, held, i)))
             b.ret(rc)
@@ -588,6 +597,7 @@ def _emit_steps(
         for value_id in release_after.get(n, ()):
             slot = owned.pop(value_id, None)
             if slot is not None:
+                assert held is not None
                 slot.release(b, ctx)
                 b.store(b.null(), b.gep(ir.ptr, held, held_at[value_id]))
     return written, list(owned.values())

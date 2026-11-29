@@ -9,7 +9,7 @@ outputs (`made_for`), and chooses the layouts of its outputs then
 `llvm_layout` for generated code). Whether an output is provided or allocated is
 decided here (`fresh_modes`): an output that may be written into an input the node
 overwrites is passed in a slot, which the kernel fills with that input or new memory.
-Generated code calls them for the nodes no emitter supports (codegen/fallback.py).
+Generated code calls them for the nodes no emitter supports (dispatch/fallback.py).
 """
 
 from __future__ import annotations

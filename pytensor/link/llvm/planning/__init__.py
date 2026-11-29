@@ -1,8 +1,9 @@
 """Deciding how a graph runs, before any code is generated.
 
-The planner decides for every node how its function is called (from what the code
-running it declares, `registry.declare`), which inputs it may overwrite, whether its
-code is compiled in a module of its own, and where the values live. Code generation
+The planner decides for every node how its function is called (from the layouts the
+code running it gives its outputs, `registry.node_layouts`), which inputs it may
+overwrite (what its op destroys), whether its code is compiled in a module of its own,
+and where the values live. Code generation
 then follows these decisions and makes none of its own. For example, an Elemwise of the
 program becomes a `Step` compiled in a module of its own, with the `Signature` of its
 node function; the memory plan puts its output into the program's frame if its size is

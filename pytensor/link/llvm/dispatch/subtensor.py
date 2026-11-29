@@ -89,7 +89,7 @@ def _entries(op, node, inputs, first):
 
 
 @llvm_layout.register(Subtensor)
-def _(op, node, input_layouts) -> list[Layout | None]:
+def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     """A view of the input. An integer index removes its axis; a slice that may not
     cover its whole axis, or has a step, makes the packed axes outside it no longer
     follow from the lengths inside them, and a step changes the axis's own stride."""
@@ -147,7 +147,7 @@ def _(op, node) -> bool:
 
 
 @llvm_layout.register(IncSubtensor)
-def _(op, node, input_layouts) -> list[Layout | None]:
+def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     # x's, when the result can be written into it (else C)
     return [overwritten_layout(node, 0, input_layouts)]
 

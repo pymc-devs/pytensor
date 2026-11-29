@@ -60,6 +60,8 @@ class TensorOutput:
     #: positions of the inputs the op's `destroy_map` says the output may overwrite
     destroyed_inputs: tuple[int, ...] = ()
     allocated: bool = False
+    #: did the emitter put the result into an input's memory (`overwrite`)?
+    overwrote: bool = False
 
     @property
     def scalar_type(self) -> ScalarType:
@@ -117,6 +119,7 @@ class TensorOutput:
                 "overwrite() of an input the output may not overwrite (ask "
                 "may_overwrite first)"
             )
+        self.overwrote = True
         return self.destination.assign(input)
 
     # ---- for outputs built up over a loop (ops that run an inner graph)

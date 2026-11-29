@@ -78,7 +78,7 @@ def _inner_node(op: OpWithCoreShape) -> Apply:
 
 
 @llvm_layout.register(OpWithCoreShape)
-def _(op, node, input_layouts):
+def _(op, node, input_layouts, ctx):
     # (the default: new memory, C-contiguous; not its inner graph's, it isn't inlined)
     return [None] * len(node.outputs)
 

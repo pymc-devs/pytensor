@@ -95,6 +95,7 @@ class Options:
             fastmath=self.fastmath,
             debug_info=self.debug_info,
             linalg_parallel=self.linalg_parallel,
+            numba_fallback=self.numba_fallback,
         )
 
     def __post_init__(self):
@@ -208,10 +209,22 @@ class Stats:
     n_numba: int = 0
     n_units: int = 0
     numba: list = field(default_factory=list)
-    #: the ops of the generated steps that may overwrite an input
+    #: the ops whose code writes an output into an input it overwrites
     inplace: list = field(default_factory=list)
     #: the generated modules (GeneratedModule)
     modules: list = field(default_factory=list)
+    #: what was counted, by (node, what): a node's code may be generated more than once
+    _counted: set = field(default_factory=set, repr=False)
+
+    def first(self, node, what: str) -> bool:
+        """Is this the first time `what` is counted for `node`? (Code generation
+        counts what it generates: the same node's code can be generated twice, in
+        another branch.)"""
+        key = (node, what)
+        if key in self._counted:
+            return False
+        self._counted.add(key)
+        return True
 
     def ir(
         self,
@@ -512,13 +525,9 @@ _WIDTH = 88
 
 
 def _kind(step) -> str:
-    """For the dump: what runs a step. Generated code is an LLVM module of its own, or
-    inlined into the code around it."""
-    if step.own_module:
-        return "LLVM module"
-    return {"rust": "Rust kernel", "numba": "numba kernel"}.get(
-        step.kind, "LLVM, inlined"
-    )
+    """For the dump: where a step's code is, an LLVM module of its own or inlined into
+    the code around it."""
+    return "LLVM module" if step.own_module else "LLVM, inlined"
 
 
 def _id_list(numbers: list[int]) -> str:
@@ -681,11 +690,11 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
     t0 = time.perf_counter()
     exceptions = ExceptionTable()
     modules = {
-        step: build_own_module(step, opts.codegen, planner.graph, exceptions)
+        step: build_own_module(step, opts.codegen, planner.graph, exceptions, stats)
         for step in steps
         if step.own_module
     }
-    unit = KernelModule.new("program", opts.codegen, planner.graph, exceptions)
+    unit = KernelModule.new("program", opts.codegen, planner.graph, exceptions, stats)
     unit.own_modules = modules
     profile = np.zeros(PROFILE_ITEMS + len(steps), dtype=np.uint64)
     # Returned outputs are handed over in any layout.

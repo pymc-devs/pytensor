@@ -1,8 +1,8 @@
 """How a node's function is called: the representation of each argument, and how each
 output is passed (`Signature`).
 
-`node_outputs` turns what an op says about its outputs (its `view_map`, `destroy_map`
-and `llvm_layout`) into the `Output`s of its function: their layouts and how they are
+`node_outputs` turns what the code running a node says about its outputs (their
+layouts) and what its op says (its `view_map`, `destroy_map`) into the `Output`s of its function: their layouts and how they are
 passed. This is the only place where those rules live.
 """
 
@@ -11,6 +11,7 @@ from __future__ import annotations
 import enum
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from pytensor.graph.basic import Apply
 from pytensor.link.llvm.layout import Layout, new_memory_layout
@@ -22,6 +23,10 @@ from pytensor.link.llvm.types import (
     is_absent,
     repr_of,
 )
+
+
+if TYPE_CHECKING:
+    from pytensor.link.llvm.registry import LayoutContext
 
 
 class Passing(enum.Enum):
@@ -43,11 +48,8 @@ class Output:
     representation: Representation
     passing: Passing | None = None
     #: Positions of the node inputs the result may be a view of: those the op's
-    #: `view_map` lists, and an input it may overwrite where the planner allows it.
+    #: `view_map` lists, and an input it may overwrite where its layout allows it.
     aliased_inputs: tuple[int, ...] = ()
-    #: Does the code running the node allocate it itself, a runtime buffer (a kernel),
-    #: rather than through codegen (`OutputDeclaration.allocates`)?
-    allocates: bool = False
 
     @property
     def tensor(self) -> TensorRepr:
@@ -104,7 +106,8 @@ class Signature:
     argument_of_input: tuple[int | None, ...] | None = None
     #: the constant inputs compiled into the code: (position, value) pairs
     folded: tuple[tuple[int, float], ...] = ()
-    #: the inputs the function may overwrite (the planner allows it)
+    #: the inputs the function may overwrite (those its op destroys, in a graph the
+    #: DestroyHandler validated)
     writable: frozenset[int] = frozenset()
 
     @property
@@ -201,60 +204,50 @@ def node_outputs(
     node: Apply,
     input_layouts: Sequence[Layout | None] | None = None,
     writable: Collection[int] = frozenset(),
-    planner=None,
-    declaration=None,
+    ctx: LayoutContext | None = None,
 ) -> list[Output]:
-    """Return the `Output` of each output of `node`, from what the code running it
-    declares (`registry.declare`; `planner`: the `Planner`, None outside planning).
+    """Return the `Output` of each output of `node`, from the layouts the code running
+    it gives them (`registry.node_layouts`, for `ctx`; default: one that plans
+    nothing).
 
-    * Its layout is the declared one, or the default: C for new memory, nothing known
-      for a view.
+    * Its layout is that one, or the default: C for new memory, nothing known for a
+      view.
     * It may alias the inputs its `view_map` lists, and the input it may overwrite: one
-      that is `writable` (the planner lets the node overwrite it, and the code may) and
-      whose layout implies the declared one, so that the layout is the same whether it
-      is overwritten or not (an op whose emitter writes in place declares
-      `overwritten_layout`).
-    * It is passed in a slot if it may alias an input, its size is only known at run
-      time, or the code allocates it itself; else in a buffer the caller provides.
+      that is `writable` (its op destroys it) and whose layout implies the output's,
+      so that the layout is the same whether it is overwritten or not (an op whose
+      emitter writes in place declares `overwritten_layout`).
+    * It is passed in a slot if it may alias an input or its size is only known at run
+      time; else in a buffer the caller provides.
 
-    `input_layouts`: the layout of each input (None where unknown). `declaration`:
-    what `registry.declare` gives for them, if the caller has it already."""
-    from pytensor.link.llvm.registry import declare
+    `input_layouts`: the layout of each input (None where unknown)."""
+    from pytensor.link.llvm.registry import LayoutContext, node_layouts
 
     input_layouts = known_layouts(node, input_layouts)
-    if declaration is None:
-        declaration = declare(node, input_layouts, frozenset(writable), planner)
-    declared = declaration.outputs
+    declared = node_layouts(node, input_layouts, ctx or LayoutContext())
     outputs: list[Output] = []
-    for position, (var, declaration) in enumerate(
-        zip(node.outputs, declared, strict=True)
-    ):
+    for position, (var, layout) in enumerate(zip(node.outputs, declared, strict=True)):
         representation = repr_of(var.type)
         if not isinstance(representation, TensorRepr):
             outputs.append(Output(representation))
             continue
         viewed = view_inputs(node, position)
-        destroyed = destroyed_inputs(node, position) if declaration.overwrites else ()
-        layout = declaration.layout
         if layout is None:
             ndim = var.type.ndim
             layout = Layout.dynamic(ndim) if viewed else Layout.c(ndim)
         shape, itemsize = var.type.shape, var.type.numpy_dtype.itemsize
         aliased = viewed + tuple(
             k
-            for k in destroyed
+            for k in destroyed_inputs(node, position)
             if k in writable
             and k not in viewed
             and (overwritten := input_layouts[k]) is not None
             and overwritten.implies(layout, shape, itemsize)
         )
-        if aliased or not representation.static or declaration.allocates:
+        if aliased or not representation.static:
             passing = Passing.CALLEE_SLOT
         else:
             passing = Passing.CALLER_BUFFER
-        outputs.append(
-            Output(repr_of(var.type, layout), passing, aliased, declaration.allocates)
-        )
+        outputs.append(Output(repr_of(var.type, layout), passing, aliased))
     return outputs
 
 
@@ -275,19 +268,18 @@ def node_signature(
     node: Apply,
     input_layouts: Sequence[Layout | None] | None = None,
     *,
-    planner=None,
-    declaration=None,
+    ctx: LayoutContext | None = None,
     folded: Mapping[int, float] | None = None,
     writable: Collection[int] = frozenset(),
     provided: Sequence[Layout | None] | None = None,
 ) -> Signature:
     """Return the signature of the function of `node`: the whole description of that
-    function (`planner`, `declaration`: see `node_outputs`).
+    function (`ctx`: see `node_outputs`).
 
     * `input_layouts`: the layout of each input;
     * `folded`: {position: value} of the inputs that are constants compiled into the
       code;
-    * `writable`: the inputs the planner lets it overwrite (see `node_outputs`);
+    * `writable`: the inputs it may overwrite (see `node_outputs`);
     * `provided`: per output, a layout replacing the declared one of a caller buffer
       (for a caller that fixes the memory, e.g. a test writing into a slice).
     """
@@ -306,9 +298,7 @@ def node_signature(
     ]
     writable = frozenset(writable)
     resolved: list[Output] = []
-    for k, output in enumerate(
-        node_outputs(node, input_layouts, writable, planner, declaration)
-    ):
+    for k, output in enumerate(node_outputs(node, input_layouts, writable, ctx)):
         layout = None if provided is None else provided[k]
         if output.passing is Passing.CALLER_BUFFER and layout is not None:
             output = output.with_layout(layout)

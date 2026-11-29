@@ -1,6 +1,6 @@
 """The function of one node: unpacks its arguments into what its emitter gets
 (interface.py), and calls the emitter, or the existing implementation it calls
-instead (fallback.py), or the module of its own the node is compiled in."""
+instead (dispatch/fallback.py), or the module of its own the node is compiled in."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from pytensor.link.llvm.planning.signature import (
     skipped_inputs,
     view_inputs,
 )
-from pytensor.link.llvm.registry import can_generate, llvm_emit
+from pytensor.link.llvm.registry import node_emit
 from pytensor.link.llvm.types import (
     NoneRepr,
     ScalarRepr,
@@ -110,8 +110,8 @@ def node_function(
     emitter's, or a call of an existing implementation: `emit_node`).
 
     * `scratch_outputs`: positions of the outputs that are temporaries of the code
-      around it: they go into its scratch memory instead of runtime buffers, unless the
-      code allocates them itself (`NodeFunction.in_scratch`);
+      around it: they go into its scratch memory instead of runtime buffers, unless a
+      kernel allocates them into their slot (`NodeFunction.in_scratch` says which do);
     * `parallel`: may its loops run in parallel? (None: as `unit`'s options say; the
       code around it passes False inside a parallel loop);
     * `exported`: the function is exported instead, for the code of other modules to
@@ -136,17 +136,20 @@ def node_function(
         _call_own_module(cg, module, signature, list(params))
         return NodeFunction(function, signature, unit.links)
     folded, writable = signature.folded_values, signature.writable
-    in_scratch = frozenset(
-        j for j in scratch_outputs if not signature.outputs[j].allocates
-    )
     scopes = _AliasScopes(b, name, node, signature, folded, writable)
     inputs = _inputs(cg, node, signature, folded, writable, params, scopes)
-    destinations = _destinations(cg, signature, in_scratch, params, scopes)
+    destinations = _destinations(cg, signature, scratch_outputs, params, scopes)
     # (the scratch memory taken inside is freed before the function returns)
     with cg.scratch_scope(function=True):
         emit_node(cg, node, signature, inputs, destinations)
     if not b.terminated:
         b.ret(0)
+    # (a kernel that allocates an output into its slot makes it a runtime buffer)
+    in_scratch = frozenset(
+        j
+        for j, destination in enumerate(destinations)
+        if isinstance(destination, SlotDestination) and destination.in_scratch_memory
+    )
     return NodeFunction(function, signature, unit.links, in_scratch=in_scratch)
 
 
@@ -157,14 +160,10 @@ def emit_node(
     inputs: list[EmitterInput],
     outputs: list[OutputDestination | None],
 ) -> None:
-    """Generate `node`'s code: its emitter's, given output handles (interface.py), if
-    it supports the node, else a call of an existing implementation (fallback.py)."""
-    from pytensor.link.llvm.codegen import fallback
+    """Generate `node`'s code, given output handles (interface.py): its emitter's, if
+    it supports the node, else the fallback emitter's (dispatch/fallback.py)."""
     from pytensor.link.llvm.codegen.interface import ScalarOutput, TensorOutput
 
-    if not can_generate(node):
-        fallback.emit(cg, node, signature, inputs, outputs)
-        return
     handles: list[TensorOutput | ScalarOutput | None] = []
     for k, (destination, output) in enumerate(
         zip(outputs, signature.outputs, strict=True)
@@ -183,7 +182,14 @@ def emit_node(
                     destination, output.tensor.layout, view_inputs(node, k), destroyed
                 )
             )
-    llvm_emit(node.op, node, cg, inputs, handles)
+    node_emit(node, cg, inputs, handles)
+    stats = cg.unit.stats
+    if (
+        stats is not None
+        and any(isinstance(h, TensorOutput) and h.overwrote for h in handles)
+        and stats.first(node, "inplace")
+    ):
+        stats.inplace.append(str(node.op))
     if cg.b.terminated:
         return
     for k, destination in enumerate(outputs):

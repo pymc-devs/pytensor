@@ -181,6 +181,16 @@ def _unit_destroys(inputs, outs, destroyed):
     return {outs.index(o): [pos[var]] for o, var in destroyed.items()}
 
 
+class CompilationUnit(OpFromGraph):
+    """A unit the rewrite made: an OpFromGraph run as one module, which says what it
+    holds: `unit[2]: Subtensor{i}, Alloc`."""
+
+    def __str__(self):
+        nodes = self.fgraph.toposort()
+        names = ", ".join(str(n.op) for n in nodes)
+        return f"unit[{len(nodes)}]: {names[:120]}"
+
+
 class Unit:
     """A unit being formed: its `members` (in no order), and those it `owns`, the
     nodes no other unit has a copy of (its root, and the roots merged into it). Only
@@ -429,7 +439,7 @@ class GroupIntoUnits(GraphRewriter):
             view_map = _unit_views(fgraph, group, inputs, outs)
             if view_map is None:
                 continue
-            op = OpFromGraph(
+            op = CompilationUnit(
                 inputs,
                 outs,
                 inline=False,

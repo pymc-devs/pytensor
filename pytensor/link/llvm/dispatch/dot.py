@@ -156,12 +156,12 @@ def dot_layout(node, in_layouts: Sequence[Layout | None]) -> Layout:
 
 
 @llvm_layout.register(Dot)
-def _(op, node, input_layouts) -> list[Layout | None]:
+def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     return [dot_layout(node, input_layouts)]
 
 
 @llvm_layout.register(BatchedDot)
-def _(op, node, input_layouts) -> list[Layout | None]:
+def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     """Products after one another, each as `dot_layout` would make it."""
     shape = node.outputs[0].type.shape
     order = (0, 2, 1) if _column_major(node, input_layouts) else (0, 1, 2)
@@ -347,7 +347,7 @@ def _call_faer(cg: Codegen, x: Array, y: Array, c: Array) -> None:
     )
     call_kernel(
         cg,
-        Kernel(k.address, k.config, repr(k), k, uses_pool=k.uses_pool),
+        Kernel.rust(k),
         [(x, x.scalar_type), (y, y.scalar_type)],
         [ProvidedDestination(cg, c)],
     )

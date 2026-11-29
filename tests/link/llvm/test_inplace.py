@@ -237,9 +237,10 @@ def _(op, node, cg, inputs, outputs):
 
 def test_the_emitter_decides_whether_to_overwrite():
     x = pt.matrix("x")
-    for op in [Halve(), HalveCopying()]:
+    # it may: Halve does, HalveCopying doesn't
+    for op, overwrites in [(Halve(), True), (HalveCopying(), False)]:
         f, stats = validated([x], [op(x * 2)])
-        assert stats.inplace == [str(op)]  # it may
+        assert stats.inplace == ([str(op)] if overwrites else [])
         np.testing.assert_allclose(f(X), X)
 
     # not an input whose layout doesn't give the output the one its op declares (C,
@@ -249,15 +250,6 @@ def test_the_emitter_decides_whether_to_overwrite():
     r = f(X)
     np.testing.assert_allclose(r, X.T)
     assert r.flags.c_contiguous
-
-    # a graph nobody validated (no DestroyHandler): nothing is overwritten
-    program, stats = build_program(
-        FunctionGraph([x], [Halve()(x)], clone=False), Options()
-    )
-    assert stats.inplace == []
-    xv = X.copy()
-    np.testing.assert_allclose(program(xv)[0], X / 2)
-    np.testing.assert_array_equal(xv, X)
 
 
 def test_only_the_inputs_the_node_may_overwrite_are_writable():

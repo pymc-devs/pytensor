@@ -87,7 +87,7 @@ def _(op, node, cg, inputs, outputs):
 
 
 @llvm_layout.register(Split)
-def _(op, node, input_layouts) -> list[Layout | None]:
+def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     """Views of pieces of the input along the split axis. A piece that may be shorter
     than the axis makes the packed axes outside it no longer follow from the lengths
     inside them."""

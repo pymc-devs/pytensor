@@ -182,7 +182,7 @@ def _(op, node, cg, inputs, outputs):
 
 
 @llvm_layout.register(AdvancedIncSubtensor)
-def _(op, node, input_layouts):
+def _(op, node, input_layouts, ctx):
     # x's, when the result can be written into it (else C)
     return [overwritten_layout(node, 0, input_layouts)]
 

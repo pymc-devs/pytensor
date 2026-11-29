@@ -15,7 +15,7 @@ from pytensor.tensor.shape import SpecifyShape
 
 
 @llvm_layout.register(DimShuffle)
-def _(op, node, input_layouts) -> list[Layout | None]:
+def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     """A view with the input's axes reordered, and new axes of length 1 added. The axes
     keep their strides; a new axis is packed."""
     x = input_layouts[0]
@@ -35,7 +35,7 @@ def _(op, node, input_layouts) -> list[Layout | None]:
 
 @llvm_layout.register(TypeCastingOp)
 @llvm_layout.register(SpecifyShape)
-def _(op, node, input_layouts) -> list[Layout | None]:
+def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     """A view that is its input, for the output's possibly more static shape."""
     x = input_layouts[0]
     # A cast of a value without data, like the xtensor rng casts, has no layout.

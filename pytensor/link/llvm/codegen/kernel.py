@@ -41,6 +41,7 @@ from pytensor.link.llvm.types import ScalarRepr, TensorRepr
 
 if TYPE_CHECKING:
     from pytensor.link.llvm.planning.plan import Step
+    from pytensor.link.llvm.program import Stats
 
 
 def build_kernel_wrapper(
@@ -240,6 +241,7 @@ def build_own_module(
     options: CodegenOptions,
     plan_graph: PlanGraph,
     exceptions: ExceptionTable,
+    stats: Stats | None = None,
 ) -> KernelModule:
     """Build the module of a step the planner compiles on its own (`Step.own_module`): its
     node function, from the step's signature, exported as `NODE` and wrapped as a
@@ -250,12 +252,12 @@ def build_own_module(
     with it. The kernel is for callers outside generated code; a node function with
     ScalarType inputs or outputs has none (they don't cross the kernel ABI). For example, an Elemwise of the program without a Rust kernel becomes a
     module `node_Elemwise` specialized for its inputs' layouts. Their error codes go
-    into the program's `exceptions`."""
+    into the program's `exceptions`, what their code generation counts into `stats`."""
     if not step.own_module:
         raise TypeError(f"{step.description} isn't compiled on its own")
     node = step.node
     unit = KernelModule.new(
-        f"node_{type(node.op).__name__}", options, plan_graph, exceptions
+        f"node_{type(node.op).__name__}", options, plan_graph, exceptions, stats
     )
     function = node_function(unit, NODE, node, step.signature, exported=True)
     unit.signature = step.signature

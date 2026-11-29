@@ -23,6 +23,7 @@ from pytensor.link.llvm.layout import Layout
 if TYPE_CHECKING:
     from pytensor.link.llvm.planning.plan import PlannedGraph, Step
     from pytensor.link.llvm.planning.signature import Signature
+    from pytensor.link.llvm.program import Stats
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,9 @@ class CodegenOptions:
     #: may the faer kernels generated code calls (Dot's, for large products) use the
     #: runtime's thread pool (the program's `linalg_parallel`)?
     linalg_parallel: bool = False
+    #: may a node nothing else runs be run by its numba implementation
+    #: (dispatch/fallback.py)? Else that is an error.
+    numba_fallback: bool = True
 
 
 #: Plans an inner graph (a Scan's body, a Blockwise's core, a unit) for the layouts of
@@ -78,6 +82,8 @@ class KernelModule:
     #: of a step's own module: the signature of its exported node function (`NODE`),
     #: which the program calls with that function's parameters
     signature: Signature | None = None
+    #: what code generation counts (the program's `Stats`; None: nothing counts)
+    stats: Stats | None = None
     #: constant i64 arrays of the module by their values (`int_table`)
     int_tables: dict[tuple[int, ...], ir.Value] = field(default_factory=dict)
 
@@ -102,9 +108,10 @@ class KernelModule:
         options: CodegenOptions | None = None,
         plan_graph: PlanGraph | None = None,
         exceptions: ExceptionTable | None = None,
+        stats: Stats | None = None,
     ) -> KernelModule:
         """A new, empty module named `name`; its error codes in `exceptions` (default:
-        a table of its own)."""
+        a table of its own), what its code generation counts in `stats`."""
         options = CodegenOptions() if options is None else options
         module = ir.Module(
             name, fastmath=options.fastmath, debug_info=options.debug_info
@@ -115,6 +122,7 @@ class KernelModule:
             plan_graph,
             description=name,
             exceptions=ExceptionTable() if exceptions is None else exceptions,
+            stats=stats,
         )
 
     @property

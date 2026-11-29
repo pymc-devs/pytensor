@@ -155,7 +155,7 @@ class Pick(Op):
 
 
 @llvm_layout.register(Pick)
-def _(op, node, input_layouts):
+def _(op, node, input_layouts, ctx):
     _, a, b = input_layouts
     return [a.join(b, (None,), 8)]  # what both views have
 

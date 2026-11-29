@@ -364,7 +364,7 @@ def test_view_layout_is_checked_at_run_time():
             out[0][0] = inputs[0].T
 
     @llvm_layout.register(BadTranspose)
-    def _(op, node, input_layouts):
+    def _(op, node, input_layouts, ctx):
         return [C(2)]
 
     @llvm_emit.register(BadTranspose)

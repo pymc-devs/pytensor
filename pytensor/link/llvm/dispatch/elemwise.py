@@ -50,7 +50,7 @@ def broadcast_shape(cg, node, inputs):
 
 
 @llvm_layout.register(Elemwise)
-def _(op, node, input_layouts) -> list[Layout | None]:
+def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     """New memory in the memory order most inputs are packed in (C if there is none):
     then all operands share one order and the loop is flat. Elemwise on transposed
     inputs gives a transposed output instead of a strided loop. Outputs in

@@ -35,7 +35,8 @@ def compiled(f):
 
 
 def numba_steps(f):
-    return [d for d in compiled(f).steps if "numba:" in d]
+    """The ops numba runs."""
+    return f.maker.linker.stats.numba
 
 
 def test_numba_ops_mixed_with_rust_kernels():
@@ -182,7 +183,7 @@ def test_numba_exception_is_reported():
     f = pytensor.function([x, s], pt.repeat(x, s) * 2, mode=LLVM)
     assert numba_steps(f)
     np.testing.assert_allclose(f(np.arange(3.0), np.array([1, 0, 2])), [0.0, 4.0, 4.0])
-    with pytest.raises(Exception, match="numba: Repeat"):
+    with pytest.raises(Exception, match=r"Repeat.*: the numba implementation raised"):
         f(np.arange(3.0), np.array([1, 2]))
     np.testing.assert_allclose(f(np.arange(2.0), np.array([0, 2])), [2.0, 2.0])
 
@@ -208,7 +209,9 @@ def test_numba_object_mode_exception_is_reported():
     f = pytensor.function([x], pt.dot(_Picky()(x), x.T), mode=LLVM)
     assert numba_steps(f)
     np.testing.assert_allclose(f(np.ones((2, 2))), np.full((2, 2), 4.0))
-    with pytest.raises(Exception, match=r"numba: _Picky: .* raised an exception"):
+    with pytest.raises(
+        Exception, match=r"_Picky: the numba implementation raised an exception"
+    ):
         f(-np.ones((2, 2)))
 
 

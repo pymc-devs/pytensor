@@ -28,13 +28,15 @@ graph into units.
 * **graph, node, variable**: PyTensor's.
 * **planner** (`planning/planner.py`): decides how every node of a graph runs. It names
   values by **value ids** (`ValueId`), and turns each node into a **step** (`Step`: the
-  node and the signature that follows from what the code running it declares,
-  `registry.declare`). The result is a **planned graph** (`PlannedGraph`, in
-  `planning/plan.py`). An OpFromGraph runs its inner graph, planned the same way (a
-  **unit**: an OpFromGraph whose nodes are compiled in one module). A step of the
-  program that generates code is compiled in a module of its own (`Step.own_module`).
+  node and the signature that follows from the layouts the code running it gives its
+  outputs, `registry.node_layouts`). The result is a **planned graph**
+  (`PlannedGraph`, in `planning/plan.py`). An OpFromGraph runs its inner graph, planned
+  the same way (a **unit**: an OpFromGraph whose nodes are compiled in one module).
+  Every step of the program is compiled in a module of its own (`Step.own_module`).
 * **emitter**: the code generation of one op (`llvm_emit`), working with a `Codegen`
-  (the builder and the parameters of the kernel being generated).
+  (the builder and the parameters of the kernel being generated). A node no emitter
+  supports runs the **fallback emitter** (`dispatch/fallback.py`; codegen/call.py calls the kernel), whose code calls its
+  Rust or numba kernel.
 * **node function**: the LLVM function generated for one node, inlined into kernels.
 * **kernel wrapper**: the function with the kernel ABI generated around a node or unit
   function (its symbol is `kernel`).
@@ -200,12 +202,10 @@ Every kernel has the kernel ABI (section 6), and generated code calls Rust kerne
 numba kernels and code compiled on its own the same way
 (`codegen/call.py`): it
 packs `PtArray`s (with the number of axes and the dtype of each), calls the kernel, and copies what it wrote for allocated and view
-outputs (owner included) into the node's output slots. Every node has an
-implementation (`planning/implementation.py`: generated code, a Rust kernel, a numba
-kernel, or generated code compiled in a module of its own) and a node function like any
-other (`node.node_function`), whose body the implementation writes: a kernel call for
-the kernels, so units and generated loops can contain every kind of node. The
-called kernel's
+outputs (owner included) into the node's output slots. Every node has an emitter, its
+op's or the fallback emitter, and a node function like any other
+(`node.node_function`), whose body the emitter writes: a kernel call for the fallback,
+so units and generated loops can contain every kind of node. The called kernel's
 scratch is released after the call; an error returns its code (the kernel set the
 message).
 
@@ -219,10 +219,12 @@ code shares) becomes one kernel. The modules of a program are compiled and linke
 together (`link`): then every table is fixed, and the entries of the modules a program
 calls (the steps' own modules) get their addresses; nothing is patched later.
 
-Every node is planned the same way, wherever it is (`registry.declare`): it is
-generated if its op has an emitter that supports the node (decided by `can_generate`,
-nothing is generated to find out), else it calls its Rust kernel, else its numba
-implementation, through the kernel ABI. Dot and BatchedDot are generated
+Every node is planned and generated the same way, wherever it is: its op's emitter runs
+it if it supports the node (decided by `can_generate`, nothing is generated to find
+out), else the fallback emitter, which calls its Rust kernel, else its numba
+implementation, through the kernel ABI. A `FinalizedOpFromGraph` (a FusedElemwise, a
+Blockwise with its core shapes) has the fallback as its emitter where it has none of its
+own: its graph is how it is implemented, not code to run. Dot and BatchedDot are generated
 (`dispatch/dot.py`): the generated code calls faer for products large enough for it,
 deciding when the code is generated where the lengths are static, else at run time. An
 OpFromGraph runs its inner graph, planned for it (dispatch/ofg.py), and is never inlined: a
@@ -250,7 +252,7 @@ Node functions tell LLVM exactly that: `Builder.alias_domain(name)` starts a sco
 domain and a TBAA root for the function, and `Builder.mark_array(ptr, scope, noalias)`
 marks the data pointer of each input (`i<pos>`) and of each written output (`o<j>`).
 A written output doesn't alias the inputs or the other outputs, and neither does an
-input the node may overwrite (`writable`); inputs that are only read may overlap each
+input the node may overwrite (`writable`: one its op destroys); inputs that are only read may overlap each
 other freely. Pointers derived from a
 marked one (GEPs, captures into parallel bodies) inherit the marks; loads and stores
 through them get `!alias.scope`, `!noalias` and a `!tbaa` tag of the accessed type.
@@ -268,20 +270,22 @@ before vectorized loops.
 What the backend needs to know about an output mostly comes from the op itself: its
 `view_map` (the inputs the output may be a view of) and its `destroy_map` (the input it
 may overwrite). The only addition is its layout, declared by a dispatch per op:
-`llvm_layout(op, node, input_layouts) -> [Layout | None]` (`registry.py`).
-`node_outputs` (`planning/signature.py`) combines them, in one place:
+`llvm_layout(op, node, input_layouts, ctx) -> [Layout | None]` (`registry.py`; `ctx`
+has `plan_graph`, with which the OpFromGraph emitter plans its graph to know them, and
+the options). `node_outputs` (`planning/signature.py`) combines them, in one place:
 
 * the layout is the declared one, or the default: C for new memory, DYNAMIC for a view;
-  an output that may overwrite an input has that input's layout, where new memory can
-  have it too (`new_memory_layout`), whether the input is overwritten or not (only for
-  generated code: a kernel's outputs are new memory);
-* the output may alias the inputs its `view_map` lists, and the input it may overwrite
-  if the planner lets the node overwrite it (`writable`).
+  an output that may overwrite an input declares that input's layout, where new memory
+  can have it too (`new_memory_layout`), so it is the same whether the input is
+  overwritten or not;
+* the output may alias the inputs its `view_map` lists, and the input its op destroys
+  for it (`writable`), where that input's layout implies the output's.
 
 A Rust kernel is made for the layouts of its inputs and chooses the layouts of its
-outputs then, in Rust, next to the kernel (`Kernel::output_layouts`); `llvm_layout` of
-its op declares what it chose (`kernels/rust.py`). A numba kernel allocates its outputs
-in the declared layouts.
+outputs then, in Rust, next to the kernel (`Kernel::output_layouts`); the fallback
+emitter's `llvm_layout` says what it chose (`kernels/rust.py`). A numba kernel's outputs
+are C-contiguous: it writes one of a static shape into the memory it is given, and
+allocates one of a shape only known when it runs into the output's slot.
 
 How an output is passed (`Passing`) follows:
 
@@ -323,10 +327,10 @@ of the graph carries that input (`Array.base`) and whether it really is a view
 only then, else copied.
 
 **What emitters do** (`codegen/interface.py`). An emitter gets an `Array` per tensor
-input, read-only unless the planner lets the node overwrite it (`writable`), and per
+input, read-only unless its op destroys it (`writable`), and per
 output a `TensorOutput`: `allocate(shape)`, `set_view(array)` (for an output the
 `view_map` lists), and for one the `destroy_map` lists `may_overwrite(x)` (decided by
-the planner, known while generating) and `overwrite(x)`. A ScalarType output gets a
+the signature, known while generating) and `overwrite(x)`. A ScalarType output gets a
 `ScalarOutput` (`set(value)`). Ops that run an inner graph (Scan, Blockwise, compiled
 units) hand their handles on to it, and build outputs up over a loop with a few more
 `TensorOutput` methods: `allocate_once(shape)` (the first iteration that gets there
@@ -343,23 +347,21 @@ input that isn't writable, a view whose layout contradicts the declared one, a v
 an output the `view_map` doesn't list, an output never produced). Beyond that implementations are trusted:
 an emitter that writes to an input through a raw pointer is a bug nothing catches.
 
-**In place.** The planner decides which inputs a node may overwrite, the same way in
-every graph, by liveness (`planner._Liveness`): an input its op destroys, whose memory
-is the graph's own (new memory one of its nodes made, or an input the graph may
-overwrite: one an OpFromGraph's `destroy_map` declares where the code around it lets it,
-or one of the program's that a node destroys, which the caller allowed), and that
-nothing needs after the node: no value in that memory is read by a later node, read by
-the node through another input, or an output of the graph. The order of the nodes is
-the graph's (the program's respects the DestroyHandler's orderings: readers before what
-overwrites), and liveness is right in any order: `destroy_map` only lets an op
-overwrite, so a node that may not gets a copy.
+**In place.** A node may overwrite the inputs its op destroys (`destroy_map`). The
+DestroyHandler validated that when the graph was built (nothing reads them after the
+node, in the graph's order, and they aren't the caller's arrays), so the planner doesn't
+check it again; the order of the nodes is the graph's own. A graph that destroys inputs
+without saying so is wrong: an OpFromGraph that overwrites an input declares it in its
+`destroy_map` (the units rewrite declares what its nodes overwrite, by the output
+holding the memory).
 
 The emitter asks `may_overwrite` and then writes over them: Elemwise (every
 element is read before it is written), IncSubtensor, AdvancedIncSubtensor and Scan (its
 state buffers) do; an emitter that calls `allocate` instead produces new memory, which
-is always correct. A numba kernel does what PyTensor's numba implementation does, which
-overwrites destroyed inputs; where it may not, the node function passes it copies
-(codegen/fallback.py, of the inputs that aren't writable).
+is always correct. A Rust kernel writes an output into the input it overwrites where the
+signature lets it (it is made with that output in a slot). A numba kernel does what
+PyTensor's numba implementation does, which overwrites destroyed inputs; where it may
+not, the fallback passes it copies (of the inputs that aren't writable).
 
 An output that may be the input's memory is a returned output that may alias it, as a
 view: its buffer stays alive until the last reader of either (`planning/memory.py`).
@@ -663,11 +665,11 @@ kernel ABI) that calls a kernel per step, in order (`compile_program`).
 How every node runs is decided by the `Planner` (`planning/planner.py`), the same way for
 the program's graph (`Planner.program`) and for inner graphs (`Planner.graph`: a unit's,
 a Scan's loop body, a Blockwise's core, planned when what runs them asks): each node in
-order, given the layouts of its inputs, is generated code, or a call of its Rust or
-numba implementation (codegen/fallback.py); an OpFromGraph runs its planned inner
-graph. Where a graph's nodes are compiled is the graph's property: the program compiles
-each node that generates code in a module of its own, which it calls (`Step.own_module`),
-every other graph all of its nodes in its module. ScalarType values go from step to step
+order, given the layouts of its inputs, gets the layouts its emitter (or the fallback)
+gives its outputs; an OpFromGraph's are those of its planned inner graph. Where a
+graph's nodes are compiled is the graph's property: the program compiles each node in a
+module of its own, which it calls (`Step.own_module`), every other graph all of its
+nodes in its module. ScalarType values go from step to step
 like any other value (node functions take them); only the function's own boundary, the
 kernel ABI, boxes them.
 
@@ -687,8 +689,9 @@ Then:
 (`input 0`, `constant`, `stack +64` or `scratch +0` in a frame, `output 0`, `allocated`
 by its step, or a `temporary` of a size only known when running), its layout and the
 values it may be a view of; then the frames, with the steps each value uses its place
-for; and a block for every step: what it runs, its kind (an `LLVM module` of its own,
-`LLVM, inlined`, a `Rust kernel` or a `numba kernel`), the values it reads and
+for; and a block for every step: what it runs (its op, and the input layouts its code
+is made for), its kind (an `LLVM module` of its own or `LLVM, inlined`), the values it
+reads and
 makes, and those it is the last to need ("done"). Runs of consecutive values are
 written as ranges, like `%4-%9`. The plan itself stays available after compiling, as
 `program.planned`.

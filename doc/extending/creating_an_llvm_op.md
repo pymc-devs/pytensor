@@ -31,12 +31,12 @@ A node of the graph runs in one of three ways:
   graph with an op the backend doesn't know still runs. It costs numba's compile time
   and the op can't be compiled together with its neighbors.
 
-The planner picks the same way wherever the node is: generated code if the op's emitter
-supports the node, else its Rust kernel, else numba. An emitter can call an existing
+It is the same wherever the node is: the op's emitter runs it if it supports the node,
+else the fallback emitter, whose code calls its Rust kernel, else numba. An emitter can call an existing
 implementation itself for some of its nodes, as Dot's calls faer for large products.
 
 An op whose emitter handles only some of its nodes says which with a check,
-`llvm_supports`, and the planner uses another way for the others. Supporting only the
+`llvm_supports`, and the fallback runs the others. Supporting only the
 easy cases of an op is therefore fine.
 
 ## 2. The builder
@@ -463,7 +463,8 @@ def _(op, node):
     return supported_types(node) and node.inputs[0].type.dtype != "bool"
 ```
 
-For the nodes it refuses, the planner uses a Rust kernel, or else a numba kernel.
+For the nodes it refuses, the fallback emitter calls a Rust kernel, or else a numba
+kernel.
 
 ## 4. A scalar op, and `Num`
 
@@ -692,9 +693,10 @@ Most of what the backend needs to know about an output, the op already says:
 * its `destroy_map` lists the input the output may overwrite.
 
 The one thing it doesn't say is the output's layout. An implementation declares that
-with `llvm_layout(op, node, input_layouts)`, which returns one layout per output, or
-None for the default: C-contiguous new memory, or nothing known for a view. `CumMax`
-didn't need one.
+with `llvm_layout(op, node, input_layouts, ctx)`, which returns one layout per output,
+or None for the default: C-contiguous new memory, or nothing known for a view (`ctx`
+holds what else it may use, such as `ctx.plan_graph`, with which an OpFromGraph's
+plans its graph). `CumMax` didn't need one.
 
 From these, the planner works out each output's layout and how it is passed, and the
 emitter gets a `TensorOutput` per tensor output:
@@ -747,7 +749,7 @@ from pytensor.link.llvm.registry import llvm_layout
 
 
 @llvm_layout.register(Reverse)
-def _(op, node, input_layouts):
+def _(op, node, input_layouts, ctx):
     var = node.inputs[0]
     stride = input_layouts[0].static_stride(
         0, var.type.shape, var.type.numpy_dtype.itemsize
@@ -845,11 +847,11 @@ output 0 invalidates input 0. PyTensor's inplace rewrites put such ops into a gr
 where it is safe, and they are an offer, not an obligation: an emitter that ignores
 `destroy_map` and calls `allocate` is correct.
 
-The input may be overwritten when the op destroys it for this output, the graph was
-checked for it (it has PyTensor's `DestroyHandler`, as every graph that went through
-the inplace rewrites has), and nothing else can see the memory (the value is not a
-constant and shares no memory with the node's other inputs). The planner decides that
-before the code is generated, and the emitter asks: `may_overwrite(x)`. If it may,
+The input may be overwritten when the op destroys it for this output and its layout
+gives the output the one `llvm_layout` declares. That nothing else needs the memory,
+PyTensor's `DestroyHandler` checked when the op was put into the graph (as every graph
+that went through the inplace rewrites has it); the backend relies on it. The planner
+decides before the code is generated, and the emitter asks: `may_overwrite(x)`. If it may,
 `overwrite(x)` makes `x`'s memory the result; if not, it allocates. The question is
 answered while generating, so the `if` is plain Python: the generated code has no
 branch.
@@ -894,7 +896,7 @@ np.testing.assert_array_equal(z(values), [0.0, *values[1:]])
 
 This is right for both versions of the op. `ZeroFirst()` destroys nothing, so it may
 never overwrite, and its output is a copy of the input. `ZeroFirst(inplace=True)`
-writes over its input where the planner lets it. An emitter that reads each element
+writes over its input where its layout lets it. An emitter that reads each element
 before writing it doesn't need the copy: Elemwise allocates without copying.
 
 A rewrite would normally put `ZeroFirst(inplace=True)` into the graph. Here we build
@@ -902,6 +904,7 @@ such a graph by hand:
 
 ```python
 from pytensor.graph.destroyhandler import DestroyHandler
+from pytensor.graph.fg import FunctionGraph
 from pytensor.link.llvm.program import Options, build_program
 
 graph = FunctionGraph([x], [ZeroFirst(inplace=True)(cummax(x))], clone=False)
@@ -917,9 +920,10 @@ np.testing.assert_array_equal(
 ['ZeroFirst{inplace=True}']
 ```
 
-(`stats.inplace` lists the nodes that were allowed to overwrite an input.) An output
-that may overwrite an input has that input's layout, whatever `llvm_layout` says, so
-that it is the same whether the input is overwritten or not. When writing over an
+(`stats.inplace` lists the nodes whose code wrote an output into an input.) An output
+may overwrite an input only where that input's layout implies the one `llvm_layout`
+declares, so that it is the same whether the input is overwritten or not
+(`overwritten_layout` declares the input's). When writing over an
 input, the result must be correct when the output and that input are the same memory.
 Reading other inputs is always safe: an input that might overlap them isn't writable.
 

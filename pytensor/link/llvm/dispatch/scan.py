@@ -65,7 +65,7 @@ def register():
     from pytensor.scan.op import Scan
 
     @llvm_layout.register(Scan)
-    def _(op, node, input_layouts):
+    def _(op, node, input_layouts, ctx):
         # buffers allocated by the loop, C-contiguous (as the Rust kernel's), or the
         # initial values they can be written into
         return [

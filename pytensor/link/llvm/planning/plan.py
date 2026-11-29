@@ -39,10 +39,8 @@ class Step:
     signature: Signature
     #: what it runs, for dumps and profiles
     description: str
-    #: what runs it (`registry.Declaration.kind`): "generated", "graph", "rust", "numba"
-    kind: str = "generated"
     #: is its code compiled in a module of its own, which the graph's code calls? (a
-    #: node of the program that generates code)
+    #: node of the program)
     own_module: bool = False
 
     @property

@@ -7,9 +7,9 @@ kernel (its config is the cfunc's address):
 
 * inputs become numba arrays that view the caller's memory (data, shape, strides; no copy),
   or plain scalars for inputs of ``ScalarType``,
-* every output is *kernel-allocated*: the wrapper calls ``ctx->rt->alloc`` through the
-  runtime table and copies numba's result into that buffer, so ownership stays with our
-  runtime,
+* numba's result is copied into each output's memory: the memory the caller provides
+  (an output of a static shape), else a buffer the wrapper allocates through
+  ``ctx->rt->alloc`` (the runtime table), so ownership stays with our runtime,
 * it returns 1 on success. numba's cfunc wrapper prints an exception as "unraisable"
   and returns 0, which ``numba_entry`` reports as an error.
 
@@ -131,12 +131,13 @@ def scalar_input(index: int, dtype: np.dtype):
 
 
 def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
-    """Intrinsic: allocate args[index] through ctx->rt->alloc with the given shape,
-    packed in axis `order` (outermost first; default C), fill the PtArray (data, owner,
-    shape, strides) and return a numba view of it."""
+    """Intrinsic: a numba view of the memory of args[index], the output of the given
+    shape: the memory the caller provides (its data isn't null), else allocated
+    through ctx->rt->alloc, packed in axis `order` (outermost first; default C), which
+    fills the PtArray (data, owner, shape, strides)."""
     nbdt = numba.from_dtype(dtype)
     order = tuple(range(ndim)) if order is None else tuple(order)
-    arrty = types.Array(nbdt, ndim, "C" if order == tuple(range(ndim)) else "A")
+    arrty = types.Array(nbdt, ndim, "A")
     itemsize = np.dtype(dtype).itemsize
 
     @intrinsic
@@ -155,17 +156,6 @@ def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
                 )
                 for d in range(ndim)
             ]
-            n = ir.Constant(_i64, itemsize)
-            for length in lengths:
-                n = b.mul(n, length)
-            # data = ctx->rt->alloc(ctx, n, 64, &owner)
-            fnty = ir.FunctionType(_i8p, [_i8p, _i64, _i64, _i8p.as_pointer()])
-            fptr = _runtime_function(b, ctx_p, "alloc", fnty.as_pointer())
-            owner = cgutils.alloca_once(b, _i8p)
-            data = b.call(
-                fptr, [b.bitcast(ctx_p, _i8p), n, ir.Constant(_i64, 64), owner]
-            )
-            # fill the PtArray: data, owner, shape, strides
             entry = b.gep(
                 b.bitcast(base, _i8p), [ir.Constant(_i64, index * PTARRAY_SIZE)]
             )
@@ -175,18 +165,33 @@ def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
                     b.gep(entry, [ir.Constant(_i64, 8 * k)]), ty.as_pointer()
                 )
 
-            b.store(data, slot(0, _i8p))
-            b.store(b.load(owner), slot(3, _i8p))
             shp = b.inttoptr(b.load(slot(1, _i64)), _i64p)
             strd = b.inttoptr(b.load(slot(2, _i64)), _i64p)
-            strides = [None] * ndim
-            acc = ir.Constant(_i64, itemsize)
-            for d in reversed(order):
-                strides[d] = acc
-                acc = b.mul(acc, lengths[d])
-            for d in range(ndim):
-                b.store(lengths[d], b.gep(shp, [ir.Constant(_i64, d)]))
-                b.store(strides[d], b.gep(strd, [ir.Constant(_i64, d)]))
+            provided = b.load(slot(0, _i8p))
+            with b.if_then(cgutils.is_null(b, provided)):
+                n = ir.Constant(_i64, itemsize)
+                for length in lengths:
+                    n = b.mul(n, length)
+                # data = ctx->rt->alloc(ctx, n, 64, &owner)
+                fnty = ir.FunctionType(_i8p, [_i8p, _i64, _i64, _i8p.as_pointer()])
+                fptr = _runtime_function(b, ctx_p, "alloc", fnty.as_pointer())
+                owner = cgutils.alloca_once(b, _i8p)
+                data = b.call(
+                    fptr, [b.bitcast(ctx_p, _i8p), n, ir.Constant(_i64, 64), owner]
+                )
+                # fill the PtArray: data, owner, shape, strides
+                b.store(data, slot(0, _i8p))
+                b.store(b.load(owner), slot(3, _i8p))
+                packed = [None] * ndim
+                acc = ir.Constant(_i64, itemsize)
+                for d in reversed(order):
+                    packed[d] = acc
+                    acc = b.mul(acc, lengths[d])
+                for d in range(ndim):
+                    b.store(lengths[d], b.gep(shp, [ir.Constant(_i64, d)]))
+                    b.store(packed[d], b.gep(strd, [ir.Constant(_i64, d)]))
+            data = b.load(slot(0, _i8p))
+            strides = [b.load(b.gep(strd, [ir.Constant(_i64, d)])) for d in range(ndim)]
             return _make_array(context, b, arrty, data, lengths, strides)
 
         return arrty(ctx, args, shape), codegen
@@ -349,7 +354,7 @@ class _CFunc(CFunc):
 
 
 # bump when the generated wrapper changes
-CACHE_VERSION = 9
+CACHE_VERSION = 10
 
 
 def numba_kernel(node, orders=None):

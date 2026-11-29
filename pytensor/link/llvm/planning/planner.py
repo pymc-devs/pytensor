@@ -8,14 +8,14 @@ OpFromGraph's graph). For each node, in order, it decides
   DestroyHandler validated that (nothing reads them after the node, in the graph's
   order, and they aren't the caller's arrays), so the planner doesn't check it again;
 * the signature of its function, and with it the layouts of its outputs: what the code
-  running it declares for its inputs' layouts (`registry.declare`: its emitter, or an
-  existing implementation codegen calls instead). An OpFromGraph's emitter declares
-  them by planning its inner graph the same way. They are recorded as the nodes are
+  running it says for its inputs' layouts (`registry.node_layouts`: its emitter's
+  `llvm_layout`, or the fallback's). An OpFromGraph's says them by planning its inner
+  graph (`LayoutContext.plan_graph`, `graph`). They are recorded as the nodes are
   planned in order; nothing decides them before;
 * whether its code is compiled in a module of its own (`Step.own_module`). That is a
-  property of the graph (`Execution`): the program compiles each node that generates
-  code in a module of its own (`MODULE_PER_NODE`), every other graph in its own module
-  (`ONE_MODULE`). Code generation then follows these decisions and makes none of its own.
+  property of the graph (`Execution`): the program compiles each node in a module of
+  its own (`MODULE_PER_NODE`), every other graph in its own module (`ONE_MODULE`).
+  Code generation then follows these decisions and makes none of its own.
 The last part of planning a graph is where its values live (`plan_memory`).
 """
 
@@ -31,8 +31,8 @@ from pytensor.graph.traversal import io_toposort
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.memory import plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, Step, ValueId
-from pytensor.link.llvm.planning.signature import known_layouts, node_signature
-from pytensor.link.llvm.registry import declare
+from pytensor.link.llvm.planning.signature import node_signature
+from pytensor.link.llvm.registry import LayoutContext
 from pytensor.link.llvm.types import TensorRepr, is_absent
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import TensorFromScalar
@@ -105,7 +105,7 @@ class Planner:
     stats: Stats
     #: the values of the graphs planned, by value id
     values: Values
-    #: (inputs, outputs, layouts, writable) -> PlannedGraph (`graph`)
+    #: (inputs, outputs, layouts) -> PlannedGraph (`graph`)
     _graphs: dict[tuple, PlannedGraph]
 
     def __init__(self, options: Options, stats: Stats) -> None:
@@ -113,6 +113,8 @@ class Planner:
         self.stats = stats
         self.values = Values()
         self._graphs = {}
+        # (what an op's `llvm_layout` gets: inner graphs planned here)
+        self.ctx = LayoutContext(self.graph, options.codegen)
 
     def program(self, fgraph) -> PlannedGraph:
         """Plan the program's graph `fgraph`, compiling each node in a module of its own.
@@ -235,13 +237,10 @@ class Planner:
     def _step(self, node, ins, outs, layouts, writable, execution) -> Step:
         """How `node`, reading the values `ins` and making `outs`, runs in a graph
         whose nodes are compiled as `execution` says. `writable`: the inputs it may
-        overwrite. The code running it, and what it declares, is the registry's
-        (`registry.declare`): its emitter, or an existing implementation it calls."""
+        overwrite. Its outputs' layouts are what the code running it says
+        (`registry.node_layouts`)."""
         in_layouts = [self.layout(k, layouts) for k in ins]
-        declaration = declare(node, known_layouts(node, in_layouts), writable, self)
-        own_module = (
-            execution is Execution.MODULE_PER_NODE and declaration.generates_code
-        )
+        own_module = execution is Execution.MODULE_PER_NODE
         folded: dict = {}
         if own_module:
             # constant scalar inputs are folded into the module's code
@@ -251,15 +250,10 @@ class Planner:
                 if k in self.values.consts and isinstance(var.type, ScalarType)
             }
         signature = node_signature(
-            node,
-            in_layouts,
-            declaration=declaration,
-            folded=folded,
-            writable=writable,
+            node, in_layouts, ctx=self.ctx, folded=folded, writable=writable
         )
-        description = declaration.description
-        runs_graph = declaration.kind == "graph"
-        if own_module and not runs_graph:
+        description = str(node.op)
+        if own_module:
             description += _layouts_note(
                 [
                     representation
@@ -268,24 +262,7 @@ class Planner:
                     and representation.ndim > 0
                 ]
             )
-        if execution is Execution.MODULE_PER_NODE and runs_graph:
-            self.stats.n_units += 1
-        # An output overwrites a writable input only where its layout allows that. (An
-        # OpFromGraph's nodes that do are counted where its graph is planned.)
-        if not runs_graph and any(
-            frozenset(writable) & set(o.aliased_inputs) for o in signature.outputs
-        ):
-            self.stats.inplace.append(str(node.op))
-        return Step(
-            node,
-            ins,
-            outs,
-            in_layouts,
-            signature,
-            description,
-            declaration.kind,
-            own_module,
-        )
+        return Step(node, ins, outs, in_layouts, signature, description, own_module)
 
 
 # ------------------------------------------------------------------ helpers

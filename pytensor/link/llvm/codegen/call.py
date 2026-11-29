@@ -4,8 +4,8 @@ Rust and numba kernels have the kernel ABI. Generated code calls them all the sa
 (`call_kernel`): it packs the arguments into `PtArray`s (with the number of axes and
 the dtype of each), calls the kernel through its entry in the link table and reads back
 what the kernel wrote. A node no emitter supports has a node function like any other,
-whose body is the call (fallback.py), so units, programs and generated loops can
-contain it.
+whose body is the call (`call_node_kernel`, from the fallback emitter:
+dispatch/fallback.py), so units, programs and generated loops can contain it.
 
 Generated code of another module (a step's own module) is called directly instead,
 with the parameters of its node function (`LinkTable.link_function`).
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -34,6 +34,7 @@ from pytensor.scalar.basic import ScalarType
 
 
 if TYPE_CHECKING:
+    from pytensor.graph.basic import Apply
     from pytensor.link.llvm.codegen.array import Array
     from pytensor.link.llvm.codegen.context import Codegen
     from pytensor.link.llvm.codegen.destination import (
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
         ScalarDestination,
         SlotDestination,
     )
+    from pytensor.link.llvm.codegen.interface import EmitterInput, EmitterOutput
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
 
 
@@ -60,6 +62,26 @@ class Kernel:
     keepalive: object = None
     #: may it run work on the runtime's thread pool?
     uses_pool: bool = False
+
+    @classmethod
+    def rust(cls, kernel: Any, config: int | None = None) -> Kernel:
+        """A Rust kernel (a `pytensor_llvm.runtime` kernel), with its config or
+        `config` (one of its `config_for`)."""
+        return cls(
+            kernel.address,
+            kernel.config if config is None else config,
+            repr(kernel),
+            kernel,
+            uses_pool=kernel.uses_pool,
+        )
+
+    @classmethod
+    def numba(cls, cfunc: Any, description: str) -> Kernel:
+        """A numba kernel (`kernels.numba.numba_kernel`): the runtime's numba entry,
+        with the cfunc as its config."""
+        from pytensor.link.llvm.kernels.rust import runtime
+
+        return cls(runtime().numba_entry(), cfunc.address, description, cfunc)
 
 
 @dataclass
@@ -323,6 +345,9 @@ def call_kernel(
             destination.slot.field(b, Slot.OWNER),
         )
         destination.done = True
+        # (what the kernel allocated is a runtime buffer, also where the slot was meant
+        # for scratch memory: `NodeFunction.in_scratch`)
+        destination.in_scratch_memory = False
     with b.if_(b.ne(rc, 0)):
         for _, _, owner in scalars:
             b.rt_decref(cg.ctx, owner)
@@ -332,7 +357,30 @@ def call_kernel(
         b.rt_decref(cg.ctx, owner)
 
 
+def call_node_kernel(
+    cg: Codegen,
+    kernel: Kernel,
+    node: Apply,
+    inputs: Sequence[EmitterInput],
+    outputs: Sequence[EmitterOutput | None],
+) -> None:
+    """Call `kernel` as the code of `node`, from its emitter: with the node's inputs
+    that have data, in order, and its outputs' destinations (`call_kernel`)."""
+    from pytensor.link.llvm.types import element_type, is_absent
+
+    values: list[KernelInput] = [
+        (value, element_type(var.type))
+        for value, var in zip(inputs, node.inputs, strict=True)
+        if value is not None and not is_absent(var.type)
+    ]
+    call_kernel(
+        cg, kernel, values, [None if o is None else o.destination for o in outputs]
+    )
+
+
 __all__ = [
     "Kernel",
     "LinkTable",
+    "call_kernel",
+    "call_node_kernel",
 ]
