@@ -263,12 +263,12 @@ class Planner:
             layout = fgraph.llvm_layout(v)
             if layout is not None and k not in values.consts:
                 layouts.setdefault(k, layout)
-        steps = self._decide(flat_nodes, layouts, top_level=True)
+        steps = [self._program_step(flat, layouts) for flat in flat_nodes]
         constants = values.constants_of(steps, out_ids)
         memory = plan_memory(steps, in_ids, out_ids, constants.keys())
         return PlannedGraph(in_ids, out_ids, steps, constants, layouts, memory)
 
-    def graph(self, inputs, outputs, in_layouts) -> PlannedGraph:
+    def graph(self, inputs, outputs, in_layouts, writable=frozenset()) -> PlannedGraph:
         """Decide how every node of a graph runs, when the graph runs inside generated
         code.
 
@@ -276,12 +276,17 @@ class Planner:
         `in_layouts` gives the layout of each input (None for inputs that aren't
         tensors). Inputs that are constants stay constants of the graph.
 
+        A node may overwrite a value its op destroys where nothing else needs it: the
+        node is the only one reading it, it isn't an output of the graph, and its memory
+        is the graph's own (a temporary, or an input the graph may overwrite: one at
+        the positions `writable`, which a compiled unit's `destroy_map` declares).
+
         The layouts of the graph's variables come from `graph_layouts`, with
         OpFromGraphs inlined (that is what generated code does with them).
 
         The result is cached: the same graph with the same input layouts is planned
         only once."""
-        key = (tuple(inputs), tuple(outputs), tuple(in_layouts))
+        key = (tuple(inputs), tuple(outputs), tuple(in_layouts), frozenset(writable))
         if key in self._graphs:
             return self._graphs[key]
         values = self.values
@@ -299,7 +304,25 @@ class Planner:
         for v, k in scope.items():
             if known.get(v) is not None and k not in values.consts:
                 layouts.setdefault(k, known[v])
-        steps = self._decide(flat_nodes, layouts, top_level=False)
+        reads: dict = {}
+        for flat in flat_nodes:
+            for k in flat.inputs:
+                reads[k] = reads.get(k, 0) + 1
+
+        def dead_after_reader(k):
+            return reads.get(k) == 1 and k not in out_ids and k not in values.consts
+
+        # the values whose memory a node reading them may overwrite
+        mine = {in_ids[pos] for pos in writable if dead_after_reader(in_ids[pos])}
+        steps = []
+        for flat in flat_nodes:
+            step = self._inner_step(flat, layouts, mine)
+            steps.append(step)
+            for k, output in zip(step.outputs, step.signature.outputs, strict=True):
+                # (new memory, or memory of such values it was the last to read)
+                aliased = [flat.inputs[i] for i in output.aliased_inputs]
+                if dead_after_reader(k) and all(a in mine for a in aliased):
+                    mine.add(k)
         constants = values.constants_of(flat_nodes, out_ids)
         memory = plan_memory(steps, in_ids, out_ids, constants.keys())
         body = PlannedGraph(in_ids, out_ids, steps, constants, layouts, memory)
@@ -329,26 +352,25 @@ class Planner:
 
     # ------------------------------------------------------------ deciding, per node
 
-    def _decide(self, flat_nodes, layouts, top_level) -> list[Step]:
-        """Decide how each of `flat_nodes` runs, in order (`top_level`: the program's
-        rule, else the rule inside generated code). `layouts` must hold the layouts of
-        the values they read from outside; it is filled with those of what they
-        produce."""
-        return [
-            self._program_step(flat, layouts)
-            if top_level
-            else self._inner_step(flat, layouts)
-            for flat in flat_nodes
-        ]
-
-    def _inner_step(self, flat, layouts) -> Step:
+    def _inner_step(self, flat, layouts, overwritable=frozenset()) -> Step:
         """How a flat node inside generated code runs: generated and inlined if
-        possible, else a call of its kernel."""
+        possible, else a call of its kernel. It may overwrite the inputs its op destroys
+        that are among the values `overwritable` (`graph`)."""
         node = flat.node
         in_layouts = [self.layout(k, layouts) for k in flat.inputs]
         binding = self._binding(node, flat.outputs, in_layouts, layouts)
-        implementation = self._inside(node, in_layouts, binding)
-        signature = node_signature(node, in_layouts, implementation=implementation)
+        writable = frozenset(
+            i
+            for ins in node.op.destroy_map.values()
+            for i in ins
+            if flat.inputs[i] in overwritable
+        )
+        implementation = self._inside(node, in_layouts, binding, writable)
+        signature = node_signature(
+            node, in_layouts, implementation=implementation, writable=writable
+        )
+        if any(writable & set(o.aliased_inputs) for o in signature.outputs):
+            self.stats.inplace.append(str(node.op))
         check_conforms(node, signature.outputs, binding)
         description = (
             str(node.op) if implementation is GENERATED else implementation.description
@@ -363,12 +385,14 @@ class Planner:
             description,
         )
 
-    def _inside(self, node, in_layouts, binding) -> Implementation:
+    def _inside(
+        self, node, in_layouts, binding, writable=frozenset()
+    ) -> Implementation:
         """How a node inside generated code runs: generated if its emitter supports it,
         else a call of its kernel."""
         if can_generate(node):
             return GENERATED
-        return self._kernel(node, in_layouts, binding)
+        return self._kernel(node, in_layouts, binding, writable)
 
     def _program_step(self, flat, layouts) -> Step:
         """How a flat node of the program runs: as inside generated code (`_inside`),
@@ -376,8 +400,8 @@ class Planner:
         node = flat.node
         in_layouts = [self.layout(k, layouts) for k in flat.inputs]
         if _is_unit(node):
-            # (if it can't be generated, its nodes run on their own: `_decide`)
-            return self._generated_step(flat, {}, in_layouts, layouts)
+            writable = self._writable_inputs(flat, {})
+            return self._generated_step(flat, {}, in_layouts, layouts, writable)
         binding = self._binding(node, flat.outputs, in_layouts, layouts)
         types = self.values.types
         # constant scalar inputs are folded into the code
@@ -437,8 +461,11 @@ class Planner:
         (`_writable_inputs`)."""
         node = flat.node
         signature = node_signature(node, in_layouts, folded=folded, writable=writable)
-        # An output overwrites a writable input only where its layout allows that.
-        if any(writable & set(o.aliased_inputs) for o in signature.outputs):
+        # An output overwrites a writable input only where its layout allows that. (A
+        # unit's nodes that do are counted when its inner graph is planned.)
+        if not _is_unit(node) and any(
+            writable & set(o.aliased_inputs) for o in signature.outputs
+        ):
             self.stats.inplace.append(str(node.op))
         if _is_unit(node):
             self.stats.n_units += 1

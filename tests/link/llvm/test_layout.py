@@ -109,6 +109,9 @@ def test_views_feed_specialized_code():
         (y.T[2:] @ y[:, :3]),
         pt.exp(y[2]) * y[0, :],
     ]
+    # (the views outputs too, so that they are values of the program, not only of the
+    # units reading them)
+    outs += [x[:, 1:], y[:, ::3]]
     values = [rng.normal(size=(6, 7)), rng.normal(size=(6, 7))]
     check_against_numpy([x, y], outs, values)
     # with C-contiguous inputs, views of them are known too: steps are specialized
@@ -338,19 +341,26 @@ def test_fused_loop_has_its_own_layouts_inside_generated_code():
     from pytensor.link.llvm.dispatch.fused import fused_supported
     from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 
-    # Generated code inlines OpFromGraphs, but a FusedElemwise is a node of its own. Its output gets the layout of its loop, transposed like the
-    # inputs, not the layouts of its inner graph.
+    # Generated code inlines OpFromGraphs, but a FusedElemwise is a node of its own.
+    # Its output gets the layout of its loop, not the layouts of its inner graph.
     x = pt.dmatrix("x")
     y = pt.dmatrix("y")
     mode = CHECKED.clone(link_kwargs={"input_layout": "c"})
     f = pytensor.function([x, y], [pt.exp(x.T) * y.T, (x.T * y.T).sum()], mode=mode)
     fgraph = f.maker.fgraph
-    (node,) = [n for n in fgraph.apply_nodes if isinstance(n.op, FusedElemwise)]
+    inlined = graph_layouts(fgraph.inputs, fgraph.outputs, [C(2), C(2)], inlined=True)
+    # (it is in a unit, with the transposes it reads)
+    (unit,) = [n for n in fgraph.apply_nodes if n.op.name == "unit"]
+    (node,) = [n for n in unit.op.fgraph.apply_nodes if isinstance(n.op, FusedElemwise)]
     assert fused_supported(node.op, node)
-    ins = [C(2), C(2)]
-    inlined = graph_layouts(fgraph.inputs, fgraph.outputs, ins, inlined=True)
-    alone = graph_layouts(fgraph.inputs, fgraph.outputs, ins)
-    assert [inlined[v] for v in node.outputs] == [alone[v] for v in node.outputs]
+    inner = graph_layouts(
+        unit.op.fgraph.inputs,
+        unit.op.fgraph.outputs,
+        [inlined[v] for v in unit.inputs],
+        inlined=True,
+    )
+    loop = node_outputs(node, [inner[v] for v in node.inputs])
+    assert [inner[v] for v in node.outputs] == [o.layout for o in loop]
 
 
 def test_declared_outputs():

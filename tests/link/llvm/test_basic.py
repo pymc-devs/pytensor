@@ -114,9 +114,9 @@ def test_compiled_ofg_calls_kernels():
     )
     out = inner(A, v)
     f = compare([A, v], out, [rng.random((4, 3)), rng.random(3)])
-    steps = info(f)["steps"]
-    # Dot can't be generated yet, so the unit runs its nodes as separate steps
-    assert any("Dot" in s for s in steps)
+    # Dot is generated: the unit is one step, which calls no kernel
+    (step,) = info(f)["steps"]
+    assert step.startswith("unit") and not info(f)["stats"].n_rust_kernels
 
 
 def test_ir_of_the_generated_code():
@@ -203,27 +203,35 @@ def test_units_respect_inplace_orderings():
 
 
 def test_units_declare_their_views():
-    # a unit holding `a.T` returns a view of `a`: what reads it still runs before the
-    # node that overwrites `a`
+    # `a.T` returns a view of `a`, and the unit holding the product reads it: that unit
+    # still runs before the node that overwrites `a`
     x = pt.tensor("x", shape=(200, 3))
     v = pt.vector("v", shape=(200,))
     a = pt.sort(x, axis=0)
     out = a.T @ v
-    read = out.owner.inputs[0].owner  # the Matmul (under a Squeeze)
     destroy = Elemwise(ps.exp, inplace_pattern={0: 0})(a).owner
     fgraph = FunctionGraph([x, v], [out, destroy.out], clone=False)
     fgraph.attach_feature(DestroyHandler())
     GroupIntoUnits().apply(fgraph)
-    assert any(isinstance(n.op, OpFromGraph) for n in fgraph.apply_nodes)
-    assert read in fgraph.orderings()[destroy]
+    # (each in a unit with what is around it; what overwrites `a` declares it)
+    (read,) = [
+        n
+        for n in fgraph.apply_nodes
+        if isinstance(n.op, OpFromGraph)
+        and any("Matmul" in str(m.op) for m in n.op.fgraph.apply_nodes)
+    ]
+    (write,) = [n for n in fgraph.apply_nodes if n.op.destroy_map]
+    assert read in fgraph.orderings()[write]
 
 
 def test_units_include_copies():
     x = pt.tensor("x", shape=(4, 5))
+    # the copy, and the sum of 15 elements before it, are light: one unit; the sum of
+    # 20 elements is heavy, a module of its own
     out = [deep_copy_op(x[1:].sum(axis=0)), x.sum(axis=1)]
     f = compare([x], out, [rng.random((4, 5))])
     s = info(f)["stats"]
-    assert (s.n_units, s.n_modules, s.n_rust_kernels) == (1, 1, 0)
+    assert (s.n_units, s.n_modules, s.n_rust_kernels) == (1, 2, 0)
 
 
 def test_nested_ofg_kinds():

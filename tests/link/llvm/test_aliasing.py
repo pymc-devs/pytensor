@@ -184,7 +184,7 @@ def test_an_output_may_alias_several_inputs():
     # own function compilation doesn't accept such an op yet, so the program is built
     # from the graph directly.
     from pytensor.graph.fg import FunctionGraph
-    from pytensor.link.llvm.program import Options, build_program
+    from pytensor.link.llvm.program import Options, build_program, compile_program
 
     program, _ = build_program(
         FunctionGraph([flag, x, y], [pick(flag, x, y)], clone=False),
@@ -194,17 +194,19 @@ def test_an_output_may_alias_several_inputs():
         (r,) = program(np.int8(on), xv, yv)
         np.testing.assert_array_equal(r, want)
         assert not np.shares_memory(r, want)
-    # of temporaries, read after both of them were last used otherwise
+    # of temporaries, read after both of them were last used otherwise (built from the
+    # graph directly too: a view is copied into the compiled units that read it, and
+    # this is about the program's memory)
     picked = pick(flag, pt.exp(x), pt.cumsum(y))
-    # (PyTensor's DestroyHandler, which the inplace rewrites bring, doesn't take an
-    # output that views several inputs)
-    mode = STRICT.excluding("inplace")
-    g = pytensor.function([flag, x, y], [picked * 2, picked[::-1] + 1], mode=mode)
+    program, _, _ = compile_program(
+        FunctionGraph([flag, x, y], [picked * 2, picked[::-1] + 1], clone=False),
+        Options(numba_fallback=False),
+    )
     for on, want in [(1, np.exp(xv)), (0, np.cumsum(yv))]:
-        r1, r2 = g(on, xv, yv)
+        r1, r2 = program(np.int8(on), xv, yv)
         np.testing.assert_allclose(r1, want * 2)
         np.testing.assert_allclose(r2, want[::-1] + 1)
-    dump = g.maker.linker.program.dump()
+    dump = program.dump()
     # Pick's result may be in the memory of either of its arguments
     assert re.search(r"allocated +\S+ +%\d+, %\d+$", dump, re.M), dump
     assert dump.count("Pick") == 1

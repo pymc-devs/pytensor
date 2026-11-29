@@ -240,7 +240,9 @@ def test_constants_keep_their_memory_order():
     m, t = rng.normal(size=(6, 5)), rng.normal(size=(2, 3, 4)).transpose(2, 0, 1)
     a, b, v, x = pt.constant(m), pt.constant(m.T), pt.vector("v"), pt.matrix("x")
     c = pt.constant(t)
-    outs = [a @ v[:5], b @ v, b * x, b[1:, ::2] * x[0, 0], c * x[0, 0], b]
+    # (`a` and `b` outputs too, so that they are constants of the program, not only of
+    # the units reading them)
+    outs = [a @ v[:5], b @ v, b * x, b[1:, ::2] * x[0, 0], c * x[0, 0], a, b]
     f = compare([v, x], outs, [rng.normal(size=6), rng.normal(size=(5, 6))])
     dump = f.maker.linker.program.dump()
     layouts = dict(re.findall(r"(\[\d+, \d+\]) +constant +(.+?)$", dump, re.M))
@@ -666,7 +668,7 @@ def test_fused_elemwise_indexed_writes():
         np.array([0, 3, 3, -1, 9]),
     ]
     f = compare([x, m, t, y, idx], outs, values)
-    assert any(s.startswith("FusedElemwise") for s in steps(f))
+    assert any("FusedElemwise" in s for s in steps(f))
 
 
 def test_fused_elemwise_index_groups_and_dtypes():
@@ -709,10 +711,17 @@ def test_fused_elemwise_index_groups_and_dtypes():
         rng.integers(-5, 5, 5).astype("int8"),
     ]
     inputs = [x, y, m, t, i, j, k, f32, b8]
+
+    def all_nodes(fgraph):
+        for node in fgraph.apply_nodes:
+            yield node
+            if getattr(node.op, "name", None) == "unit":
+                yield from all_nodes(node.op.fgraph)
+
     for out in outs:
         f = compare(inputs, out, values, rtol=1e-6)
         nodes = [
-            n for n in f.maker.fgraph.apply_nodes if isinstance(n.op, FusedElemwise)
+            n for n in all_nodes(f.maker.fgraph) if isinstance(n.op, FusedElemwise)
         ]
         assert nodes and all(fused_supported(n.op, n) for n in nodes)
 

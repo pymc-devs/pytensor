@@ -1,24 +1,42 @@
-"""Group small nodes into compiled units (for the LLVM backend).
+"""Split a graph into compiled units (for the LLVM backend).
 
-A late rewrite that wraps runs of small, statically shaped nodes in
-``OpFromGraph(execution=Execution.COMPILED)``: the backend generates each group as one
-function, so a chain of tiny Elemwise / CAReduce / DimShuffle / DeepCopy nodes doesn't become one
-kernel call (and one compiled function) per node.
+A late rewrite that wraps parts of the graph in
+``OpFromGraph(execution=Execution.COMPILED)``: the backend generates each one as one
+function, compiled in a module of its own (in parallel with the others).
 
-Groups are convex: no path leaves a group and comes back into it.
+Nodes are *heavy* or *light*. A light node does almost no work: it returns views of its
+inputs (DimShuffle, basic Subtensor, Reshape, ...), or all its inputs and outputs are
+tiny (scalars, 0-d arrays, shapes). Every other node is heavy, whatever its op.
+
+Each heavy node is the *root* of a unit, which also holds its *light cone*: the light
+nodes it depends on through light nodes only. A light node several units need is copied
+into each of them. Data then only leaves a unit through its root, so the units are
+convex (no path leaves a unit and comes back into it) without any check, and a profile
+has one entry per heavy node. A few light nodes are roots of units too: those whose
+value is needed where no unit can copy it (a graph output), those the graph's
+orderings constrain (they read what a node overwrites), and shared ones too big to
+copy.
+A unit whose nodes are all light is merged into a unit next to it, while that keeps at
+most one heavy node, a bounded size, and the graph of units acyclic.
+
+A unit declares the inputs its nodes overwrite in its `destroy_map`, where a node
+overwrites one directly: the backend lets that node overwrite it, as it would outside
+the unit. A unit of one node isn't wrapped, the node itself is what the backend
+compiles.
 
 ScalarType values only exist inside compiled units (they don't cross the backend's
-kernel ABI): nodes connected by scalars are always one unit, with whatever lies on a
-path between them. A scalar argument of the function enters as ``TensorFromScalar`` of
-it, which the backend passes as the 0-d array the argument arrives in; a scalar output
-leaves as ``ScalarFromTensor`` of a 0-d array, which the backend returns.
+kernel ABI). Scalar nodes are light, so they are copied into the units that read them.
+A scalar argument of the function enters as ``TensorFromScalar`` of it, which the
+backend passes as the 0-d array the argument arrives in; a scalar output leaves as
+``ScalarFromTensor`` of a 0-d array, which the backend returns.
 """
 
 from __future__ import annotations
 
+from math import prod
+
 from pytensor.compile import optdb
 from pytensor.compile.builders import Execution, OpFromGraph
-from pytensor.compile.ops import DeepCopyOp
 from pytensor.graph.basic import Constant
 from pytensor.graph.fg import Output
 from pytensor.graph.rewriting.basic import GraphRewriter
@@ -26,47 +44,12 @@ from pytensor.graph.traversal import toposort_with_orderings
 from pytensor.link.llvm.analysis.layout import AttachLayoutFeature
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import (
-    Alloc,
-    Join,
     ScalarFromTensor,
-    Split,
     TensorFromScalar,
     scalar_from_tensor,
     tensor_from_scalar,
 )
-from pytensor.tensor.elemwise import CAReduce, DimShuffle, Elemwise
-from pytensor.tensor.math import Sum
-from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
-from pytensor.tensor.subtensor import Subtensor
 from pytensor.tensor.type import TensorType
-
-
-GROUPABLE = (
-    DimShuffle,
-    Subtensor,
-    Alloc,
-    Split,
-)
-
-SMALL_GROUPABLE = (
-    Elemwise,
-    CAReduce,
-    DeepCopyOp,
-    Sum,
-    FusedElemwise,
-    Join,
-    Sum,
-)
-
-
-def _small(v, max_elems):
-    t = v.type
-    if not isinstance(t, TensorType) or any(s is None for s in t.shape):
-        return False
-    n = 1
-    for s in t.shape:
-        n *= s
-    return n <= max_elems
 
 
 def _scalar(v):
@@ -88,15 +71,49 @@ def unboxed_output(fgraph, v):
     )
 
 
+def _outside(fgraph, node):
+    """Is `node` part of the function's boundary, not of any unit: the boxing of a
+    scalar argument or the unboxing of a scalar output (the planner handles both)?"""
+    return _boxed_argument(node) or unboxed_output(fgraph, node.outputs[0])
+
+
+def weight(op) -> int:
+    """How much code a node of `op` makes: 1, and the nodes of its inner graph (a
+    Composite's scalar graph, a Scan's body, a Blockwise's core, ...)."""
+    inner = (
+        getattr(op, "fgraph", None)
+        or getattr(getattr(op, "scalar_op", None), "fgraph", None)
+        or getattr(getattr(op, "core_op", None), "fgraph", None)
+    )
+    if inner is None:
+        return 1
+    return 1 + sum(weight(n.op) for n in inner.apply_nodes)
+
+
+def _size(v) -> int | None:
+    """The number of elements of `v`, if its type says (1 for a scalar)."""
+    if isinstance(v.type, ScalarType):
+        return 1
+    if isinstance(v.type, TensorType) and None not in v.type.shape:
+        return prod(v.type.shape)
+    return None
+
+
+def _touches_scalars(fgraph, node):
+    """Does `node` read or make ScalarType values (which only exist inside units)?"""
+    return any(_scalar(i) for i in node.inputs) or any(
+        isinstance(o.type, ScalarType) for o in node.outputs
+    )
+
+
 def _unit_views(fgraph, group, inputs, outs):
     """The `view_map` of a unit of the nodes `group`: the outputs that may be views of
     an input, from the `view_map`s of its nodes. With it the destroy handler keeps
     ordering the readers of such an output before what overwrites the input.
 
-    A unit never overwrites its inputs (the planner gives the nodes in it copies to
-    overwrite) and its other outputs are new memory, so that is all it must declare.
-    Returns None when it can't: an output that may view several inputs, one of which
-    something overwrites."""
+    Its other outputs are new memory, or inputs it overwrites (`_unit_destroys`).
+    Returns None when it can't declare them: an output that may view several inputs,
+    one of which something overwrites."""
     pos = {v: k for k, v in enumerate(inputs)}
     views = {}  # inner variable -> positions of the inputs it may be a view of
     for n in group:
@@ -123,158 +140,236 @@ def _unit_views(fgraph, group, inputs, outs):
     return view_map
 
 
-def _touches_scalars(fgraph, node):
-    """Does `node` read or make ScalarType values (which only exist inside units)?
-    Not the boxing of a scalar argument, nor the unboxing of a scalar output."""
-    if _boxed_argument(node):
+def _unit_destroys(inputs, outs):
+    """The `destroy_map` of a unit: the inputs its nodes overwrite directly, by the
+    outputs those nodes overwrite them with."""
+    pos = {v: k for k, v in enumerate(inputs)}
+    destroy_map = {}
+    for j, o in enumerate(outs):
+        node = o.owner
+        for i in node.op.destroy_map.get(node.outputs.index(o), ()):
+            if node.inputs[i] in pos:
+                destroy_map[j] = [pos[node.inputs[i]]]
+    return destroy_map
+
+
+class Unit:
+    """A unit being formed: its `members` (in no order), and those it `owns`, the
+    nodes no other unit has a copy of (its root, and the roots merged into it). Only
+    the outputs of owned nodes leave a unit."""
+
+    def __init__(self, root, cone):
+        self.members = {root, *cone}
+        self.owns = {root}
+
+    def heavy(self, heavy) -> int:
+        return sum(1 for n in self.owns if n in heavy)
+
+    def weight(self) -> int:
+        return sum(weight(n.op) for n in self.members)
+
+    def shares_memory(self) -> bool:
+        """Would two of its outputs (those of the nodes it owns) be in the same memory,
+        made inside it (a value and a view of it)? A `view_map` can't say that, so no
+        unit may be made so."""
+        seen = set()
+        for n in self.owns:
+            for o in n.outputs:
+                root = o
+                while root.owner in self.members:
+                    node = root.owner
+                    viewed = node.op.view_map.get(node.outputs.index(root), ())
+                    if len(viewed) != 1:
+                        break
+                    root = node.inputs[viewed[0]]
+                if root.owner in self.members:
+                    if root in seen:
+                        return True
+                    seen.add(root)
         return False
-    return any(_scalar(i) for i in node.inputs) or any(
-        isinstance(o.type, ScalarType) and not unboxed_output(fgraph, o)
-        for o in node.outputs
-    )
-
-
-def _has_scalars(fgraph, group):
-    return any(_touches_scalars(fgraph, n) for n in group)
 
 
 class GroupIntoUnits(GraphRewriter):
-    def __init__(self, max_elems=128):
+    """See the module. `tiny`: the most elements the inputs and outputs of a light node
+    that isn't a view may have; `max_copy`: the largest light cone (by `weight`) copied
+    into several units; `max_weight`: the largest unit a merge may make."""
+
+    def __init__(self, tiny=16, max_copy=32, max_weight=512):
         super().__init__()
-        self.max_elems = max_elems
+        self.tiny = tiny
+        self.max_copy = max_copy
+        self.max_weight = max_weight
 
-    def eligible(self, node):
-        if isinstance(node.op, GROUPABLE):
+    def light(self, node) -> bool:
+        """Does `node` do almost no work? It overwrites nothing, and it only returns
+        views of its inputs, or all its inputs and outputs are tiny and it has no inner
+        graph it could run any number of times (a Scan's)."""
+        op = node.op
+        if op.destroy_map:
+            return False
+        if all(k in op.view_map for k in range(len(node.outputs))):
             return True
-        return isinstance(node.op, SMALL_GROUPABLE) and all(
-            _small(v, self.max_elems) for v in (*node.inputs, *node.outputs)
-        )
+        if hasattr(op, "fgraph"):
+            return False
+        sizes = [_size(v) for v in (*node.inputs, *node.outputs)]
+        return all(s is not None and s <= self.tiny for s in sizes)
 
-    @staticmethod
-    def scalar_clusters(fgraph, order, before, after):
-        """Sets of nodes that must be one unit: those connected by ScalarType values,
-        with what lies on a path between them (so that the unit is convex).
-
-        `order`: the nodes in topological order; `before`/`after`: node -> the nodes it
-        depends on / that depend on it (data and orderings)."""
-        parent = {}
-
-        def find(n):
-            while parent.get(n, n) is not n:
-                n = parent[n]
-            return n
-
-        def union(a, b):
-            parent.setdefault(a, a)
-            parent.setdefault(b, b)
-            ra, rb = find(a), find(b)
-            if ra is not rb:
-                parent[ra] = rb
-
-        for node in order:
-            for i in node.inputs:
-                if _scalar(i) and i.owner is not None:
-                    union(node, i.owner)
-        clusters = {}
-        for n in parent:
-            clusters.setdefault(find(n), set()).add(n)
-        clusters = list(clusters.values())
-
-        def reach(start, edges):
-            seen, stack = set(start), list(start)
-            while stack:
-                for m in edges[stack.pop()]:
-                    if m not in seen:
-                        seen.add(m)
-                        stack.append(m)
-            return seen
-
-        # convex closure; clusters that come to overlap are merged
-        done = []
-        while clusters:
-            c = clusters.pop()
-            closed = reach(c, after) & reach(c, before)
-            merged = [o for o in clusters + done if o & closed]
-            if merged:
-                for o in merged:
-                    (clusters if o in clusters else done).remove(o)
-                clusters.append(closed.union(*merged))
-            else:
-                done.append(closed)
-        return done
-
-    def groups(self, fgraph):
-        """Convex groups of nodes, in topological order: the scalar clusters, each
-        whole, and runs of eligible nodes joining them or each other.
-
-        Convex with respect to the data edges and to the orderings the graph's features
-        impose (e.g. an inplace node must run after the other readers of its input): a
-        node that is ordered after a group member counts as depending on it.
-        """
+    def units(self, fgraph) -> list[Unit]:
+        """The units of the graph (see the module), in topological order of their
+        roots."""
         orderings = fgraph.orderings()
-        order = list(toposort_with_orderings(fgraph.outputs, orderings=orderings))
-        before = {n: set() for n in order}
-        for n in order:
-            before[n].update(i.owner for i in n.inputs if i.owner is not None)
-            before[n].update(orderings.get(n, ()))
-        after = {n: set() for n in order}
-        for n, bs in before.items():
-            for m in bs:
-                after[m].add(n)
-
-        # the graph with each cluster as one item, in topological order
-        item_of = {n: (n,) for n in order}
-        for c in self.scalar_clusters(fgraph, order, before, after):
-            item = tuple(n for n in order if n in c)
-            for n in item:
-                item_of[n] = item
+        order = [
+            n
+            for n in toposort_with_orderings(fgraph.outputs, orderings=orderings)
+            if not _outside(fgraph, n)
+        ]
         pos = {n: k for k, n in enumerate(order)}
-        items = list(dict.fromkeys(item_of[n] for n in order))
-        deps = {it: {item_of[m] for n in it for m in before[n]} - {it} for it in items}
-        waiting = {it: len(d) for it, d in deps.items()}
-        users = {it: [] for it in items}
-        for it, d in deps.items():
-            for m in d:
-                users[m].append(it)
-        ready = sorted(
-            (it for it in items if not waiting[it]), key=lambda it: pos[it[0]]
+        ordered = set(orderings) | {m for ms in orderings.values() for m in ms}
+        light = {n for n in order if self.light(n)}
+        heavy = set(order) - light
+        clients = fgraph.clients
+
+        def readers(n):
+            return [c for o in n.outputs for c, _ in clients[o]]
+
+        # light nodes that must be roots: needed where no unit can copy them
+        roots = set(heavy)
+        for n in light:
+            if n in ordered or any(
+                isinstance(c.op, Output) or c not in pos for c in readers(n)
+            ):
+                roots.add(n)
+
+        def cone(root):
+            found, stack = set(), [root]
+            while stack:
+                for i in stack.pop().inputs:
+                    m = i.owner
+                    if m in pos and m in light and m not in roots and m not in found:
+                        found.add(m)
+                        stack.append(m)
+            return found
+
+        # shared light nodes too big to copy are roots too
+        while True:
+            cones = {r: cone(r) for r in roots}
+            copies: dict = {}
+            for c in cones.values():
+                for m in c:
+                    copies[m] = copies.get(m, 0) + 1
+            big = {
+                m
+                for m, k in copies.items()
+                if k > 1
+                and not any(isinstance(o.type, ScalarType) for o in m.outputs)
+                and weight(m.op) + sum(weight(a.op) for a in cone(m)) > self.max_copy
+            }
+            if not big:
+                break
+            roots |= big
+
+        unit_of = {}
+        units = []
+        for r in sorted(roots, key=pos.__getitem__):
+            u = Unit(r, cones[r])
+            unit_of[r] = u
+            units.append(u)
+        self._merge(units, unit_of, heavy, orderings)
+        return sorted(
+            {id(u): u for u in unit_of.values()}.values(),
+            key=lambda u: min(pos[n] for n in u.owns),
         )
-        ordered = []
-        while ready:
-            it = ready.pop(0)
-            ordered.append(it)
-            for u in users[it]:
-                waiting[u] -= 1
-                if not waiting[u]:
-                    ready.append(u)
-                    ready.sort(key=lambda it: pos[it[0]])
 
-        groups, current = [], []
-        in_group = set()  # items in the current group
-        tainted = set()  # items that depend on the current group through other items
-        for it in ordered:
-            cluster = len(it) > 1 or _touches_scalars(fgraph, it[0])
-            if cluster or self.eligible(it[0]):
-                if deps[it] & tainted:
-                    # would make the group non-convex: start a new one
-                    groups.append(current)
-                    current, in_group, tainted = [], set(), set()
-                current.extend(it)
-                in_group.add(it)
-            elif deps[it] & (in_group | tainted):
-                tainted.add(it)
-        groups.append(current)
+    def _merge(self, units, unit_of, heavy, orderings):
+        """Merge each unit whose nodes are all light into a unit next to it (that it
+        reads or that reads it), while that keeps at most one heavy node, `max_weight`,
+        and the graph of units acyclic. Units an ordering connects stay apart: a unit
+        runs its nodes in the order of their data, not of the orderings."""
 
-        # a group with scalars is a unit even on its own
-        return [g for g in groups if len(g) > 1 or _has_scalars(fgraph, g)]
+        def owner(n):
+            return unit_of.get(n)
+
+        def edges():
+            succ = {id(u): set() for u in units}
+            pred = {id(u): set() for u in units}
+            ordered_pairs = set()
+            for u in units:
+                for n in u.members:
+                    for i in n.inputs:
+                        v = owner(i.owner)
+                        if v is not None and v is not u:
+                            succ[id(v)].add(id(u))
+                            pred[id(u)].add(id(v))
+            for n, befores in orderings.items():
+                for m in befores:
+                    u, v = owner(m), owner(n)
+                    if u is not None and v is not None and u is not v:
+                        succ[id(u)].add(id(v))
+                        pred[id(v)].add(id(u))
+                        ordered_pairs.add(frozenset((id(u), id(v))))
+            return succ, pred, ordered_pairs
+
+        def reaches(succ, a, b):
+            """Is there a path from a to b, not through the direct edge a -> b?"""
+            stack = [s for s in succ[a] if s != b]
+            seen = set(stack)
+            while stack:
+                s = stack.pop()
+                if s == b:
+                    return True
+                for t in succ[s] - seen:
+                    seen.add(t)
+                    stack.append(t)
+            return False
+
+        by_id = {id(u): u for u in units}
+        changed = True
+        while changed:
+            changed = False
+            succ, pred, ordered_pairs = edges()
+            for u in sorted(units, key=Unit.weight):
+                if u.heavy(heavy):
+                    continue
+                for vid in sorted(
+                    succ[id(u)] | pred[id(u)], key=lambda v: by_id[v].weight()
+                ):
+                    v = by_id[vid]
+                    if (
+                        frozenset((id(u), vid)) in ordered_pairs
+                        or v.heavy(heavy) > 1
+                        or u.weight() + v.weight() > self.max_weight
+                        or reaches(succ, id(u), vid)
+                        or reaches(succ, vid, id(u))
+                    ):
+                        continue
+                    merged = Unit.__new__(Unit)
+                    merged.members = v.members | u.members
+                    merged.owns = v.owns | u.owns
+                    if merged.shares_memory():
+                        continue
+                    v.members, v.owns = merged.members, merged.owns
+                    for n in u.owns:
+                        unit_of[n] = v
+                    units.remove(u)
+                    del by_id[id(u)]
+                    changed = True
+                    break
+                if changed:
+                    break
 
     def apply(self, fgraph):
         self.box_scalar_arguments(fgraph)
         self.box_scalar_outputs(fgraph)
         clients = fgraph.clients
-        for group in self.groups(fgraph):
-            members = set(group)
-            graph_outputs = set(fgraph.outputs)
+        graph_outputs = set(fgraph.outputs)
+        order = fgraph.toposort()
+        for unit in self.units(fgraph):
+            members = unit.members
+            if len(members) == 1:
+                (node,) = members
+                if not _touches_scalars(fgraph, node):
+                    continue  # the node itself is what the backend compiles
+            group = [n for n in order if n in members]
             produced = {o for n in group for o in n.outputs}
             inputs = []
             for n in group:
@@ -288,14 +383,19 @@ class GroupIntoUnits(GraphRewriter):
             outs = [
                 o
                 for n in group
+                if n in unit.owns
                 for o in n.outputs
                 if o in graph_outputs or any(c not in members for c, _ in clients[o])
             ]
             if not outs:
                 continue
+            if any(isinstance(o.type, ScalarType) for o in (*inputs, *outs)):
+                raise NotImplementedError(
+                    "LLVM backend: a scalar would cross the boundary of a compiled unit"
+                )
             view_map = _unit_views(fgraph, group, inputs, outs)
             if view_map is None:
-                if _has_scalars(fgraph, group):
+                if any(_touches_scalars(fgraph, n) for n in group):
                     raise NotImplementedError(
                         "LLVM backend: a unit output may view several inputs that "
                         "are overwritten"
@@ -308,6 +408,7 @@ class GroupIntoUnits(GraphRewriter):
                 execution=Execution.COMPILED,
                 name="unit",
                 view_map=view_map,
+                destroy_map=_unit_destroys(inputs, outs),
             )
             new = op(*inputs, return_list=True)
             fgraph.replace_all(list(zip(outs, new, strict=True)), reason="llvm_units")

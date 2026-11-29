@@ -1,5 +1,7 @@
 """Scan on LLVM: a generated loop (its body inlined, kernels called for the rest)."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -19,6 +21,14 @@ rng = np.random.default_rng(5)
 
 def scan(*args, **kwargs):
     return pytensor.scan(*args, return_updates=False, **kwargs)
+
+
+def all_nodes(fgraph):
+    """The nodes of `fgraph`, and of the compiled units in it."""
+    for node in fgraph.apply_nodes:
+        yield node
+        if getattr(node.op, "name", None) == "unit":
+            yield from all_nodes(node.op.fgraph)
 
 
 def scan_steps(f):
@@ -80,7 +90,10 @@ def test_loop_without_scratch_memory_calls_no_runtime_functions():
     )
     f = pytensor.function([x0, rho, eps], xs, mode=GEN)
     ir = f.maker.linker.ir()
-    kernel = ir[ir.index("; ===== Scan") :].split("; =====")[1].split("define")[1]
+    # (the function with the loop, in the module of the unit holding the Scan)
+    start = re.search(r"^; =====.*Scan", ir, re.M).start()
+    module = ir[start:].split("; =====")[1]
+    (kernel,) = [f for f in module.split("define")[1:] if "\nfold:" in f][:1]
     loop = kernel.split("\nfold:")[1].split("\nfold.exit:")[0]
     assert "@ptl_rt_scratch" not in loop
 
@@ -270,7 +283,8 @@ def test_untraced_state_of_dynamic_shape():
     (f,) = compare([x0, seq], xs[-1], [rng.normal(size=4), rng.normal(size=(6, 4))])
     from pytensor.scan.op import Scan
 
-    (node,) = [n for n in f.maker.fgraph.toposort() if isinstance(n.op, Scan)]
+    # (in a unit with the views around it)
+    (node,) = [n for n in all_nodes(f.maker.fgraph) if isinstance(n.op, Scan)]
     assert node.op.info.n_untraced_sit_sot == 1
 
 

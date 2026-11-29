@@ -49,7 +49,8 @@ def test_numba_ops_mixed_with_rust_kernels():
         pt.linalg.det(x[:4, :4]),
     ]
     f = pytensor.function([x, s], outs, mode=LLVM)
-    assert len(numba_steps(f)) >= 3
+    # (in units with the views they read)
+    assert len(f.maker.linker.stats.numba) >= 3
     v = rng.normal(size=(4, 5))
     sv = np.array([1, 0, 3, 2, 1])
     res = f(v, sv)
@@ -223,7 +224,7 @@ def test_numba_object_mode_from_the_cache(tmp_path):
         x, v = pt.matrix("x", shape=(3, 2)), pt.vector("v", shape=(4,))
         mode = get_mode("LLVM").excluding("bool_idx_to_nonzero")
         f = pytensor.function([x, v], pt.set_subtensor(x[mask], v) * 2, mode=mode)
-        assert any("numba:" in d for d in f.maker.linker.program.steps)
+        assert f.maker.linker.stats.numba
         print(f(np.zeros((3, 2)), np.arange(1.0, 5.0)).tolist())
         """
     )
