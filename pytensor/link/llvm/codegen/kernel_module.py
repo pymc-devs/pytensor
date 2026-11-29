@@ -47,8 +47,7 @@ class CodegenOptions:
 #: Plans an inner graph (a Scan's body, a Blockwise's core, a unit) for the layouts of
 #: its inputs: `Planner.graph`.
 type PlanGraph = Callable[
-    [Sequence[Variable], Sequence[Variable], Sequence[Layout | None], frozenset[int]],
-    PlannedGraph,
+    [Sequence[Variable], Sequence[Variable], Sequence[Layout | None]], PlannedGraph
 ]
 
 

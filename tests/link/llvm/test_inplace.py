@@ -315,24 +315,18 @@ def test_a_numba_kernel_overwrites_only_what_is_safe():
     np.testing.assert_allclose(f(X), 2 * (X + 1) + 6 * X)
     np.testing.assert_allclose(f(X), 2 * (X + 1) + 6 * X)
 
-    # a graph nobody validated: the kernel overwrites a copy
-    program, stats = build_program(
-        FunctionGraph([x], [Twice()(x)], clone=False), Options()
-    )
-    xv = X.copy()
-    np.testing.assert_allclose(program(xv)[0], 2 * X)
-    np.testing.assert_array_equal(xv, X)
 
-
-def test_a_numba_kernel_inside_generated_code_overwrites_a_copy():
-    # inside a compiled unit nothing grants it the unit's input
+def test_a_numba_kernel_inside_generated_code_overwrites_what_the_unit_declares():
+    # the unit says it overwrites its input, so the kernel inside it may
     v = pt.matrix("v")
-    unit = OpFromGraph([v], [Twice()(v)], execution=Execution.ONE_MODULE)
+    unit = OpFromGraph(
+        [v], [Twice()(v)], execution=Execution.ONE_MODULE, destroy_map={0: [0]}
+    )
     x = pt.matrix("x")
-    f, stats = compiled([x], unit(x))
+    f, stats = validated([x], [unit(x + 1) + x])
     assert len(stats.numba) == 1
     xv = X.copy()
-    np.testing.assert_allclose(f(xv), 2 * X)
+    np.testing.assert_allclose(f(xv), 2 * (X + 1) + X)
     np.testing.assert_array_equal(xv, X)
 
 

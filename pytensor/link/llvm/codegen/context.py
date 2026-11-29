@@ -134,7 +134,6 @@ class Codegen:
         outputs: Sequence[Variable],
         in_layouts: Sequence[Layout | None],
         name: str = "graph",
-        writable: frozenset[int] = frozenset(),
     ) -> GraphFunction:
         """Prepare an inner graph (a Scan's loop body, a Blockwise's core, ...) to be
         run from the function being generated. Run it with
@@ -146,15 +145,14 @@ class Codegen:
 
         This emits code for the graph's constants at the current point, so call it
         before a loop that runs the graph, not inside the loop. `name` is used to name
-        the LLVM functions of its nodes. `writable`: the positions of the inputs the
-        graph may overwrite (see `Planner.graph`).
+        the LLVM functions of its nodes.
 
         Raises NotImplementedError if inner graphs can't be run here (no `plan_graph`)."""
         from pytensor.link.llvm.codegen.graph import GraphFunction
 
         if self.unit.plan_graph is None:
             raise NotImplementedError("inner graphs here")
-        body = self.unit.plan_graph(inputs, outputs, in_layouts, writable)
+        body = self.unit.plan_graph(inputs, outputs, in_layouts)
         return GraphFunction.bind(self, body, f"{self.name}_{name}")
 
     def temp_memory(self, nbytes: ir.Value, escapes: bool = False) -> ir.Value:

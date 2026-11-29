@@ -13,7 +13,6 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from pytensor.graph.basic import Apply
-from pytensor.graph.features import op_view_parents
 from pytensor.link.llvm.layout import Layout, new_memory_layout
 from pytensor.link.llvm.types import (
     NoneRepr,
@@ -167,10 +166,10 @@ def can_update_in_place(node: Apply, output: int, input: int) -> bool:
 
 
 def view_inputs(node: Apply, output: int) -> tuple[int, ...]:
-    """Return the positions of the inputs output `output` of `node` may be a view of
-    (the op's `view_map`)."""
-    parents = op_view_parents(node.op, node)[output]
-    return tuple(k for k, var in enumerate(node.inputs) if var in parents)
+    """Return the positions of the inputs output `output` of `node` may be a view of:
+    what the op's `view_map` says, nothing else (an OpFromGraph that hands an input on
+    without declaring it copies it)."""
+    return tuple(node.op.view_map.get(output, ()))
 
 
 def destroyed_inputs(node: Apply, output: int) -> tuple[int, ...]:

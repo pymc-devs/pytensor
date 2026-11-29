@@ -131,17 +131,54 @@ def _unit_views(fgraph, group, inputs, outs):
     return view_map
 
 
-def _unit_destroys(inputs, outs):
-    """The `destroy_map` of a unit: the inputs its nodes overwrite directly, by the
-    outputs those nodes overwrite them with."""
+def _destroyed_inputs(group, inputs):
+    """The inputs of a unit of the nodes `group` that its nodes overwrite: {the output
+    of the node that overwrites it: the input}. A node overwriting a view made inside
+    the unit overwrites the input it is a view of. None if that isn't one input (a
+    view of several), which a `destroy_map` can't say."""
+    members = set(group)
+    destroyed = {}
+    for n in group:
+        for k, srcs in n.op.destroy_map.items():
+            for s in srcs:
+                var = n.inputs[s]
+                while var.owner in members:
+                    node = var.owner
+                    viewed = node.op.view_map.get(node.outputs.index(var))
+                    if not viewed:
+                        break  # new memory of the unit's own
+                    if len(viewed) != 1:
+                        return None
+                    var = node.inputs[viewed[0]]
+                if var in inputs:
+                    destroyed[n.outputs[k]] = var
+    return destroyed
+
+
+def _holder(o, outs, members):
+    """The output of a unit among `outs` that holds the memory inner variable `o` is
+    written to: `o` itself, or an output that is only a view of it. None if there
+    is none."""
+    for out in outs:
+        var = out
+        while True:
+            if var is o:
+                return out
+            node = var.owner
+            if node not in members:
+                break
+            viewed = node.op.view_map.get(node.outputs.index(var))
+            if not viewed or len(viewed) != 1:
+                break
+            var = node.inputs[viewed[0]]
+    return None
+
+
+def _unit_destroys(inputs, outs, destroyed):
+    """The `destroy_map` of a unit: each input its nodes overwrite (`destroyed`), by the
+    output holding the memory overwritten."""
     pos = {v: k for k, v in enumerate(inputs)}
-    destroy_map = {}
-    for j, o in enumerate(outs):
-        node = o.owner
-        for i in node.op.destroy_map.get(node.outputs.index(o), ()):
-            if node.inputs[i] in pos:
-                destroy_map[j] = [pos[node.inputs[i]]]
-    return destroy_map
+    return {outs.index(o): [pos[var]] for o, var in destroyed.items()}
 
 
 class Unit:
@@ -377,6 +414,18 @@ class GroupIntoUnits(GraphRewriter):
             ]
             if not outs:
                 continue
+            # what overwrites an input of the unit is an output of it, which says so
+            destroyed = _destroyed_inputs(group, inputs)
+            if destroyed is None:
+                continue
+            # by the output holding the memory, which is the overwriting output if
+            # nothing that leaves the unit views it
+            members = set(group)
+            destroyed = {
+                (h if (h := _holder(o, outs, members)) is not None else o): var
+                for o, var in destroyed.items()
+            }
+            outs += [o for o in destroyed if o not in outs]
             view_map = _unit_views(fgraph, group, inputs, outs)
             if view_map is None:
                 continue
@@ -387,10 +436,13 @@ class GroupIntoUnits(GraphRewriter):
                 execution=Execution.ONE_MODULE,
                 name="unit",
                 view_map=view_map,
-                destroy_map=_unit_destroys(inputs, outs),
+                destroy_map=_unit_destroys(inputs, outs, destroyed),
             )
             new = op(*inputs, return_list=True)
-            fgraph.replace_all(list(zip(outs, new, strict=True)), reason="llvm_units")
+            fgraph.replace_all(
+                [(o, n) for o, n in zip(outs, new, strict=True) if fgraph.clients[o]],
+                reason="llvm_units",
+            )
 
     @staticmethod
     def box_scalar_arguments(fgraph):

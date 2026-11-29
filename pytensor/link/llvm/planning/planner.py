@@ -4,7 +4,9 @@ The planner plans a graph: the program's (`Planner.program`), or an inner graph
 generated code runs (`Planner.graph`: a Scan's loop body, a Blockwise's core, an
 OpFromGraph's graph). For each node, in order, it decides
 
-* which of the inputs its op destroys it may overwrite (by liveness, see `_Liveness`);
+* the inputs it may overwrite: those its op destroys (`destroy_map`). PyTensor's
+  DestroyHandler validated that (nothing reads them after the node, in the graph's
+  order, and they aren't the caller's arrays), so the planner doesn't check it again;
 * the signature of its function, and with it the layouts of its outputs: what the code
   running it declares for its inputs' layouts (`registry.declare`: its emitter, or an
   existing implementation codegen calls instead). An OpFromGraph's emitter declares
@@ -115,10 +117,8 @@ class Planner:
     def program(self, fgraph) -> PlannedGraph:
         """Plan the program's graph `fgraph`, compiling each node in a module of its own.
 
-        The inputs' layouts are what the `input_layout` option says. They are the
-        caller's arrays: nothing overwrites them, but those a node of the graph destroys
-        (the caller allowed it: `In(x, mutable=True)`, and the graph's DestroyHandler
-        validated it). A scalar input arrives as a 0-d array
+        The inputs' layouts are what the `input_layout` option says. A scalar input
+        arrives as a 0-d array
         (scalars don't cross the kernel ABI): its value id in `PlannedGraph.in_ids` is
         that array's. A scalar output (`ScalarFromTensor` of a 0-d array, from the
         units rewrite) leaves as that array."""
@@ -153,27 +153,21 @@ class Planner:
             if v not in boxed and hasattr(v.type, "ndim") and not is_absent(v.type):
                 layouts[k] = Layout.c(v.type.ndim) if c else Layout.dynamic(v.type.ndim)
         outputs = [unboxed.get(var, var) for var in fgraph.outputs]
-        own = {
-            k
-            for v, k in zip(fgraph.inputs, in_ids, strict=True)
-            if hasattr(fgraph, "destroyers") and fgraph.destroyers(v)
-        }
         return self._plan(
-            nodes, scope, in_ids, outputs, layouts, own, Execution.MODULE_PER_NODE
+            nodes, scope, in_ids, outputs, layouts, Execution.MODULE_PER_NODE
         )
 
-    def graph(self, inputs, outputs, in_layouts, writable=frozenset()) -> PlannedGraph:
-        """Plan a graph that runs inside generated code, all in that code's module.
+    def graph(self, inputs, outputs, in_layouts) -> PlannedGraph:
+        """Plan a graph that runs inside generated code, all in that code's module, in
+        the order of its data.
 
         The graph goes from the variables `inputs` to the variables `outputs`.
         `in_layouts` gives the layout of each input (None for inputs that aren't
-        tensors). Inputs that are constants stay constants of the graph. `writable`:
-        the positions of the inputs it may overwrite (an OpFromGraph's, which its
-        `destroy_map` declares, where the code around it lets it).
+        tensors). Inputs that are constants stay constants of the graph.
 
         The result is cached: the same graph with the same input layouts is planned
         only once (the same OpFromGraph used twice is planned once)."""
-        key = (tuple(inputs), tuple(outputs), tuple(in_layouts), frozenset(writable))
+        key = (tuple(inputs), tuple(outputs), tuple(in_layouts))
         if key in self._graphs:
             return self._graphs[key]
         values = self.values
@@ -188,14 +182,12 @@ class Planner:
             for k, layout in zip(in_ids, in_layouts, strict=True)
             if layout is not None and k not in values.consts
         }
-        own = {in_ids[pos] for pos in writable}
         body = self._plan(
             io_toposort(inputs, outputs),
             scope,
             in_ids,
             outputs,
             layouts,
-            own,
             Execution.ONE_MODULE,
         )
         self._graphs[key] = body
@@ -203,14 +195,11 @@ class Planner:
 
     # ------------------------------------------------------------ a graph
 
-    def _plan(
-        self, nodes, scope, in_ids, outputs, layouts, own, execution
-    ) -> PlannedGraph:
+    def _plan(self, nodes, scope, in_ids, outputs, layouts, execution) -> PlannedGraph:
         """Plan the nodes `nodes` (in the order they run), whose values `scope` names
         (it is filled with their outputs'), into a graph from `in_ids` to the values
         of the variables `outputs`. `layouts` holds the inputs' layouts, and is filled
-        with every value's. `own`: the inputs whose memory is the graph's (it may
-        overwrite them)."""
+        with every value's."""
         values = self.values
         items = []
         for node in nodes:
@@ -219,14 +208,14 @@ class Planner:
             scope.update(zip(node.outputs, outs, strict=True))
             items.append((node, ins, outs))
         out_ids = [values.of(var, scope) for var in outputs]
-        liveness = _Liveness(items, out_ids, own)
         steps = []
-        for p, (node, ins, outs) in enumerate(items):
-            writable = liveness.writable(p, node, ins)
+        for node, ins, outs in items:
+            writable = frozenset(
+                i for ins_ in node.op.destroy_map.values() for i in ins_
+            )
             step = self._step(node, ins, outs, layouts, writable, execution)
             steps.append(step)
             _record(step, layouts)
-            liveness.made(step)
         constants = values.constants_of(steps, out_ids)
         memory = plan_memory(steps, in_ids, out_ids, constants.keys())
         return PlannedGraph(in_ids, out_ids, steps, constants, layouts, memory)
@@ -297,66 +286,6 @@ class Planner:
             declaration.kind,
             own_module,
         )
-
-
-# ------------------------------------------------------------------ in place
-
-
-class _Liveness:
-    """Which inputs the nodes of a graph may overwrite, decided as they are planned in
-    order (`writable`): an input its op destroys, whose memory is the graph's own (new
-    memory a node made, or an input the graph may overwrite), and that nothing needs
-    after the node: no value in that memory is read by a later node, read by the
-    node through another input, or an output of the graph. That is right in any
-    order of the nodes; `destroy_map` only lets an op overwrite, so a node the planner
-    doesn't let gets a copy."""
-
-    def __init__(self, items, out_ids, own):
-        self.outputs = set(out_ids)
-        self.own = set(own)
-        #: value -> the position of the last node reading it
-        self.last_read: dict = {}
-        for p, (_, ins, _) in enumerate(items):
-            for k in ins:
-                self.last_read[k] = p
-        #: value -> the values whose memory it may lie in (made by the graph, or its
-        #: inputs); a value made in new memory is its own
-        self.roots: dict[ValueId, frozenset[ValueId]] = {}
-        #: memory (a root) -> the values that may lie in it
-        self.members: dict[ValueId, set[ValueId]] = {}
-
-    def roots_of(self, k: ValueId) -> frozenset[ValueId]:
-        return self.roots.get(k, frozenset((k,)))
-
-    def writable(self, p, node, ins) -> frozenset:
-        """The inputs node number `p` may overwrite."""
-        writable = set()
-        for i in {i for ins_ in node.op.destroy_map.values() for i in ins_}:
-            roots = self.roots_of(ins[i])
-            if not roots <= self.own:
-                continue
-            sharing = set().union(*(self.members.get(r, {r}) for r in roots))
-            if any(v in self.outputs or self.last_read.get(v, -1) > p for v in sharing):
-                continue
-            if any(
-                self.roots_of(other) & roots for j, other in enumerate(ins) if j != i
-            ):
-                continue
-            writable.add(i)
-        return frozenset(writable)
-
-    def made(self, step: Step) -> None:
-        """Record the memory of what `step` makes."""
-        for k, output in zip(step.outputs, step.signature.outputs, strict=True):
-            aliased = [step.inputs[i] for i in output.aliased_inputs]
-            if aliased:
-                roots = frozenset().union(*(self.roots_of(a) for a in aliased))
-            else:
-                roots = frozenset((k,))
-                self.own.add(k)
-            self.roots[k] = roots
-            for r in roots:
-                self.members.setdefault(r, {r}).add(k)
 
 
 # ------------------------------------------------------------------ helpers

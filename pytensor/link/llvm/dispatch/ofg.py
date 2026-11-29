@@ -33,10 +33,7 @@ def _(op, node, input_layouts, writable, planner):
         raise NotImplementedError("an OpFromGraph's outputs are known by planning it")
     inner = op.fgraph
     body = planner.graph(
-        inner.inputs,
-        inner.outputs,
-        known_layouts(node, input_layouts),
-        frozenset(writable),
+        inner.inputs, inner.outputs, known_layouts(node, input_layouts)
     )
     outputs = []
     for k, var in zip(body.out_ids, node.outputs, strict=True):
@@ -56,11 +53,5 @@ llvm_declare.register(FinalizedOpFromGraph, llvm_declare.dispatch(object))
 @llvm_emit.register(OpFromGraph)
 def _(op, node, cg, inputs, outputs):
     layouts = [a.layout if isinstance(a, Array) else None for a in inputs]
-    # (the inputs its `destroy_map` declares, where the planner lets it overwrite them)
-    writable = frozenset(
-        k for k, a in enumerate(inputs) if isinstance(a, Array) and a.writable
-    )
-    graph = cg.graph_function(
-        op.fgraph.inputs, op.fgraph.outputs, layouts, "unit", writable
-    )
+    graph = cg.graph_function(op.fgraph.inputs, op.fgraph.outputs, layouts, "unit")
     graph.emit_call(cg, inputs, outputs)
