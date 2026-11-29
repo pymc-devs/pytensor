@@ -15,10 +15,10 @@ imports it.
 * `random`: random variables (draws from the call context's random state);
 * `scan`: Scan as a generated loop;
 * `blockwise`: Blockwise as a generated loop over the batch, running the core graph;
-* `fallback`: how a node runs, where its emitter doesn't support it (`implementation_of`).
+* `ofg`: OpFromGraph, which runs its inner graph, planned like any graph.
 
-An OpFromGraph has no emitter: the planner plans its inner graph, and that plan is how
-it runs (`planning.implementation.Graph`).
+A node no emitter supports calls an implementation that exists already
+(codegen/fallback.py).
 """
 
 from pytensor.link.llvm.dispatch import (
@@ -29,6 +29,7 @@ from pytensor.link.llvm.dispatch import (
     elemwise,
     extra,
     fused,
+    ofg,
     random,
     scalar,
     scan,

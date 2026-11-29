@@ -392,13 +392,11 @@ def test_kernels_choose_their_output_layouts():
     """Rust kernels are made for their inputs' layouts and choose their outputs':
     a sort follows its input's memory order, and so do faer's results of an input's
     shape (an inverse, a solve's x)."""
-    from pytensor.link.llvm.kernels.rust import rust_implementation
     from pytensor.link.llvm.planning.signature import Passing, node_outputs
 
     def declared(out, in_layouts):
         node = out.owner
-        implementation = rust_implementation(node, in_layouts)
-        (o,) = node_outputs(node, in_layouts, implementation=implementation)
+        (o,) = node_outputs(node, in_layouts)
         return o
 
     x = pt.dmatrix("x")

@@ -469,10 +469,10 @@ def _emit_steps(
             cg.unit,
             f"{name}_n{n}",
             step.node,
-            step.implementation,
             signature,
             scratch_outputs=frozenset(scratch),
             parallel=cg.parallel,
+            module=cg.unit.own_modules[step] if step.own_module else None,
         )
         args: list[ir.Value] = [ctx, config]
         for value_id, representation in zip(

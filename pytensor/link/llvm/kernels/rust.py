@@ -9,7 +9,7 @@ outputs (`made_for`), and chooses the layouts of its outputs then
 `llvm_layout` for generated code). Whether an output is provided or allocated is
 decided here (`fresh_modes`): an output that may be written into an input the node
 overwrites is passed in a slot, which the kernel fills with that input or new memory.
-`rust_kernel_declarations` reads both back.
+Generated code calls them for the nodes no emitter supports (codegen/fallback.py).
 """
 
 from __future__ import annotations
@@ -18,10 +18,6 @@ from functools import singledispatch
 from typing import Any
 
 import numpy as np
-
-from pytensor.link.llvm.codegen.call import Kernel
-from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.implementation import OutputDeclaration, RustKernel
 
 
 def runtime():
@@ -68,46 +64,6 @@ def rust_kernel(
     linker's option of that name. `slots`: the outputs passed in a slot whatever their
     shape (`fresh_modes`)."""
     return None
-
-
-def rust_implementation(
-    node, in_layouts, linalg_parallel=False, writable=frozenset()
-) -> RustKernel | None:
-    """The node's Rust kernel as its implementation (made for `in_layouts`), or None if
-    it has none. `writable`: the inputs the planner lets the node overwrite. An output
-    its op may write into one of them (`node_outputs`) is passed in a slot, which the
-    kernel fills with the input (it is called knowing that it may: `RustKernel.callee`)
-    or new memory."""
-    from pytensor.link.llvm.planning.signature import node_outputs
-
-    def made(slots: frozenset[int]) -> RustKernel | None:
-        k = rust_kernel(node.op, node, in_layouts, linalg_parallel, slots)
-        if k is None:
-            return None
-        return RustKernel(
-            Kernel(k.address, k.config, repr(k), k, uses_pool=k.uses_pool),
-            rust_kernel_declarations(k, node),
-        )
-
-    implementation = made(frozenset())
-    if implementation is None or not writable:
-        return implementation
-    outputs = node_outputs(node, in_layouts, writable, implementation)
-    slots = frozenset(k for k, output in enumerate(outputs) if output.aliased_inputs)
-    return made(slots) if slots else implementation
-
-
-def rust_kernel_declarations(kernel, node) -> tuple[OutputDeclaration, ...]:
-    """What `kernel` declares about the outputs of `node`: it chose their layouts when it
-    was made for its inputs' layouts, and whether it writes them into memory the caller
-    provides (else it allocates them)."""
-    declarations = []
-    for var, (mode, spec) in zip(node.outputs, kernel.outputs(), strict=True):
-        shape = tuple(None if s is None else int(s) for s in var.type.shape)
-        declarations.append(
-            OutputDeclaration(Layout.from_spec(spec, shape), mode == "provided")
-        )
-    return tuple(declarations)
 
 
 def _linalg_dtype(node, int_outputs=()):

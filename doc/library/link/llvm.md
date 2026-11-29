@@ -28,11 +28,11 @@ graph into units.
 * **graph, node, variable**: PyTensor's.
 * **planner** (`planning/planner.py`): decides how every node of a graph runs. It names
   values by **value ids** (`ValueId`), and turns each node into a **step** (`Step`: the
-  node, its **implementation** and the signature that follows from it). The result is a
-  **planned graph** (`PlannedGraph`, in `planning/plan.py`). An OpFromGraph's
-  implementation is its inner graph, planned the same way (`Graph`; a **unit**: an
-  OpFromGraph whose nodes are compiled in one module). A step of the program that
-  generates code is a module of its own (`OwnModule`).
+  node and the signature that follows from what the code running it declares,
+  `registry.declare`). The result is a **planned graph** (`PlannedGraph`, in
+  `planning/plan.py`). An OpFromGraph runs its inner graph, planned the same way (a
+  **unit**: an OpFromGraph whose nodes are compiled in one module). A step of the
+  program that generates code is compiled in a module of its own (`Step.own_module`).
 * **emitter**: the code generation of one op (`llvm_emit`), working with a `Codegen`
   (the builder and the parameters of the kernel being generated).
 * **node function**: the LLVM function generated for one node, inlined into kernels.
@@ -217,15 +217,15 @@ link table is the generated kernel's config. Everything generated into one modul
 (`codegen/kernel_module.py`: `KernelModule`, with the options and the link table its
 code shares) becomes one kernel. The modules of a program are compiled and linked
 together (`link`): then every table is fixed, and the entries of the modules a program
-calls (`OwnModule` steps) get their addresses; nothing is patched later.
+calls (the steps' own modules) get their addresses; nothing is patched later.
 
-Every node is planned the same way, wherever it is (`dispatch/fallback.py`): it is
+Every node is planned the same way, wherever it is (`registry.declare`): it is
 generated if its op has an emitter that supports the node (decided by `can_generate`,
 nothing is generated to find out), else it calls its Rust kernel, else its numba
 implementation, through the kernel ABI. Dot and BatchedDot are generated
 (`dispatch/dot.py`): the generated code calls faer for products large enough for it,
 deciding when the code is generated where the lengths are static, else at run time. An
-OpFromGraph runs its inner graph, planned for it (`Graph`), and is never inlined: a
+OpFromGraph runs its inner graph, planned for it (dispatch/ofg.py), and is never inlined: a
 rewrite does that where it is wanted. A unit (and a program) releases the buffers the
 kernels it calls allocate for values inside it when it returns (also on errors).
 
@@ -359,7 +359,7 @@ element is read before it is written), IncSubtensor, AdvancedIncSubtensor and Sc
 state buffers) do; an emitter that calls `allocate` instead produces new memory, which
 is always correct. A numba kernel does what PyTensor's numba implementation does, which
 overwrites destroyed inputs; where it may not, the node function passes it copies
-(`NumbaKernel.always_overwrites`, of the inputs that aren't writable).
+(codegen/fallback.py, of the inputs that aren't writable).
 
 An output that may be the input's memory is a returned output that may alias it, as a
 view: its buffer stays alive until the last reader of either (`planning/memory.py`).
@@ -664,9 +664,9 @@ How every node runs is decided by the `Planner` (`planning/planner.py`), the sam
 the program's graph (`Planner.program`) and for inner graphs (`Planner.graph`: a unit's,
 a Scan's loop body, a Blockwise's core, planned when what runs them asks): each node in
 order, given the layouts of its inputs, is generated code, or a call of its Rust or
-numba implementation (`dispatch/fallback.py`); an OpFromGraph is its planned inner
+numba implementation (codegen/fallback.py); an OpFromGraph runs its planned inner
 graph. Where a graph's nodes are compiled is the graph's property: the program compiles
-each node that generates code in a module of its own, which it calls (`OwnModule`),
+each node that generates code in a module of its own, which it calls (`Step.own_module`),
 every other graph all of its nodes in its module. ScalarType values go from step to step
 like any other value (node functions take them); only the function's own boundary, the
 kernel ABI, boxes them.

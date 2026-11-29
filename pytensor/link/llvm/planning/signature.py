@@ -15,7 +15,6 @@ from dataclasses import dataclass, replace
 from pytensor.graph.basic import Apply
 from pytensor.graph.features import op_view_parents
 from pytensor.link.llvm.layout import Layout, new_memory_layout
-from pytensor.link.llvm.planning.implementation import GENERATED, Implementation
 from pytensor.link.llvm.types import (
     NoneRepr,
     Representation,
@@ -47,6 +46,9 @@ class Output:
     #: Positions of the node inputs the result may be a view of: those the op's
     #: `view_map` lists, and an input it may overwrite where the planner allows it.
     aliased_inputs: tuple[int, ...] = ()
+    #: Does the code running the node allocate it itself, a runtime buffer (a kernel),
+    #: rather than through codegen (`OutputDeclaration.allocates`)?
+    allocates: bool = False
 
     @property
     def tensor(self) -> TensorRepr:
@@ -174,7 +176,7 @@ def view_inputs(node: Apply, output: int) -> tuple[int, ...]:
 def destroyed_inputs(node: Apply, output: int) -> tuple[int, ...]:
     """Return the position of the input output `output` of `node` may be written into
     (the first the op's `destroy_map` lists that `can_update_in_place`), or (). The
-    implementation decides whether it is (`Implementation.overwritable`)."""
+    code running the node decides whether it is."""
     for k in node.op.destroy_map.get(output, ()):
         if can_update_in_place(node, output, k):
             return (k,)
@@ -200,24 +202,30 @@ def node_outputs(
     node: Apply,
     input_layouts: Sequence[Layout | None] | None = None,
     writable: Collection[int] = frozenset(),
-    implementation: Implementation = GENERATED,
+    planner=None,
+    declaration=None,
 ) -> list[Output]:
-    """Return the `Output` of each output of `node`, run by `implementation`.
+    """Return the `Output` of each output of `node`, from what the code running it
+    declares (`registry.declare`; `planner`: the `Planner`, None outside planning).
 
-    * Its layout is what the implementation declares (for generated code, the op's
-      `llvm_layout`), or the default: C for new memory, nothing known for a view.
-    * It may alias the inputs its `view_map` lists (if the implementation returns
-      views), and the input it may overwrite: one that is `writable` (the planner lets
-      the node overwrite it, and the implementation does) and whose layout implies the
-      declared one, so that the layout is the same whether it is overwritten or not
-      (an op whose emitter writes in place declares `overwritten_layout`).
+    * Its layout is the declared one, or the default: C for new memory, nothing known
+      for a view.
+    * It may alias the inputs its `view_map` lists, and the input it may overwrite: one
+      that is `writable` (the planner lets the node overwrite it, and the code may) and
+      whose layout implies the declared one, so that the layout is the same whether it
+      is overwritten or not (an op whose emitter writes in place declares
+      `overwritten_layout`).
     * It is passed in a slot if it may alias an input, its size is only known at run
-      time, or the implementation can't write memory the caller provides; else in a
-      buffer the caller provides.
+      time, or the code allocates it itself; else in a buffer the caller provides.
 
-    `input_layouts`: the layout of each input (None where unknown)."""
+    `input_layouts`: the layout of each input (None where unknown). `declaration`:
+    what `registry.declare` gives for them, if the caller has it already."""
+    from pytensor.link.llvm.registry import declare
+
     input_layouts = known_layouts(node, input_layouts)
-    declared = implementation.outputs(node, input_layouts)
+    if declaration is None:
+        declaration = declare(node, input_layouts, frozenset(writable), planner)
+    declared = declaration.outputs
     outputs: list[Output] = []
     for position, (var, declaration) in enumerate(
         zip(node.outputs, declared, strict=True)
@@ -226,8 +234,8 @@ def node_outputs(
         if not isinstance(representation, TensorRepr):
             outputs.append(Output(representation))
             continue
-        viewed = view_inputs(node, position) if implementation.may_view else ()
-        destroyed = implementation.overwritable(node, position)
+        viewed = view_inputs(node, position)
+        destroyed = destroyed_inputs(node, position) if declaration.overwrites else ()
         layout = declaration.layout
         if layout is None:
             ndim = var.type.ndim
@@ -241,11 +249,13 @@ def node_outputs(
             and (overwritten := input_layouts[k]) is not None
             and overwritten.implies(layout, shape, itemsize)
         )
-        if aliased or not representation.static or not declaration.writes_provided:
+        if aliased or not representation.static or declaration.allocates:
             passing = Passing.CALLEE_SLOT
         else:
             passing = Passing.CALLER_BUFFER
-        outputs.append(Output(repr_of(var.type, layout), passing, aliased))
+        outputs.append(
+            Output(repr_of(var.type, layout), passing, aliased, declaration.allocates)
+        )
     return outputs
 
 
@@ -266,13 +276,14 @@ def node_signature(
     node: Apply,
     input_layouts: Sequence[Layout | None] | None = None,
     *,
-    implementation: Implementation = GENERATED,
+    planner=None,
+    declaration=None,
     folded: Mapping[int, float] | None = None,
     writable: Collection[int] = frozenset(),
     provided: Sequence[Layout | None] | None = None,
 ) -> Signature:
-    """Return the signature of the function of `node`, run by `implementation`: the
-    whole description of that function.
+    """Return the signature of the function of `node`: the whole description of that
+    function (`planner`, `declaration`: see `node_outputs`).
 
     * `input_layouts`: the layout of each input;
     * `folded`: {position: value} of the inputs that are constants compiled into the
@@ -297,7 +308,7 @@ def node_signature(
     writable = frozenset(writable)
     resolved: list[Output] = []
     for k, output in enumerate(
-        node_outputs(node, input_layouts, writable, implementation)
+        node_outputs(node, input_layouts, writable, planner, declaration)
     ):
         layout = None if provided is None else provided[k]
         if output.passing is Passing.CALLER_BUFFER and layout is not None:

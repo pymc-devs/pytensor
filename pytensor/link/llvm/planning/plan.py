@@ -15,7 +15,6 @@ from pytensor.tensor.type import TensorType
 
 
 if TYPE_CHECKING:
-    from pytensor.link.llvm.planning.implementation import Implementation
     from pytensor.link.llvm.planning.memory import Memory
 
 
@@ -24,7 +23,7 @@ if TYPE_CHECKING:
 ValueId = NewType("ValueId", int)
 
 
-@dataclass
+@dataclass(eq=False)
 class Step:
     """One thing a planned graph runs, in order, with everything decided about how."""
 
@@ -36,12 +35,15 @@ class Step:
     outputs: list[ValueId]
     #: the layouts of `inputs`
     in_layouts: list[Layout | None]
-    #: how the node runs: generated code, a kernel, a module of its own
-    implementation: Implementation
-    #: the signature of its function (`node_signature` for the implementation)
+    #: the signature of its function (`node_signature`)
     signature: Signature
     #: what it runs, for dumps and profiles
     description: str
+    #: what runs it (`registry.Declaration.kind`): "generated", "graph", "rust", "numba"
+    kind: str = "generated"
+    #: is its code compiled in a module of its own, which the graph's code calls? (a
+    #: node of the program that generates code)
+    own_module: bool = False
 
     @property
     def arguments(self) -> list[ValueId]:

@@ -35,7 +35,6 @@ from pytensor.link.llvm.codegen.types import (
     ptarray_type,
 )
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.implementation import OwnModule
 from pytensor.link.llvm.planning.signature import Output, Passing, Signature
 from pytensor.link.llvm.types import ScalarRepr, TensorRepr
 
@@ -242,7 +241,7 @@ def build_own_module(
     plan_graph: PlanGraph,
     exceptions: ExceptionTable,
 ) -> KernelModule:
-    """Build the module of a step the planner compiles on its own (`OwnModule`): its
+    """Build the module of a step the planner compiles on its own (`Step.own_module`): its
     node function, from the step's signature, exported as `NODE` and wrapped as a
     kernel.
 
@@ -252,19 +251,16 @@ def build_own_module(
     ScalarType inputs or outputs has none (they don't cross the kernel ABI). For example, an Elemwise of the program without a Rust kernel becomes a
     module `node_Elemwise` specialized for its inputs' layouts. Their error codes go
     into the program's `exceptions`."""
-    implementation = step.implementation
-    if not isinstance(implementation, OwnModule):
+    if not step.own_module:
         raise TypeError(f"{step.description} isn't compiled on its own")
     node = step.node
     unit = KernelModule.new(
         f"node_{type(node.op).__name__}", options, plan_graph, exceptions
     )
-    function = node_function(
-        unit, NODE, node, implementation.inner, step.signature, exported=True
-    )
+    function = node_function(unit, NODE, node, step.signature, exported=True)
     unit.signature = step.signature
-    unit.description = implementation.description
-    unit.module.label = "ptl:" + " ".join(implementation.description.split())[:160]
+    unit.description = step.description
+    unit.module.label = "ptl:" + " ".join(step.description.split())[:160]
     scalars = any(isinstance(r, ScalarRepr) for r in step.signature.inputs) or any(
         isinstance(o.representation, ScalarRepr) for o in step.signature.outputs
     )

@@ -1,5 +1,6 @@
 """The function of one node: unpacks its arguments into what its emitter gets
-(interface.py), and calls the emitter, or the kernel that implements the node."""
+(interface.py), and calls the emitter, or the existing implementation it calls
+instead (fallback.py), or the module of its own the node is compiled in."""
 
 from __future__ import annotations
 
@@ -22,18 +23,16 @@ from pytensor.link.llvm.codegen.interface import (
 from pytensor.link.llvm.codegen.num import constant, store
 from pytensor.link.llvm.codegen.types import ir, ir_type, memory_type
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.implementation import (
-    GENERATED,
-    Implementation,
-    OwnModule,
-)
 from pytensor.link.llvm.planning.signature import (
     Output,
     Passing,
     Signature,
+    destroyed_inputs,
     node_signature,
     skipped_inputs,
+    view_inputs,
 )
+from pytensor.link.llvm.registry import can_generate, llvm_emit
 from pytensor.link.llvm.types import (
     NoneRepr,
     ScalarRepr,
@@ -100,26 +99,26 @@ def node_function(
     unit: KernelModule,
     name: str,
     node: Apply,
-    implementation: Implementation,
     signature: Signature,
     scratch_outputs: Collection[int] = frozenset(),
     parallel: bool | None = None,
     exported: bool = False,
+    module: KernelModule | None = None,
 ) -> NodeFunction:
     """Build the LLVM function of `node` in `unit`, always inlined unless `exported`:
-    its parameters from `signature` (`node_signature` for `implementation`), its body
-    written by `implementation`.
+    its parameters from `signature` (`node_signature`), its body the node's code (its
+    emitter's, or a call of an existing implementation: `emit_node`).
 
     * `scratch_outputs`: positions of the outputs that are temporaries of the code
-      around it: they go into its scratch memory instead of runtime buffers, where the
-      implementation allocates through codegen (`NodeFunction.in_scratch`);
+      around it: they go into its scratch memory instead of runtime buffers, unless the
+      code allocates them itself (`NodeFunction.in_scratch`);
     * `parallel`: may its loops run in parallel? (None: as `unit`'s options say; the
       code around it passes False inside a parallel loop);
     * `exported`: the function is exported instead, for the code of other modules to
-      call (`kernel.build_own_module`), and not forced inline.
-
-    The function of a step compiled in a module of its own (`OwnModule`) calls that
-    module's exported node function with its own parameters.
+      call (`kernel.build_own_module`), and not forced inline;
+    * `module`: the module the node's code is compiled in, if it is one of its own:
+      the function calls that module's exported node function with its own
+      parameters.
     """
     function = unit.module.function(
         name,
@@ -133,36 +132,71 @@ def node_function(
     params = iter(function.params)
     ctx, config = next(params), next(params)
     cg = Codegen(b, ctx, config, unit, name=name, parallel=parallel)
-    if isinstance(implementation, OwnModule):
-        _call_own_module(cg, implementation, signature, list(params))
+    if module is not None:
+        _call_own_module(cg, module, signature, list(params))
         return NodeFunction(function, signature, unit.links)
     folded, writable = signature.folded_values, signature.writable
-    in_scratch = (
-        frozenset(scratch_outputs)
-        if implementation.allocates_through_codegen
-        else frozenset()
+    in_scratch = frozenset(
+        j for j in scratch_outputs if not signature.outputs[j].allocates
     )
     scopes = _AliasScopes(b, name, node, signature, folded, writable)
     inputs = _inputs(cg, node, signature, folded, writable, params, scopes)
     destinations = _destinations(cg, signature, in_scratch, params, scopes)
     # (the scratch memory taken inside is freed before the function returns)
     with cg.scratch_scope(function=True):
-        # copies of the inputs it overwrites that aren't writable
-        for position in sorted(implementation.always_overwrites - writable):
-            original = inputs[position]
-            if isinstance(original, Array):
-                mine = cg.temporary(original.scalar_type, original.shape)
-                mine.copy_from(cg, original)
-                inputs[position] = mine
-        implementation.emit(cg, node, signature, inputs, destinations)
+        emit_node(cg, node, signature, inputs, destinations)
     if not b.terminated:
         b.ret(0)
     return NodeFunction(function, signature, unit.links, in_scratch=in_scratch)
 
 
+def emit_node(
+    cg: Codegen,
+    node: Apply,
+    signature: Signature,
+    inputs: list[EmitterInput],
+    outputs: list[OutputDestination | None],
+) -> None:
+    """Generate `node`'s code: its emitter's, given output handles (interface.py), if
+    it supports the node, else a call of an existing implementation (fallback.py)."""
+    from pytensor.link.llvm.codegen import fallback
+    from pytensor.link.llvm.codegen.interface import ScalarOutput, TensorOutput
+
+    if not can_generate(node):
+        fallback.emit(cg, node, signature, inputs, outputs)
+        return
+    handles: list[TensorOutput | ScalarOutput | None] = []
+    for k, (destination, output) in enumerate(
+        zip(outputs, signature.outputs, strict=True)
+    ):
+        if destination is None:
+            handles.append(None)
+        elif isinstance(destination, ScalarDestination):
+            handles.append(ScalarOutput(destination))
+        else:
+            # (the inputs it may overwrite: those the signature lets it, with layouts
+            # that give the output its own)
+            aliased = output.aliased_inputs
+            destroyed = tuple(i for i in destroyed_inputs(node, k) if i in aliased)
+            handles.append(
+                TensorOutput(
+                    destination, output.tensor.layout, view_inputs(node, k), destroyed
+                )
+            )
+    llvm_emit(node.op, node, cg, inputs, handles)
+    if cg.b.terminated:
+        return
+    for k, destination in enumerate(outputs):
+        if destination is not None:
+            try:
+                destination.finish()
+            except ValueError as e:
+                raise ValueError(f"{node.op}: output {k}: {e}") from None
+
+
 def _call_own_module(
     cg: Codegen,
-    implementation: OwnModule,
+    module: KernelModule,
     signature: Signature,
     params: Sequence[ir.Value],
 ) -> None:
@@ -174,10 +208,9 @@ def _call_own_module(
     from pytensor.link.llvm.codegen.kernel_module import NODE
 
     b = cg.b
-    module = cg.unit.own_modules[implementation]
     if module.signature != signature:
         raise AssertionError(
-            f"{implementation.description}: its module was built for another signature"
+            f"{module.description}: its module was built for another signature"
         )
     index = cg.links.link_function(module, NODE)
     mark = b.rt_scratch_mark(cg.ctx)
@@ -197,12 +230,12 @@ def build_node_function(
     writable: Collection[int] = frozenset(),
     provided: Sequence[Layout | None] | None = None,
 ) -> NodeFunction:
-    """Build the function of `node`'s generated code (`GENERATED`) in `unit`, with the
-    signature `node_signature` gives for these arguments (see there)."""
+    """Build the function of `node` in `unit`, with the signature `node_signature`
+    gives for these arguments (see there)."""
     signature = node_signature(
         node, input_layouts, folded=folded, writable=writable, provided=provided
     )
-    return node_function(unit, name, node, GENERATED, signature)
+    return node_function(unit, name, node, signature)
 
 
 class _AliasScopes:

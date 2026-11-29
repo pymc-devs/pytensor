@@ -21,8 +21,7 @@ from pytensor.link.llvm.layout import Layout
 
 
 if TYPE_CHECKING:
-    from pytensor.link.llvm.planning.implementation import OwnModule
-    from pytensor.link.llvm.planning.plan import PlannedGraph
+    from pytensor.link.llvm.planning.plan import PlannedGraph, Step
     from pytensor.link.llvm.planning.signature import Signature
 
 
@@ -76,7 +75,7 @@ class KernelModule:
     exceptions: ExceptionTable = field(default_factory=ExceptionTable)
     #: the modules of the steps compiled on their own that its code calls, built
     #: before it (`kernel.build_own_module`)
-    own_modules: dict[OwnModule, KernelModule] = field(default_factory=dict)
+    own_modules: dict[Step, KernelModule] = field(default_factory=dict)
     #: of a step's own module: the signature of its exported node function (`NODE`),
     #: which the program calls with that function's parameters
     signature: Signature | None = None

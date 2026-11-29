@@ -3,12 +3,12 @@
 Rust and numba kernels have the kernel ABI. Generated code calls them all the same way
 (`call_kernel`): it packs the arguments into `PtArray`s (with the number of axes and
 the dtype of each), calls the kernel through its entry in the link table and reads back
-what the kernel wrote. A node run by such a kernel has a node function like any other,
-whose body is the call (`implementation.RustKernel`, `NumbaKernel`), so units, programs
-and generated loops can contain it.
+what the kernel wrote. A node no emitter supports has a node function like any other,
+whose body is the call (fallback.py), so units, programs and generated loops can
+contain it.
 
-Generated code of another module (`implementation.OwnModule`) is called directly
-instead, with the parameters of its node function (`LinkTable.link_function`).
+Generated code of another module (a step's own module) is called directly instead,
+with the parameters of its node function (`LinkTable.link_function`).
 
 The addresses (of a kernel or function, and of its config) aren't part of the IR: they
 are entries of the calling code's link table, which is its config.

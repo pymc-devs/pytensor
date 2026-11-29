@@ -41,14 +41,6 @@ from pytensor.link.llvm.codegen.kernel_module import (
     link,
 )
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.implementation import (
-    GENERATED,
-    Graph,
-    Implementation,
-    NumbaKernel,
-    OwnModule,
-    RustKernel,
-)
 from pytensor.link.llvm.planning.memory import Frame, plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, ValueId
 from pytensor.link.llvm.planning.planner import Planner
@@ -486,7 +478,7 @@ def _dump(
             if not output.is_absent
         ]
         facts = [
-            ("kind", _kind(step.implementation)),
+            ("kind", _kind(step)),
             ("reads", _id_list([ids[k] for k in step.arguments])),
             ("makes", _id_list(makes)),
             ("done", _id_list(sorted(done.get(i, [])))),
@@ -519,18 +511,14 @@ _STEPS_NOTE = (
 _WIDTH = 88
 
 
-def _kind(implementation: Implementation) -> str:
-    """For the dump: what kind of implementation runs a step. Generated code is an
-    LLVM module of its own, unless it is inlined into the code around it."""
-    if implementation is GENERATED or isinstance(implementation, Graph):
-        return "LLVM, inlined"
-    if isinstance(implementation, OwnModule):
+def _kind(step) -> str:
+    """For the dump: what runs a step. Generated code is an LLVM module of its own, or
+    inlined into the code around it."""
+    if step.own_module:
         return "LLVM module"
-    if isinstance(implementation, RustKernel):
-        return "Rust kernel"
-    if isinstance(implementation, NumbaKernel):
-        return "numba kernel"
-    return type(implementation).__name__
+    return {"rust": "Rust kernel", "numba": "numba kernel"}.get(
+        step.kind, "LLVM, inlined"
+    )
 
 
 def _id_list(numbers: list[int]) -> str:
@@ -693,11 +681,9 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
     t0 = time.perf_counter()
     exceptions = ExceptionTable()
     modules = {
-        step.implementation: build_own_module(
-            step, opts.codegen, planner.graph, exceptions
-        )
+        step: build_own_module(step, opts.codegen, planner.graph, exceptions)
         for step in steps
-        if isinstance(step.implementation, OwnModule)
+        if step.own_module
     }
     unit = KernelModule.new("program", opts.codegen, planner.graph, exceptions)
     unit.own_modules = modules

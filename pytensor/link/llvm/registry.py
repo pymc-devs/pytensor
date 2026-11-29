@@ -21,8 +21,10 @@ answers never depends on what else happens to be imported.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from functools import singledispatch
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.types import element_type, is_absent, repr_of
@@ -104,9 +106,78 @@ def can_generate(node: Apply) -> bool:
     return has_emitter(node.op) and llvm_supports(node.op, node)
 
 
+@dataclass(frozen=True)
+class OutputDeclaration:
+    """What the code running a node declares about one of its outputs."""
+
+    #: its layout; None: the default (C for new memory, nothing known for a view)
+    layout: Layout | None = None
+    #: does that code allocate it itself, a runtime buffer (a kernel)? Then it can't
+    #: write into memory the caller provides, and it isn't scratch memory. Else it is
+    #: allocated through codegen (`OutputDestination.allocate`).
+    allocates: bool = False
+    #: may it be written into an input the op destroys, where the planner lets it?
+    overwrites: bool = True
+
+
+@dataclass(frozen=True)
+class Declaration:
+    """What the code running a node declares (`declare`)."""
+
+    outputs: tuple[OutputDeclaration, ...]
+    #: what runs it, for dumps, profiles and errors
+    description: str
+    #: "generated", "graph" (an OpFromGraph's: its inner graph, generated), or the
+    #: existing implementation it calls: "rust", "numba"
+    kind: str = "generated"
+
+    @property
+    def generates_code(self) -> bool:
+        """Is code generated for it (that a graph compiling each node in a module of
+        its own puts there)? Else it is a call of something compiled already."""
+        return self.kind in ("generated", "graph")
+
+
+@singledispatch
+def llvm_declare(
+    op: Op,
+    node: Apply,
+    input_layouts: Sequence[Layout | None],
+    writable: Collection[int],
+    planner: Any,
+) -> Declaration:
+    """What the emitter of `node` declares about its outputs, for these input layouts
+    and the inputs it may overwrite (`writable`). By default the layouts `llvm_layout`
+    gives them, in memory allocated through codegen. An emitter that has to plan
+    something to know registers its own (OpFromGraph: the plan of its graph);
+    `planner` is the `Planner` (None outside planning)."""
+    layouts = llvm_layout(op, node, list(input_layouts))
+    return Declaration(tuple(OutputDeclaration(layout) for layout in layouts), str(op))
+
+
+def declare(
+    node: Apply,
+    input_layouts: Sequence[Layout | None],
+    writable: Collection[int] = frozenset(),
+    planner: Any = None,
+) -> Declaration:
+    """What the code running `node` declares: its emitter's (`llvm_declare`) if it
+    supports the node, else the existing implementation's that codegen calls instead
+    (codegen/fallback.py)."""
+    if can_generate(node):
+        return llvm_declare(node.op, node, input_layouts, writable, planner)
+    from pytensor.link.llvm.codegen.fallback import declare as declare_fallback
+
+    return declare_fallback(node, input_layouts, writable, planner)
+
+
 __all__ = [
+    "Declaration",
+    "OutputDeclaration",
     "can_generate",
+    "declare",
     "has_emitter",
+    "llvm_declare",
     "llvm_emit",
     "llvm_layout",
     "llvm_supports",

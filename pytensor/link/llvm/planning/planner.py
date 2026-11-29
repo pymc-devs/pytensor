@@ -4,44 +4,33 @@ The planner plans a graph: the program's (`Planner.program`), or an inner graph
 generated code runs (`Planner.graph`: a Scan's loop body, a Blockwise's core, an
 OpFromGraph's graph). For each node, in order, it decides
 
-* how it runs (`dispatch/fallback.py`): generated code if its emitter supports it,
-  else an existing implementation, a Rust kernel or numba, called through the kernel
-  ABI. An OpFromGraph runs its inner graph, which is planned the same way (`Graph`):
-  planning an OpFromGraph is the first half of generating its code;
-* which of the inputs its op destroys it may overwrite (by liveness, see `_writable`);
-* the signature of its function, and with it the layouts of its outputs: what runs it
-  declares for its inputs' layouts. They are recorded as the nodes are planned in
-  order; nothing decides them before.
-
-Where a graph's nodes are compiled is a property of the graph (`Execution`): the
-program compiles each node that generates code in a module of its own
-(`MODULE_PER_NODE`, an `OwnModule`), every other graph in its own module
-(`ONE_MODULE`). Code generation then follows these decisions and makes none of its own.
+* which of the inputs its op destroys it may overwrite (by liveness, see `_Liveness`);
+* the signature of its function, and with it the layouts of its outputs: what the code
+  running it declares for its inputs' layouts (`registry.declare`: its emitter, or an
+  existing implementation codegen calls instead). An OpFromGraph's emitter declares
+  them by planning its inner graph the same way. They are recorded as the nodes are
+  planned in order; nothing decides them before;
+* whether its code is compiled in a module of its own (`Step.own_module`). That is a
+  property of the graph (`Execution`): the program compiles each node that generates
+  code in a module of its own (`MODULE_PER_NODE`), every other graph in its own module
+  (`ONE_MODULE`). Code generation then follows these decisions and makes none of its own.
 The last part of planning a graph is where its values live (`plan_memory`).
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pytensor.compile.builders import Execution, FinalizedOpFromGraph, OpFromGraph
+from pytensor.compile.builders import Execution
 from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.traversal import io_toposort
-from pytensor.link.llvm.dispatch.fallback import implementation_of
-from pytensor.link.llvm.layout import Layout, new_memory_layout
-from pytensor.link.llvm.planning.implementation import (
-    GENERATED,
-    Graph,
-    Implementation,
-    OutputDeclaration,
-    OwnModule,
-)
+from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.memory import plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, Step, ValueId
 from pytensor.link.llvm.planning.signature import known_layouts, node_signature
+from pytensor.link.llvm.registry import declare
 from pytensor.link.llvm.types import TensorRepr, is_absent
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import TensorFromScalar
@@ -257,41 +246,31 @@ class Planner:
     def _step(self, node, ins, outs, layouts, writable, execution) -> Step:
         """How `node`, reading the values `ins` and making `outs`, runs in a graph
         whose nodes are compiled as `execution` says. `writable`: the inputs it may
-        overwrite."""
+        overwrite. The code running it, and what it declares, is the registry's
+        (`registry.declare`): its emitter, or an existing implementation it calls."""
         in_layouts = [self.layout(k, layouts) for k in ins]
-        implementation = self._implementation(node, in_layouts, writable)
-        folded: dict = {}
-        description = (
-            str(node.op) if implementation is GENERATED else implementation.description
+        declaration = declare(node, known_layouts(node, in_layouts), writable, self)
+        own_module = (
+            execution is Execution.MODULE_PER_NODE and declaration.generates_code
         )
-        if execution is Execution.MODULE_PER_NODE:
-            # constant scalar inputs are folded into the code
+        folded: dict = {}
+        if own_module:
+            # constant scalar inputs are folded into the module's code
             folded = {
                 pos: self.values.consts[k].item()
                 for pos, (k, var) in enumerate(zip(ins, node.inputs, strict=True))
                 if k in self.values.consts and isinstance(var.type, ScalarType)
             }
-            if isinstance(implementation, Graph):
-                self.stats.n_units += 1
-            if implementation.generates_code:
-                declarations = implementation.outputs(
-                    node, known_layouts(node, in_layouts)
-                )
-                implementation = OwnModule(
-                    tuple(declarations), description, inner=implementation
-                )
-            else:
-                folded = {}
         signature = node_signature(
             node,
             in_layouts,
+            declaration=declaration,
             folded=folded,
             writable=writable,
-            implementation=implementation,
         )
-        if isinstance(implementation, OwnModule) and not isinstance(
-            implementation.inner, Graph
-        ):
+        description = declaration.description
+        runs_graph = declaration.kind == "graph"
+        if own_module and not runs_graph:
             description += _layouts_note(
                 [
                     representation
@@ -300,43 +279,24 @@ class Planner:
                     and representation.ndim > 0
                 ]
             )
-            implementation = replace(implementation, description=description)
+        if execution is Execution.MODULE_PER_NODE and runs_graph:
+            self.stats.n_units += 1
         # An output overwrites a writable input only where its layout allows that. (An
         # OpFromGraph's nodes that do are counted where its graph is planned.)
-        inner = getattr(implementation, "inner", implementation)
-        if not isinstance(inner, Graph) and any(
+        if not runs_graph and any(
             frozenset(writable) & set(o.aliased_inputs) for o in signature.outputs
         ):
             self.stats.inplace.append(str(node.op))
-        return Step(node, ins, outs, in_layouts, implementation, signature, description)
-
-    def _implementation(self, node, in_layouts, writable) -> Implementation:
-        """How `node` runs: an OpFromGraph runs its inner graph, planned for the node
-        (`Graph`); every other node as `implementation_of` says."""
-        op = node.op
-        if isinstance(op, OpFromGraph) and not isinstance(op, FinalizedOpFromGraph):
-            if op.execution is Execution.MODULE_PER_NODE:
-                raise NotImplementedError(
-                    "LLVM backend: only the program compiles each node in a module "
-                    "of its own"
-                )
-            inner = op.fgraph
-            body = self.graph(
-                inner.inputs,
-                inner.outputs,
-                known_layouts(node, in_layouts),
-                frozenset(writable),
-            )
-            declarations = []
-            for k, var in zip(body.out_ids, node.outputs, strict=True):
-                layout = self.layout(k, body.layouts)
-                if layout is not None:
-                    layout = new_memory_layout(layout, var.type)
-                declarations.append(OutputDeclaration(layout))
-            names = ", ".join(str(n.op) for n in inner.toposort())
-            description = f"unit[{len(inner.apply_nodes)}]: {names[:120]}"
-            return Graph(body, tuple(declarations), description)
-        return implementation_of(node, in_layouts, writable, self.opts, self.stats)
+        return Step(
+            node,
+            ins,
+            outs,
+            in_layouts,
+            signature,
+            description,
+            declaration.kind,
+            own_module,
+        )
 
 
 # ------------------------------------------------------------------ in place
