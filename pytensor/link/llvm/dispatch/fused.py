@@ -89,34 +89,55 @@ OUT_OF_BOUNDS = "FusedElemwise: index out of bounds ({})"
 
 
 @dataclass(frozen=True)
-class Read:
-    """An Elemwise input that is `x[idx]`, where `idx` is a 1-d integer array that
-    indexes one axis of `x`. The loop reads `x[idx[i]]` directly, so `x[idx]` is never
-    built."""
+class Indices:
+    """The integer index arrays of an indexed read `x[i, j]` or write `t[i, j]`. They
+    index the consecutive axes `axis`, `axis + 1`, ... of the array, one each, and
+    `inputs` are their positions among the node's inputs, in that order. As in numpy,
+    they broadcast together, aligned on their last axes, and their `ndim` axes take the
+    place of the indexed ones: the loop axes `axis` to `axis + ndim` run over them."""
 
-    #: The position of `idx` among the node's inputs.
-    index_input: int
-    #: The axis of `x` that `idx` indexes, for example 1 for `x[:, idx]`.
+    inputs: tuple[int, ...]
     axis: int
+    ndim: int
+
+    @property
+    def span(self) -> range:
+        """The loop axes the index arrays run over."""
+        return range(self.axis, self.axis + self.ndim)
+
+    def loop_axes(self, index_ndim: int) -> range:
+        """The loop axes an index array with `index_ndim` axes runs over."""
+        end = self.axis + self.ndim
+        return range(end - index_ndim, end)
+
+    def loop_axis(self, axis: int) -> int:
+        """The loop axis of an axis of the indexed array that isn't indexed."""
+        return axis if axis < self.axis else axis - len(self.inputs) + self.ndim
+
+
+@dataclass(frozen=True)
+class Read:
+    """An Elemwise input that is `x[i, ...]`, read through `indices`. The loop reads
+    `x[..., i[...], ...]` directly, so `x[i]` is never built."""
+
+    indices: Indices
 
 
 @dataclass(frozen=True)
 class Write:
-    """An Elemwise output `y` that is only used in `inc_subtensor(t[idx], y)` or
-    `set_subtensor(t[idx], y)`. The loop adds or writes `y[i]` into `t[idx[i]]`, in a
-    copy of `t`, so `y` is never built."""
+    """An Elemwise output `y` that is only used in `inc_subtensor(t[i, ...], y)` or
+    `set_subtensor(t[i, ...], y)`. The loop adds or writes each `y[...]` into its
+    element of `t`, through `indices`, in a copy of `t` (converted to `t`'s dtype), so
+    `y` is never built."""
 
-    #: The position of `idx` among the node's inputs.
-    index_input: int
-    #: The axis of `t` that `idx` indexes.
-    axis: int
+    indices: Indices
     #: The position of `t` among the node's inputs.
     target_input: int
     #: True for `set_subtensor`, False for `inc_subtensor`.
     set: bool
-    #: How many more axes `t` has than `y`. The rewrite puts these axes last, so that
-    #: `m[:, idx]` of a matrix `m` becomes `m.T[idx]` with one extra axis. Each `y[i]`
-    #: then goes into every element of `t[idx[i]]`.
+    #: How many more axes `t` has than the loop covers. The rewrite puts these axes
+    #: last, so that `m[:, idx]` of a matrix `m` becomes `m.T[idx]` with one extra axis.
+    #: Each `y[...]` then goes into every element along them.
     extra: int
 
 
@@ -157,6 +178,21 @@ class FusedSpec:
         return int(self.elemwise.outputs[0].type.ndim)
 
 
+def _indices(node: Apply, first: int, entries: list[tuple[int, int]]) -> Indices:
+    """The `Indices` of an indexed read or write: `entries` are (index, axis) pairs,
+    for the node's index inputs that start at `first`."""
+    entries = sorted(entries, key=lambda entry: entry[1])
+    axes = [axis for _, axis in entries]
+    assert axes == list(range(axes[0], axes[0] + len(axes))), "non-consecutive indices"
+    inputs = tuple(first + k for k, _ in entries)
+    for position in inputs:
+        t = node.inputs[position].type
+        if not t.dtype.startswith(("int", "uint")):
+            raise NotImplementedError("FusedElemwise: index arrays must be integers")
+    ndim = max(node.inputs[position].type.ndim for position in inputs)
+    return Indices(inputs, axes[0], ndim)
+
+
 def fused_spec(op: FusedElemwise, node: Apply) -> FusedSpec:
     """Read what `node` computes from its op. Raises NotImplementedError for patterns
     this code can't generate."""
@@ -164,80 +200,56 @@ def fused_spec(op: FusedElemwise, node: Apply) -> FusedSpec:
         # Only the numba-only `scalarize` rewrite makes inputs or outputs scalars.
         raise NotImplementedError("FusedElemwise: scalar inputs or outputs")
     inner = op.fgraph
-    elems = [n for n in inner.apply_nodes if isinstance(n.op, Elemwise)]
-    if len(elems) != 1:
-        raise NotImplementedError("FusedElemwise: expected one inner Elemwise")
-    (E,) = elems
+    (E,) = [n for n in inner.apply_nodes if isinstance(n.op, Elemwise)]
     n_idx = len(op.indexed_inputs)
-    if len(op.indexed_outputs) not in (0, n_idx):
-        raise NotImplementedError("FusedElemwise: inconsistent index specs")
-    written = sorted(int(s) for e in op.indexed_outputs if e is not None for s in e[0])
+    assert len(op.indexed_outputs) in (0, n_idx)
+    written = sorted(
+        {int(s) for e in op.indexed_outputs if e is not None for s in e[0]}
+    )
     n_elem = len(node.inputs) - n_idx - len(written)
-    if len(E.inputs) != n_elem or len(E.outputs) != len(node.outputs):
-        raise NotImplementedError("FusedElemwise: unexpected inner structure")
+    assert len(E.inputs) == n_elem and len(E.outputs) == len(node.outputs)
 
-    def check_index(position: int) -> None:
-        t = node.inputs[position].type
-        if t.ndim != 1 or not t.dtype.startswith(("int", "uint")):
-            raise NotImplementedError(
-                "FusedElemwise: only 1-d integer index arrays are fused"
-            )
-
-    reads: list[Read | None] = [None] * n_elem
+    read_entries: dict[int, list[tuple[int, int]]] = {}
     for k, entry in enumerate(op.indexed_inputs):
-        if entry is None:
-            continue
-        sources, axis = entry
-        check_index(n_elem + k)
-        for s in sources:
-            if reads[s] is not None:
-                raise NotImplementedError(
-                    "FusedElemwise: a source read through several indices"
-                )
-            reads[s] = Read(n_elem + k, int(axis))
+        if entry is not None:
+            sources, axis = entry
+            for src in sources:
+                read_entries.setdefault(int(src), []).append((k, int(axis)))
+    reads: list[Read | None] = [None] * n_elem
     for j, e_in in enumerate(E.inputs):
         src = inner.inputs[j]
-        if reads[j] is not None:
-            if not (
-                e_in.owner
-                and isinstance(e_in.owner.op, AdvancedSubtensor)
-                and e_in.owner.inputs[0] is src
-            ):
-                raise NotImplementedError("FusedElemwise: unexpected indexed read")
-        elif e_in is not src:
-            raise NotImplementedError("FusedElemwise: transformed Elemwise input")
+        if j in read_entries:
+            assert isinstance(e_in.owner_op, AdvancedSubtensor)
+            assert e_in.owner.inputs[0] is src
+            reads[j] = Read(_indices(node, n_elem, read_entries[j]))
+        else:
+            assert e_in is src, "transformed Elemwise input"
     outs: list[Reduce | Write | None] = [None] * len(node.outputs)
     for i, reduced in enumerate(op.reduced_outputs):
         if reduced is None:
             continue
         scalar_op, axes, identity, acc = reduced
-        if node.outputs[i].type.dtype != E.outputs[i].type.dtype:
-            raise NotImplementedError("FusedElemwise: reduction changes the dtype")
         outs[i] = Reduce(
             scalar_op, tuple(int(a) for a in axes), identity, element_type(acc)
         )
+    write_entries: dict[int, list[tuple[int, int]]] = {}
+    modes: dict[int, str] = {}
     for k, entry in enumerate(op.indexed_outputs):
-        if entry is None:
-            continue
-        sources, axis, modes = entry
-        check_index(n_elem + k)
-        for s, mode in zip(sources, modes, strict=True):
-            if outs[s] is not None:
-                raise NotImplementedError(
-                    "FusedElemwise: an output written through several indices"
-                )
-            target_input = n_elem + n_idx + written.index(int(s))
-            extra = node.inputs[target_input].type.ndim - E.outputs[s].type.ndim
-            if extra < 0 or int(axis) >= E.outputs[s].type.ndim:
-                raise NotImplementedError(
-                    "FusedElemwise: a write target with fewer axes than the loop"
-                )
-            outs[s] = Write(n_elem + k, int(axis), target_input, mode == "set", extra)
+        if entry is not None:
+            sources, axis, entry_modes = entry
+            for s, mode in zip(sources, entry_modes, strict=True):
+                write_entries.setdefault(int(s), []).append((k, int(axis)))
+                modes[int(s)] = mode
+    loop_ndim = E.outputs[0].type.ndim
+    for s, entries in write_entries.items():
+        indices = _indices(node, n_elem, entries)
+        target_input = n_elem + n_idx + written.index(s)
+        covered = loop_ndim - indices.ndim + len(indices.inputs)
+        extra = node.inputs[target_input].type.ndim - covered
+        assert extra >= 0 and indices.axis + indices.ndim <= loop_ndim
+        outs[s] = Write(indices, target_input, modes[s] == "set", extra)
     for i, var in enumerate(node.outputs):
-        if var.type.dtype != E.outputs[i].type.dtype:
-            raise NotImplementedError(
-                "FusedElemwise: output dtype differs from the loop's"
-            )
+        assert outs[i] is not None or var.type.dtype == E.outputs[i].type.dtype
     return FusedSpec(E, E.op.scalar_op, n_elem, tuple(reads), tuple(outs))
 
 
@@ -325,32 +337,43 @@ def loop_shape(cg: Codegen, spec: FusedSpec, inputs: Sequence[Array]) -> list[ir
     the length comes from the first of these that has the axis:
 
     * an input used as it is, unless it is broadcast along the axis,
-    * an input `x[idx]`, which gives the length of `idx` along the indexed axis and
-      the length of `x` along the others,
-    * a write into `t[idx]`, which gives the length of `idx` along the indexed axis
-      and the length of `t` along the others.
+    * an input `x[i, ...]`, which gives the lengths of the index arrays along the
+      axes they run over (where they aren't broadcast) and the length of `x` along
+      the others,
+    * a write into `t[i, ...]`, which does the same with `t`.
 
     All of them must agree. Where that isn't known from constants, it is checked at run
     time."""
     b = cg.b
     nd = spec.ndim
     candidates: list[list[ir.Value]] = [[] for _ in range(nd)]
+
+    def indexed(x: Array, indices: Indices, every: bool, etype_shape=None) -> None:
+        for position in indices.inputs:
+            idx = inputs[position]
+            for d, a in zip(range(idx.ndim), indices.loop_axes(idx.ndim), strict=True):
+                if idx.static_shape()[d] != 1:
+                    candidates[a].append(idx.shape[d])
+        for axis in range(x.ndim):
+            if indices.axis <= axis < indices.axis + len(indices.inputs):
+                continue
+            a = indices.loop_axis(axis)
+            if a < nd and (every or etype_shape[a] != 1):
+                candidates[a].append(x.shape[axis])
+
     for j in range(spec.n_elem):
         x = inputs[j]
         read = spec.reads[j]
         etype = spec.elemwise.inputs[j].type
+        if read is not None:
+            indexed(x, read.indices, False, etype.shape)
+            continue
         for a in range(nd):
-            if read is not None and a == read.axis:
-                candidates[a].append(inputs[read.index_input].shape[0])
-            elif etype.shape[a] != 1:
+            if etype.shape[a] != 1:
                 candidates[a].append(x.shape[a])
     for out in spec.outs:
         if isinstance(out, Write):
-            target = inputs[out.target_input]
-            index = inputs[out.index_input]
-            for a in range(nd):
-                length = index.shape[0] if a == out.axis else target.shape[a]
-                candidates[a].append(length)
+            indexed(inputs[out.target_input], out.indices, True)
     static = spec.elemwise.outputs[0].type.shape
     shape = []
     for a in range(nd):
@@ -365,6 +388,30 @@ def loop_shape(cg: Codegen, spec: FusedSpec, inputs: Sequence[Array]) -> list[ir
                 cg.check(b.eq(c, n), f"FusedElemwise: shape mismatch on axis {a}")
         shape.append(n)
     return shape
+
+
+def over_loop(
+    b: ir.Builder, x: Array, indices: Indices, shape: list[ir.Value]
+) -> Array:
+    """`x`, which is indexed through `indices`, as an array over the loop axes `shape`:
+    stride 0 along the axes the index arrays run over (they pick the element), and
+    along axes where `x` is broadcast; `x`'s own strides along the others."""
+    k = len(indices.inputs)
+    span = tuple(indices.span)
+    if k == indices.ndim:
+        # (the indexed axes and the axes the indices run over are the same ones)
+        return x.loop_view(b, shape, zero_axes=span)
+    # an array with the loop's axes: x's axes that aren't indexed where they go in
+    # the loop, and the span, with stride 0
+    source: list[int | None] = [None] * len(shape)
+    for axis in range(x.ndim):
+        if not indices.axis <= axis < indices.axis + k:
+            source[indices.loop_axis(axis)] = axis
+    lengths = [shape[a] if s is None else x.shape[s] for a, s in enumerate(source)]
+    zero = b.i64(0)
+    strides = [zero if s is None else x.strides[s] for s in source]
+    spread = x.view(x.data, lengths, strides, x.view_layout(lengths, strides, source))
+    return spread.loop_view(b, shape, zero_axes=span)
 
 
 # ------------------------------------------------------------------ the members
@@ -387,26 +434,64 @@ class AxesView(NamedTuple):
 
 @dataclass(frozen=True)
 class IndexArray:
-    """An index array `idx` of the node, for an `IndexedRead` or `IndexedWrite`."""
+    """An index array of the node, for an `IndexedRead` or `IndexedWrite`."""
 
     array: Array
     #: What is known about its values. It can make bounds checks unnecessary.
     bounds: IndexBounds
+    #: The loop axes it runs over, one per axis of the array.
+    axes: tuple[int, ...]
 
     @classmethod
-    def of(cls, node: Apply, inputs: Sequence[Array], position: int) -> Self:
-        """The index array that is the node's input number `position`."""
-        return cls(inputs[position], index_bounds(node.inputs[position]))
+    def of(
+        cls, node: Apply, inputs: Sequence[Array], position: int, indices: Indices
+    ) -> Self:
+        """The index array that is the node's input number `position`, one of
+        `indices`."""
+        array = inputs[position]
+        axes = tuple(indices.loop_axes(array.ndim))
+        return cls(array, index_bounds(node.inputs[position]), axes)
 
-    def lookup(self, loop: Loop, i: ir.Value, n: ir.Value, what: str) -> ir.Value:
-        """Generate `idx[i]`, for use as an index into an axis of length `n`. Negative
-        values count from the end, as in numpy, and values out of range raise
-        IndexError. For reads, that error is raised after the loop, see `read_checks`.
-        `what` is "read" or "write", and goes into the error message."""
-        value = self.array.load(loop.b, i).astype(ps.int64).value
+    def lookup(self, loop: Loop, index: LoopIndex, n: ir.Value, what: str) -> ir.Value:
+        """Generate the value of the index array at the loop index `index`, for use as
+        an index into an axis of length `n`. Along axes where the index array is
+        broadcast, its only element is used. Negative values count from the end, as in
+        numpy, and values out of range raise IndexError. For reads, that error is
+        raised after the loop, see `read_checks`. `what` is "read" or "write", and
+        goes into the error message."""
+        static = self.array.static_shape()
+        at = [0 if static[d] == 1 else index[a] for d, a in enumerate(self.axes)]
+        value = self.array.load(loop.b, *at).astype(ps.int64).value
         return loop.cg.checked_index(
             value, n, OUT_OF_BOUNDS.format(what), self.bounds, defer=what == "read"
         )
+
+
+def index_arrays(
+    node: Apply, inputs: Sequence[Array], indices: Indices
+) -> tuple[IndexArray, ...]:
+    """The index arrays of `indices`, in the order of the axes they index."""
+    return tuple(
+        IndexArray.of(node, inputs, position, indices) for position in indices.inputs
+    )
+
+
+def at_indices(
+    loop: Loop,
+    ptr: ir.Value,
+    x: Array,
+    indices: Indices,
+    arrays: Sequence[IndexArray],
+    index: LoopIndex,
+    what: str,
+) -> ir.Value:
+    """The pointer to the element of `x` the index arrays pick at the loop index
+    `index`, from `ptr`, which is at index 0 along the indexed axes."""
+    for r, array in enumerate(arrays):
+        axis = indices.axis + r
+        i = array.lookup(loop, index, x.shape[axis], what)
+        ptr = advance(loop.b, ptr, i, x.strides[axis], x.scalar_type)
+    return ptr
 
 
 class Member:
@@ -493,34 +578,37 @@ class PlainInput(Input):
 
 @dataclass(frozen=True)
 class IndexedRead(Input):
-    """An input `x[idx]`, see `Read`. At loop index `i` along `axis`, its value is
-    `x[..., idx[i], ...]`."""
+    """An input `x[i, ...]`, see `Read`. At each loop index, its value is the element
+    of `x` the index arrays pick."""
 
     loop: Loop
-    #: `x` with stride 0 along `axis`. The loop moves this pointer along the other
-    #: axes, and `idx` picks the element along `axis`.
+    #: `x` over the loop's axes, with stride 0 along the axes the index arrays run
+    #: over (`over_loop`). The loop moves this pointer along the others.
     operand: Array
     #: `x` itself.
     source: Array
-    index: IndexArray
-    axis: int
+    indices: Indices
+    arrays: tuple[IndexArray, ...]
     scalar_type: ScalarType
 
     @classmethod
     def make(
-        cls, loop: Loop, x: Array, index: IndexArray, axis: int, d: ScalarType
+        cls,
+        loop: Loop,
+        x: Array,
+        indices: Indices,
+        arrays: tuple[IndexArray, ...],
+        d: ScalarType,
     ) -> Self:
-        operand = x.loop_view(loop.b, loop.shape, zero_axes=(axis,))
-        return cls(loop, operand, x, index, axis, d)
+        operand = over_loop(loop.b, x, indices, loop.shape)
+        return cls(loop, operand, x, indices, arrays, d)
 
     def fits_flat_loop(self) -> bool:
         return False
 
     def value(self, ptr: ir.Value, index: LoopIndex) -> tuple[ir.Value, ScalarType]:
         b, x = self.loop.b, self.source
-        n = x.shape[self.axis]
-        i = self.index.lookup(self.loop, index[self.axis], n, "read")
-        p = advance(b, ptr, i, x.strides[self.axis], x.scalar_type)
+        p = at_indices(self.loop, ptr, x, self.indices, self.arrays, index, "read")
         v = load(b, x.scalar_type, p)
         return cast(b, v, x.scalar_type, self.scalar_type), self.scalar_type
 
@@ -665,21 +753,25 @@ class Reduction(Output):
 
 @dataclass(frozen=True)
 class IndexedWrite(Output):
-    """An output that is written through an index, see `Write`. At loop index `i`
-    along `axis`, its value `y[i]` is set at, or added to, `result[..., idx[i], ...]`,
-    where `result` starts as a copy of the target `t`. The elements are handled in loop
-    order, so if an index repeats, the last set wins and all increments add up.
+    """An output that is written through index arrays, see `Write`. At each loop
+    index, its value `y[...]`, converted to the result's dtype, is set at, or added to,
+    the element of `result` the index arrays pick, where `result` starts as a copy of
+    the target `t`. The elements are handled in loop order, so if an index repeats, the
+    last set wins and all increments add up.
 
-    If `t` has more axes than the loop, each `y[i]` goes into every element along the
-    extra axes, which `block` describes."""
+    If `t` has more axes than the loop covers, each value goes into every element along
+    the extra axes, which `block` describes."""
 
     loop: Loop
     spec: Write
     result: Array
-    #: `result` over the loop's axes, with stride 0 along `axis`. The loop moves this
-    #: pointer along the other axes, and `idx` picks the element along `axis`.
+    #: `result` over the loop's axes, with stride 0 along the axes the index arrays run
+    #: over. The loop moves this pointer along the others, the index arrays pick the
+    #: element along the indexed ones.
     operand: Array
-    index: IndexArray
+    #: `result` without the extra trailing axes.
+    stepped: Array
+    arrays: tuple[IndexArray, ...]
     #: The extra trailing axes of `t`, or None if it has none.
     block: AxesView | None
     scalar_type: ScalarType
@@ -691,34 +783,42 @@ class IndexedWrite(Output):
         loop: Loop,
         spec: Write,
         target: Array,
-        index: IndexArray,
+        arrays: tuple[IndexArray, ...],
         out: TensorOutput,
         d: ScalarType,
     ) -> Self:
         result = out.allocate(target.shape)
         result.copy_from(loop.cg, target)
-        nd = loop.ndim
         block = None
         stepped = result
         if spec.extra:
-            block = _sub_axes(result, range(nd, result.ndim))
-            stepped = result.view(result.data, *_sub_axes(result, range(nd)))
-        operand = stepped.loop_view(loop.b, loop.shape, zero_axes=(spec.axis,))
-        return cls(loop, spec, result, operand, index, block, d)
+            covered = result.ndim - spec.extra
+            block = _sub_axes(result, range(covered, result.ndim))
+            stepped = result.view(result.data, *_sub_axes(result, range(covered)))
+        operand = over_loop(loop.b, stepped, spec.indices, loop.shape)
+        return cls(loop, spec, result, operand, stepped, arrays, block, d)
+
+    @property
+    def target_type(self) -> ScalarType:
+        """The type of the result's elements, which the values are converted to."""
+        return self.result.scalar_type
 
     def fits_flat_loop(self) -> bool:
         return False
 
     def carries(self, along: frozenset[int]) -> bool:
         # An increment along the innermost axis keeps the element it adds to in a
-        # register while the index repeats, see `_increment_run`.
+        # register while the index stays the same, see `_increment_run`.
         spec = self.spec
-        return not spec.set and not spec.extra and along == {spec.axis}
+        single = len(spec.indices.inputs) == spec.indices.ndim == 1
+        return (
+            single and not spec.set and not spec.extra and along == {spec.indices.axis}
+        )
 
     def start(self, ptr: ir.Value) -> list[ir.Value]:
         # There is no current element yet, which index -1 stands for. The value isn't
         # used before an element is loaded.
-        return [self.loop.b.i64(-1), constant(self.loop.b, self.scalar_type, 0)]
+        return [self.loop.b.i64(-1), constant(self.loop.b, self.target_type, 0)]
 
     def element(
         self,
@@ -727,15 +827,20 @@ class IndexedWrite(Output):
         value: ir.Value,
         carried: list[ir.Value] | None,
     ) -> list[ir.Value] | None:
-        n = self.result.shape[self.spec.axis]
-        i = self.index.lookup(self.loop, index[self.spec.axis], n, "write")
+        b = self.loop.b
+        value = cast(b, value, self.scalar_type, self.target_type)
         if carried is not None:
+            axis = self.spec.indices.axis
+            (array,) = self.arrays
+            i = array.lookup(self.loop, index, self.stepped.shape[axis], "write")
             return self._increment_run(ptr, i, value, *carried)
-        p = self._at(ptr, i)
+        p = at_indices(
+            self.loop, ptr, self.stepped, self.spec.indices, self.arrays, index, "write"
+        )
         if self.block is None:
             self._write(p, value)
         else:
-            block = Array(self.scalar_type, p, *self.block)
+            block = Array(self.target_type, p, *self.block)
             self.loop.cg.for_each(
                 block.shape, [block], lambda q: self._write(q[0], value)
             )
@@ -745,20 +850,21 @@ class IndexedWrite(Output):
         previous, current = carried
         b = self.loop.b
         with b.if_(b.sge(previous, 0)):
-            store(b, self.scalar_type, current, self._at(ptr, previous))
+            store(b, self.target_type, current, self._at(ptr, previous))
 
     def deferred(self, slot: ir.Value) -> Output:
         return Deferred(self.loop, self.operand, self.scalar_type, slot)
 
     def _at(self, ptr: ir.Value, i: ir.Value) -> ir.Value:
-        """The pointer to the element at index `i` along `axis`, from the loop's
-        pointer, which is at index 0 along `axis`."""
-        r = self.result
-        return advance(self.loop.b, ptr, i, r.strides[self.spec.axis], r.scalar_type)
+        """The pointer to the element at index `i` along the indexed axis, from the
+        loop's pointer, which is at index 0 along it (single index arrays only)."""
+        r = self.stepped
+        stride = r.strides[self.spec.indices.axis]
+        return advance(self.loop.b, ptr, i, stride, r.scalar_type)
 
     def _write(self, p: ir.Value, value: ir.Value) -> None:
         """Generate setting `value` at `p`, or adding it to what is there."""
-        b, d = self.loop.b, self.scalar_type
+        b, d = self.loop.b, self.target_type
         if not self.spec.set:
             value = emit_scalar(add, b, [(load(b, d, p), d), (value, d)], [d])[0]
         store(b, d, value, p)
@@ -779,7 +885,7 @@ class IndexedWrite(Output):
         changes, the old element is stored and the new one loaded. This way, a repeated
         index doesn't make each addition wait for the previous one to reach memory. The
         additions happen in the same order as without this."""
-        b, d = self.loop.b, self.scalar_type
+        b, d = self.loop.b, self.target_type
 
         def same() -> list[ir.Value]:
             return [previous, emit_scalar(add, b, [(current, d), (value, d)], [d])[0]]
@@ -826,8 +932,8 @@ def make_inputs(
         d = element_type(var.type)
         read = spec.reads[j]
         if read is not None:
-            index = IndexArray.of(node, inputs, read.index_input)
-            members.append(IndexedRead.make(loop, x, index, read.axis, d))
+            arrays = index_arrays(node, inputs, read.indices)
+            members.append(IndexedRead.make(loop, x, read.indices, arrays, d))
         elif all(s == 1 for s in var.type.shape):
             members.append(LoopInvariant.make(loop, x, d))
         else:
@@ -852,8 +958,8 @@ def make_outputs(
             members.append(Reduction.make(loop, out_spec, out, d))
         elif isinstance(out_spec, Write):
             target = inputs[out_spec.target_input]
-            index = IndexArray.of(node, inputs, out_spec.index_input)
-            members.append(IndexedWrite.make(loop, out_spec, target, index, out, d))
+            arrays = index_arrays(node, inputs, out_spec.indices)
+            members.append(IndexedWrite.make(loop, out_spec, target, arrays, out, d))
         else:
             members.append(PlainOutput.make(loop, out, d))
     return members
@@ -1056,8 +1162,9 @@ def read_checks(loop: Loop, inputs: Sequence[Input]) -> Generator[None]:
     message = OUT_OF_BOUNDS.format("read")
     n = size(b, loop.shape)
     for read in reads:
-        length = read.source.shape[read.axis]
-        cg.check(b.or_(b.ne(length, 0), b.eq(n, 0)), message, IndexError)
+        for r in range(len(read.indices.inputs)):
+            length = read.source.shape[read.indices.axis + r]
+            cg.check(b.or_(b.ne(length, 0), b.eq(n, 0)), message, IndexError)
     with cg.deferred_checks([message]):
         yield
 

@@ -669,6 +669,54 @@ def test_fused_elemwise_indexed_writes():
     assert any(s.startswith("FusedElemwise") for s in steps(f))
 
 
+def test_fused_elemwise_index_groups_and_dtypes():
+    # Several index arrays per read or write, index arrays with several axes,
+    # reductions and writes into another dtype: all generated as one loop.
+    from pytensor.link.llvm.dispatch.fused import fused_supported
+    from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
+
+    x = pt.vector("x")
+    y = pt.vector("y")
+    m = pt.matrix("m")
+    t = pt.tensor3("t")
+    i, j = pt.lvector("i"), pt.lvector("j")
+    k = pt.lmatrix("k")
+    f32 = pt.fvector("f32")
+    b8 = pt.bvector("b8")
+    outs = [
+        pt.exp(m[i, j]) * 2,
+        pt.exp(t[i, j]) + 1,
+        pt.exp(x[k]) + 1,
+        pt.exp(m[k]) + 1,
+        (x > 0).sum(),
+        (b8 * b8).sum(),
+        pt.exp(f32).sum(dtype="float64"),
+        pt.inc_subtensor(x[i], pt.exp(f32)),
+        pt.set_subtensor(x[i], pt.exp(f32)),
+        pt.inc_subtensor(m[i, j], pt.exp(y)),
+        pt.set_subtensor(m[i, j], pt.exp(y)),
+        pt.inc_subtensor(x[k], pt.exp(m[:3, :2])),
+    ]
+    values = [
+        rng.random(5),
+        rng.random(4),
+        rng.random((5, 5)),
+        rng.random((5, 5, 3)),
+        np.array([0, 2, -1, 2]),
+        np.array([1, 1, 3, 1]),  # (2, 1) twice
+        np.array([[0, 1], [4, -2], [3, 3]]),
+        rng.random(4).astype("float32"),
+        rng.integers(-5, 5, 5).astype("int8"),
+    ]
+    inputs = [x, y, m, t, i, j, k, f32, b8]
+    for out in outs:
+        f = compare(inputs, out, values, rtol=1e-6)
+        nodes = [
+            n for n in f.maker.fgraph.apply_nodes if isinstance(n.op, FusedElemwise)
+        ]
+        assert nodes and all(fused_supported(n.op, n) for n in nodes)
+
+
 def test_fused_elemwise_with_scalar_io_is_not_fused():
     # Only the numba-only scalarize rewrite gives a FusedElemwise scalar inputs or
     # outputs. Such a node must run its inner graph instead of crashing.
