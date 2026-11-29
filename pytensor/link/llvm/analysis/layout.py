@@ -46,16 +46,11 @@ def graph_layouts(inputs, outputs, input_layouts=None, inlined=False) -> dict:
     to `outputs` (`node_outputs`; None for those that aren't tensors).
     `input_layouts`: per input, default nothing known.
 
-    With `inlined`, every OpFromGraph is treated as inlined, which is what generated
-    code does with them: its outputs get the layouts its inner graph gives them, even
-    if its `execution` says it is compiled on its own. (Except a FusedElemwise
-    generated as one loop, and a Blockwise or random variable with its core shapes,
-    nodes of their own.)"""
-    from pytensor.compile.builders import OpFromGraph
+    With `inlined`, the OpFromGraphs generated code inlines (`registry.inlined`) get
+    the layouts their inner graphs give their outputs, even a compiled unit."""
     from pytensor.graph.traversal import io_toposort
-    from pytensor.link.llvm.dispatch.fused import fusable
     from pytensor.link.llvm.planning.signature import node_outputs
-    from pytensor.tensor.blockwise import OpWithCoreShape
+    from pytensor.link.llvm.registry import inlined as is_inlined
 
     layouts = {}
     for k, v in enumerate(inputs):
@@ -63,12 +58,7 @@ def graph_layouts(inputs, outputs, input_layouts=None, inlined=False) -> dict:
         layouts[v] = layout if layout is not None else _default_layout(v)
     for node in io_toposort(inputs, outputs):
         ins = [layouts[i] if i in layouts else _default_layout(i) for i in node.inputs]
-        if (
-            inlined
-            and isinstance(node.op, OpFromGraph)
-            and not isinstance(node.op, OpWithCoreShape)
-            and not fusable(node.op, node)
-        ):
+        if inlined and is_inlined(node.op, inside_unit=True):
             inner = node.op.fgraph
             inner_lays = graph_layouts(inner.inputs, inner.outputs, ins, inlined=True)
             layouts.update(

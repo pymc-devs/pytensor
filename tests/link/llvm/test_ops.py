@@ -719,8 +719,10 @@ def test_fused_elemwise_index_groups_and_dtypes():
 
 def test_fused_elemwise_with_scalar_io_is_not_fused():
     # Only the numba-only scalarize rewrite gives a FusedElemwise scalar inputs or
-    # outputs. Such a node must run its inner graph instead of crashing.
+    # outputs. Such a node isn't generated, and it still runs as one node (a kernel),
+    # never as its inner graph.
     from pytensor.link.llvm.dispatch.fused import fused_supported
+    from pytensor.link.llvm.registry import inlined
     from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 
     x = pt.vector("x")
@@ -730,6 +732,7 @@ def test_fused_elemwise_with_scalar_io_is_not_fused():
     op = node.op.with_scalar_io(set(), {0})
     scalar_node = op.make_node(*node.inputs)
     assert not fused_supported(op, scalar_node)
+    assert not inlined(op, inside_unit=True)
 
 
 def test_scan_sit_sot_mit_sot_nit_sot():

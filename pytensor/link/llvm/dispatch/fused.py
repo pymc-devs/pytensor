@@ -9,8 +9,8 @@ For example, with vectors `x`, `w`, `t` and an integer vector `idx`:
     u = inc_subtensor(t[idx], y)  # the loop adds y[i] to u[idx[i]], u is a copy of t
 
 The node's inputs are the Elemwise's inputs, with `x` in place of `x[idx]`, then the
-index arrays, then the write targets. If a node has a pattern this code can't generate,
-`fused_supported` says so, and the planner runs the node's inner graph op by op instead.
+index arrays, then the write targets. A node whose types this code can't generate
+(`fused_supported`) runs as one kernel instead, like any other op.
 
 The code is organized as follows:
 
@@ -44,7 +44,6 @@ from typing import TYPE_CHECKING, ClassVar, NamedTuple, Self
 
 import pytensor.scalar as ps
 from pytensor.graph.basic import Apply, Variable
-from pytensor.graph.op import Op
 from pytensor.link.llvm.codegen.array import Array, advance, size
 from pytensor.link.llvm.codegen.context import (
     Codegen,
@@ -276,16 +275,7 @@ def fused_supported(op: FusedElemwise, node: Apply) -> bool:
     )
 
 
-def fusable(op: Op, node: Apply) -> bool:
-    """Is `op` a FusedElemwise that `emit_fused` generates as one loop? The planner
-    keeps such nodes whole, and inlines the inner graph of other OpFromGraphs."""
-    from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
-
-    return isinstance(op, FusedElemwise) and fused_supported(op, node)
-
-
 def _register() -> None:
-    from pytensor.compile.builders import OpFromGraph
     from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 
     llvm_supports.register(FusedElemwise)(fused_supported)
@@ -304,9 +294,7 @@ def _register() -> None:
     def _(
         op: FusedElemwise, node: Apply, input_layouts: list[Layout | None]
     ) -> list[Layout | None]:
-        # A node that isn't generated as one loop runs as an OpFromGraph.
-        if not fused_supported(op, node):
-            return llvm_layout.dispatch(OpFromGraph)(op, node, input_layouts)
+        # (the default: new memory; not its inner graph's, it isn't inlined)
         return [None] * len(node.outputs)
 
 
@@ -1230,4 +1218,4 @@ def _sub_axes(a: Array, axes: Sequence[int]) -> AxesView:
 
 _register()
 
-__all__ = ["fusable", "fused_supported"]
+__all__ = ["fused_supported"]

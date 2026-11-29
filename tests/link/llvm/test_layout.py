@@ -335,11 +335,10 @@ def test_elemwise_output_follows_its_inputs():
 
 def test_fused_loop_has_its_own_layouts_inside_generated_code():
     from pytensor.link.llvm.analysis.layout import graph_layouts
-    from pytensor.link.llvm.dispatch.fused import fusable
+    from pytensor.link.llvm.dispatch.fused import fused_supported
     from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 
-    # Generated code inlines OpFromGraphs, but a FusedElemwise run as one loop is a
-    # node of its own. Its output gets the layout of its loop, transposed like the
+    # Generated code inlines OpFromGraphs, but a FusedElemwise is a node of its own. Its output gets the layout of its loop, transposed like the
     # inputs, not the layouts of its inner graph.
     x = pt.dmatrix("x")
     y = pt.dmatrix("y")
@@ -347,7 +346,7 @@ def test_fused_loop_has_its_own_layouts_inside_generated_code():
     f = pytensor.function([x, y], [pt.exp(x.T) * y.T, (x.T * y.T).sum()], mode=mode)
     fgraph = f.maker.fgraph
     (node,) = [n for n in fgraph.apply_nodes if isinstance(n.op, FusedElemwise)]
-    assert fusable(node.op, node)
+    assert fused_supported(node.op, node)
     ins = [C(2), C(2)]
     inlined = graph_layouts(fgraph.inputs, fgraph.outputs, ins, inlined=True)
     alone = graph_layouts(fgraph.inputs, fgraph.outputs, ins)

@@ -8,8 +8,8 @@ none of its own.
 
 * `Values`: the values of a graph being planned, named by value ids (`ValueId`), and
   the data of its constants;
-* `flatten`: a graph as a list of `FlatNode`s over value ids. OpFromGraphs are inlined,
-  except compiled units outside generated code, which stay one node;
+* `flatten`: a graph as a list of `FlatNode`s over value ids. Plain OpFromGraphs are
+  inlined, and so are compiled units inside generated code (`registry.inlined`);
 * `Planner`: how each node runs, and what that means for its outputs (how they come
   to be, and their layouts). The result is a `PlannedGraph`: the graph's `Step`s, in
   order.
@@ -38,7 +38,6 @@ from pytensor.graph.features import ViewFeature, view_feature
 from pytensor.graph.traversal import io_toposort
 from pytensor.link.llvm.analysis.layout import graph_layouts, layout_feature
 from pytensor.link.llvm.codegen.call import Kernel
-from pytensor.link.llvm.dispatch.fused import fusable
 from pytensor.link.llvm.kernels.rust import (
     runtime,
     rust_implementation,
@@ -59,11 +58,10 @@ from pytensor.link.llvm.planning.signature import (
     node_outputs,
     node_signature,
 )
-from pytensor.link.llvm.registry import can_generate, has_emitter
+from pytensor.link.llvm.registry import can_generate, has_emitter, inlined
 from pytensor.link.llvm.types import ScalarRepr, TensorRepr, is_absent, repr_of
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import TensorFromScalar
-from pytensor.tensor.blockwise import OpWithCoreShape
 from pytensor.tensor.rewriting.units import unboxed_output
 from pytensor.tensor.type import TensorType
 
@@ -152,42 +150,25 @@ def flatten(
     values: Values, nodes, scope, inside_unit=False, of_the_graph=False
 ) -> list[FlatNode]:
     """The flat nodes running `nodes` (in order). `scope` maps variables to values and
-    is filled with the nodes' outputs. OpFromGraphs are inlined, except those with
-    `Execution.COMPILED`, which are nodes of their own (units, generated as one
-    function) outside generated code (`inside_unit`), and a Blockwise or random
-    variable with its core shapes (`OpWithCoreShape`), a loop of its own. `of_the_graph`: `nodes` are the
-    graph being planned itself (marks the flat nodes, see `FlatNode`)."""
+    is filled with the nodes' outputs. The nodes `inlined` says are replaced by their
+    inner graphs: plain OpFromGraphs, and compiled units inside generated code
+    (`inside_unit`). `of_the_graph`: `nodes` are the graph being planned itself (marks
+    the flat nodes, see `FlatNode`)."""
     flat_nodes: list[FlatNode] = []
     for node in nodes:
-        op = node.op
-        execution = (
-            getattr(op, "execution", None) if isinstance(op, OpFromGraph) else None
-        )
-        if execution is None and fusable(op, node):
-            # a FusedElemwise we can generate as one loop: keep it as one node
-            ins = [values.of(i, scope) for i in node.inputs]
-            outs = [values.new(var.type) for var in node.outputs]
-            scope.update(zip(node.outputs, outs, strict=True))
-            flat_nodes.append(FlatNode(node, ins, outs))
-        elif (
-            isinstance(op, OpFromGraph)
-            and not isinstance(op, OpWithCoreShape)
-            and (execution is None or inside_unit)
-        ):
-            # (inside generated code every OpFromGraph is inlined, but a Blockwise or
-            # random variable with its core shapes: it is a loop of its own)
-            inner = op.fgraph
+        if inlined(node.op, inside_unit):
+            inner = node.op.fgraph
             sub = {
                 iv: values.of(ov, scope)
                 for iv, ov in zip(inner.inputs, node.inputs, strict=True)
             }
             flat_nodes += flatten(values, inner.toposort(), sub, inside_unit)
             _inlined_outputs(values, inner, node, sub, scope)
-        else:
-            ins = [values.of(i, scope) for i in node.inputs]
-            outs = [values.new(var.type) for var in node.outputs]
-            scope.update(zip(node.outputs, outs, strict=True))
-            flat_nodes.append(FlatNode(node, ins, outs, of_the_graph))
+            continue
+        ins = [values.of(i, scope) for i in node.inputs]
+        outs = [values.new(var.type) for var in node.outputs]
+        scope.update(zip(node.outputs, outs, strict=True))
+        flat_nodes.append(FlatNode(node, ins, outs, of_the_graph))
     return flat_nodes
 
 
