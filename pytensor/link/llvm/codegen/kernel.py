@@ -37,7 +37,7 @@ from pytensor.link.llvm.codegen.types import (
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.implementation import OwnModule
 from pytensor.link.llvm.planning.signature import Output, Passing, Signature
-from pytensor.link.llvm.types import TensorRepr
+from pytensor.link.llvm.types import ScalarRepr, TensorRepr
 
 
 if TYPE_CHECKING:
@@ -248,7 +248,8 @@ def build_own_module(
 
     The program builds these before its own function, which calls their node
     functions directly, with the parameters of the step's signature, and links them
-    with it. The kernel is for callers outside generated code. For example, an Elemwise of the program without a Rust kernel becomes a
+    with it. The kernel is for callers outside generated code; a node function with
+    ScalarType inputs or outputs has none (they don't cross the kernel ABI). For example, an Elemwise of the program without a Rust kernel becomes a
     module `node_Elemwise` specialized for its inputs' layouts. Their error codes go
     into the program's `exceptions`."""
     implementation = step.implementation
@@ -264,7 +265,11 @@ def build_own_module(
     unit.signature = step.signature
     unit.description = implementation.description
     unit.module.label = "ptl:" + " ".join(implementation.description.split())[:160]
-    build_kernel_wrapper(unit, function)
+    scalars = any(isinstance(r, ScalarRepr) for r in step.signature.inputs) or any(
+        isinstance(o.representation, ScalarRepr) for o in step.signature.outputs
+    )
+    if not scalars:
+        build_kernel_wrapper(unit, function)
     return unit
 
 

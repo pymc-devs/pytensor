@@ -25,11 +25,12 @@ overwrites one directly: the backend lets that node overwrite it, as it would ou
 the unit. A unit of one node isn't wrapped, the node itself is what the backend
 compiles.
 
-ScalarType values only exist inside compiled units (they don't cross the backend's
-kernel ABI). Scalar nodes are light, so they are copied into the units that read them.
-A scalar argument of the function enters as ``TensorFromScalar`` of it, which the
-backend passes as the 0-d array the argument arrives in; a scalar output leaves as
-``ScalarFromTensor`` of a 0-d array, which the backend returns.
+Scalar nodes are light, so they are copied into the units that read them; a ScalarType
+value may still go from one unit to another. Only the function's own boundary is the
+kernel ABI, which has no scalars: a scalar argument of the function enters as
+``TensorFromScalar`` of it, which the backend passes as the 0-d array the argument
+arrives in; a scalar output leaves as ``ScalarFromTensor`` of a 0-d array, which the
+backend returns.
 """
 
 from __future__ import annotations
@@ -51,11 +52,6 @@ from pytensor.tensor.basic import (
     tensor_from_scalar,
 )
 from pytensor.tensor.type import TensorType
-
-
-def _scalar(v):
-    # constant scalars are folded into the code: they need no unit
-    return isinstance(v.type, ScalarType) and not isinstance(v, Constant)
 
 
 def _boxed_argument(node):
@@ -99,13 +95,6 @@ def _size(v) -> int | None:
         shape = v.type.shape
         return None if None in shape else prod(typing.cast(tuple[int, ...], shape))
     return None
-
-
-def _touches_scalars(fgraph, node):
-    """Does `node` read or make ScalarType values (which only exist inside units)?"""
-    return any(_scalar(i) for i in node.inputs) or any(
-        isinstance(o.type, ScalarType) for o in node.outputs
-    )
 
 
 def _unit_views(fgraph, group, inputs, outs):
@@ -263,7 +252,6 @@ class GroupIntoUnits(GraphRewriter):
                 m
                 for m, k in copies.items()
                 if k > 1
-                and not any(isinstance(o.type, ScalarType) for o in m.outputs)
                 and weight(m.op) + sum(weight(a.op) for a in cone(m)) > self.max_copy
             }
             if not big:
@@ -368,9 +356,7 @@ class GroupIntoUnits(GraphRewriter):
         for unit in self.units(fgraph):
             members = unit.members
             if len(members) == 1:
-                (node,) = members
-                if not _touches_scalars(fgraph, node):
-                    continue  # the node itself is what the backend compiles
+                continue  # the node itself is what the backend compiles
             group = [n for n in order if n in members]
             produced = {o for n in group for o in n.outputs}
             inputs = []
@@ -391,17 +377,8 @@ class GroupIntoUnits(GraphRewriter):
             ]
             if not outs:
                 continue
-            if any(isinstance(o.type, ScalarType) for o in (*inputs, *outs)):
-                raise NotImplementedError(
-                    "LLVM backend: a scalar would cross the boundary of a compiled unit"
-                )
             view_map = _unit_views(fgraph, group, inputs, outs)
             if view_map is None:
-                if any(_touches_scalars(fgraph, n) for n in group):
-                    raise NotImplementedError(
-                        "LLVM backend: a unit output may view several inputs that "
-                        "are overwritten"
-                    )
                 continue
             op = OpFromGraph(
                 inputs,

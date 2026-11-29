@@ -526,8 +526,9 @@ function (inlined), and copies output slots back into their `PtArray`s, also on
 failure.
 
 `ScalarType` values never cross the kernel ABI: functions with scalar inputs or outputs have
-no wrapper. A program's steps only pass tensors; every scalar variable lives inside a
-compiled unit (conversion inserts 0-d tensors at unit boundaries where needed).
+no wrapper (generated code calls them directly). The program's own inputs and outputs
+are boxed (scalar arguments arrive as 0-d arrays, scalar results leave as 0-d arrays),
+and a kernel is passed a scalar as a 0-d array.
 
 **What a call says about itself.** The caller fills in `ndim`, `dtype` and the `shape`
 and `strides` pointers of every argument, outputs included, and passes the number of
@@ -666,8 +667,9 @@ order, given the layouts of its inputs, is generated code, or a call of its Rust
 numba implementation (`dispatch/fallback.py`); an OpFromGraph is its planned inner
 graph. Where a graph's nodes are compiled is the graph's property: the program compiles
 each node that generates code in a module of its own, which it calls (`OwnModule`),
-every other graph all of its nodes in its module. Nodes reading or making ScalarType
-values are in units (the units rewrite), which they don't leave.
+every other graph all of its nodes in its module. ScalarType values go from step to step
+like any other value (node functions take them); only the function's own boundary, the
+kernel ABI, boxes them.
 
 Then:
 

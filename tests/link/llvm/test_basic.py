@@ -339,6 +339,28 @@ def test_scalars_around_a_scan():
     compare([x, n], [ys.sum(), pt.grad(ys.sum(), x)], [np.arange(5.0), np.int32(3)])
 
 
+def test_scalars_between_steps_of_the_program():
+    # ScalarType values go from one step of the program to the next (their functions
+    # take them); only the function's own boundary boxes them
+    import pytensor.scalar as ps
+    from pytensor.graph.fg import FunctionGraph
+    from pytensor.link.llvm.program import Options, compile_program
+    from pytensor.tensor.basic import scalar_from_tensor, tensor_from_scalar
+
+    x, v = pt.dscalar("x"), pt.vector("v")
+    s = scalar_from_tensor(x)
+    t = ps.exp(s) * ps.constant(2.0)
+    outs = [tensor_from_scalar(t) + v, pt.sort(v) * tensor_from_scalar(s)]
+    program, fn, _ = compile_program(
+        FunctionGraph([x, v], outs, clone=False), Options(numba_fallback=False)
+    )
+    assert "exp" in program.steps
+    vv = np.array([3.0, 1.0, 2.0])
+    r = fn(np.array(0.5), vv)
+    np.testing.assert_allclose(r[0], np.exp(0.5) * 2 + vv)
+    np.testing.assert_allclose(r[1], np.sort(vv) * 0.5)
+
+
 def test_kernel_reading_a_scalar():
     # a node reading a ScalarType value (here a Scan with a non-sequence, as rewrites
     # produce for merged gradient scans) is in a compiled unit with the scalar nodes

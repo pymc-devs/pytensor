@@ -42,7 +42,7 @@ from pytensor.link.llvm.planning.implementation import (
 from pytensor.link.llvm.planning.memory import plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, Step, ValueId
 from pytensor.link.llvm.planning.signature import known_layouts, node_signature
-from pytensor.link.llvm.types import ScalarRepr, TensorRepr, is_absent, repr_of
+from pytensor.link.llvm.types import TensorRepr, is_absent
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import TensorFromScalar
 from pytensor.tensor.rewriting.units import unboxed_output
@@ -271,7 +271,6 @@ class Planner:
                 for pos, (k, var) in enumerate(zip(ins, node.inputs, strict=True))
                 if k in self.values.consts and isinstance(var.type, ScalarType)
             }
-            _check_no_scalars(node, ins, folded, self.values.types)
             if isinstance(implementation, Graph):
                 self.stats.n_units += 1
             if implementation.generates_code:
@@ -401,18 +400,6 @@ class _Liveness:
 
 
 # ------------------------------------------------------------------ helpers
-
-
-def _check_no_scalars(node, ins, folded, types) -> None:
-    """ScalarType values don't cross the kernel ABI: a node of the program can't read
-    or make them (the units rewrite keeps them inside units), except constant scalars
-    folded into its code."""
-    if any(isinstance(repr_of(var.type), ScalarRepr) for var in node.outputs) or any(
-        isinstance(repr_of(types[k]), ScalarRepr)
-        for pos, k in enumerate(ins)
-        if pos not in folded
-    ):
-        raise NotImplementedError("scalar node outside a unit")
 
 
 def _layouts_note(reprs):
