@@ -40,7 +40,9 @@ class LU(Op):
             self.gufunc_signature = "(m,m)->(m,m),(m,m),(m,m)"
 
         if self.overwrite_a:
-            self.destroy_map = {0: [0]} if self.permute_l else {1: [0]}
+            self.destroy_map = (0,)
+            # SciPy can reuse A for U, or for L on a tall matrix without permute_l.
+            self.view_map = {1: [0]} if self.permute_l else {1: [0], 2: [0]}
 
     def infer_shape(self, node, shapes):
         n = shapes[0][0]

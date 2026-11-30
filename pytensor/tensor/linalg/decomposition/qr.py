@@ -41,7 +41,9 @@ class QR(Op):
         self.destroy_map = {}
 
         if overwrite_a:
-            self.destroy_map = {0: [0]}
+            self.destroy_map = (0,)
+            if mode != "r":
+                self.view_map = {0: [0]}
 
         match self.mode:
             case "economic":

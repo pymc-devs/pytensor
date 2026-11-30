@@ -7,7 +7,13 @@ import pytensor.tensor as pt
 from pytensor import In, config
 from pytensor.tensor.blockwise import Blockwise, BlockwiseWithCoreShape
 from pytensor.tensor.linalg.decomposition.cholesky import Cholesky, cholesky
-from pytensor.tensor.linalg.decomposition.eigen import Eigh, eig
+from pytensor.tensor.linalg.decomposition.eigen import (
+    Eigh,
+    Eigvalsh,
+    eig,
+    eigh,
+    eigvalsh,
+)
 from pytensor.tensor.linalg.decomposition.lu import (
     LU,
     LUFactor,
@@ -85,10 +91,8 @@ def test_Eigh(lower, overwrite_a, driver):
 
     op = fn.maker.fgraph.outputs[0].owner.op
     assert isinstance(op, Eigh)
-    if overwrite_a:
-        assert op.destroy_map == {1: [0]}
-    else:
-        assert op.destroy_map == {}
+    assert op.destroy_map == ((0,) if overwrite_a else ())
+    assert op.view_map == ({1: [0]} if overwrite_a and driver == "evd" else {})
 
     val_f_contig = np.copy(test_x, order="F")
     res_f_contig = fn(val_f_contig)
@@ -109,11 +113,33 @@ def test_Eigh(lower, overwrite_a, driver):
     np.testing.assert_allclose(val_not_contig, test_x)
 
 
+def test_eigvalsh_overwrites_both():
+    a, b = pt.dmatrices("a", "b")
+    a_val = np.array([[4.0, 1.0], [1.0, 2.0]], order="F")
+    b_val = np.array([[3.0, 0.5], [0.5, 2.0]], order="F")
+    fn, expected = compare_numba_and_py(
+        [In(a, mutable=True), In(b, mutable=True)],
+        eigvalsh(a, b),
+        [a_val, b_val],
+        numba_mode=numba_inplace_mode,
+        inplace=True,
+    )
+
+    op = fn.maker.fgraph.outputs[0].owner.op
+    assert isinstance(op, Eigvalsh)
+    assert op.destroy_map == (0, 1)
+    assert not op.output_aliases
+    work_a, work_b = a_val.copy(order="F"), b_val.copy(order="F")
+    np.testing.assert_allclose(fn(work_a, work_b), expected)
+    assert not np.array_equal(work_a, a_val)
+    assert not np.array_equal(work_b, b_val)
+
+
 @pytest.mark.parametrize("lower", [True, False], ids=lambda x: f"lower={x}")
 @pytest.mark.parametrize(
     "overwrite_a, overwrite_b",
-    [(False, False), (True, False), (False, True)],
-    ids=["no_overwrite", "overwrite_a", "overwrite_b"],
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["no_overwrite", "overwrite_a", "overwrite_b", "overwrite_both"],
 )
 def test_Eigh_generalized(lower, overwrite_a, overwrite_b):
     A = pt.dmatrix("A")
@@ -124,7 +150,7 @@ def test_Eigh_generalized(lower, overwrite_a, overwrite_b):
     A_val = A_val.T @ A_val
     B_val = rng.random(size=(3, 3))
     B_val = B_val.T @ B_val + 3 * np.eye(3)
-    g = Eigh(lower=lower, overwrite_a=overwrite_a, overwrite_b=overwrite_b)(A, B)
+    g = eigh(A, B, lower=lower)
 
     fn, res = compare_numba_and_py(
         [In(A, mutable=overwrite_a), In(B, mutable=overwrite_b)],
@@ -136,12 +162,9 @@ def test_Eigh_generalized(lower, overwrite_a, overwrite_b):
 
     op = fn.maker.fgraph.outputs[0].owner.op
     assert isinstance(op, Eigh)
-    if overwrite_a:
-        assert op.destroy_map == {1: [0]}
-    elif overwrite_b:
-        assert op.destroy_map == {1: [1]}
-    else:
-        assert op.destroy_map == {}
+    expected = ((0,) if overwrite_a else ()) + ((1,) if overwrite_b else ())
+    assert op.destroy_map == expected
+    assert op.view_map == ({1: [0]} if overwrite_a else {})
 
     A_val_f_contig = np.copy(A_val, order="F")
     B_val_f_contig = np.copy(B_val, order="F")
@@ -226,7 +249,8 @@ def test_SVD_inplace(full_matrices, compute_uv, overwrite_a, is_complex):
         else fn_op
     )
     assert isinstance(core_op, SVD)
-    assert core_op.destroy_map == ({0: [0]} if overwrite_a else {})
+    assert core_op.destroyed_inputs == ((0,) if overwrite_a else ())
+    assert not core_op.output_aliases
 
     local_rng = np.random.default_rng(0)
     val = local_rng.normal(size=(4, 4)).astype(floatX)
@@ -243,6 +267,7 @@ def test_SVD_inplace(full_matrices, compute_uv, overwrite_a, is_complex):
     def check(layout_val, expect_mutation):
         snapshot = np.array(layout_val)
         out = fn(layout_val)
+        assert not any(np.shares_memory(value, layout_val) for value in out)
         s = out[1] if compute_uv else out[0]
         np.testing.assert_allclose(s, ref_s, atol=1e-4, rtol=1e-4)
         if compute_uv:
@@ -393,20 +418,13 @@ class TestDecompositions:
 
         op = fn.maker.fgraph.outputs[0].owner.op
         assert isinstance(op, LU)
-
-        destroy_map = op.destroy_map
-
-        if overwrite_a and permute_l:
-            assert destroy_map == {0: [0]}
-        elif overwrite_a:
-            assert destroy_map == {1: [0]}
-        else:
-            assert destroy_map == {}
+        assert op.destroyed_inputs == ((0,) if overwrite_a else ())
 
         val_f_contig = np.copy(A_val, order="F")
         res_f_contig = fn(val_f_contig)
         for x, x_f_contig in zip(res, res_f_contig, strict=True):
             np.testing.assert_allclose(x, x_f_contig)
+            assert not np.shares_memory(x_f_contig, val_f_contig)
         assert (A_val == val_f_contig).all() == (not overwrite_a)
 
         val_c_contig = np.copy(A_val, order="C")
@@ -505,18 +523,17 @@ class TestDecompositions:
 
         op = fn.maker.fgraph.outputs[0].owner.op
         assert isinstance(op, QR)
-
-        destroy_map = op.destroy_map
-
-        if overwrite_a:
-            assert destroy_map == {0: [0]}
-        else:
-            assert destroy_map == {}
+        assert op.destroyed_inputs == ((0,) if overwrite_a else ())
+        assert op.view_map == ({0: [0]} if overwrite_a and mode != "r" else {})
 
         val_f_contig = np.copy(A_val, order="F")
         res_f_contig = fn(val_f_contig)
         for x, x_f_contig in zip(res, res_f_contig, strict=True):
             np.testing.assert_allclose(x, x_f_contig)
+        if mode in ("r", "raw"):
+            assert np.shares_memory(res_f_contig[0], val_f_contig) == (
+                overwrite_a and mode == "raw"
+            )
         assert (A_val == val_f_contig).all() == (not overwrite_a)
 
         val_c_contig = np.copy(A_val, order="C")

@@ -1,14 +1,13 @@
 from collections.abc import Sequence
 from typing import cast
 
-import numpy as np
-
 from pytensor.gradient import DisconnectedType, disconnected_type
 from pytensor.graph import Apply, Op, Variable
 from pytensor.tensor import basic as ptb
 from pytensor.tensor import math as ptm
 from pytensor.tensor.basic import as_tensor_variable
 from pytensor.tensor.blockwise import Blockwise
+from pytensor.tensor.linalg._lazy import scipy_linalg
 from pytensor.tensor.linalg.dtype_utils import (
     linalg_output_dtype,
     linalg_real_output_dtype,
@@ -57,7 +56,7 @@ class SVD(Op):
         else:
             self.gufunc_signature = "(m,n)->(k)"
         if self.overwrite_a:
-            self.destroy_map = {0: [0]}
+            self.destroy_map = (0,)
 
     def inplace_on_inputs(self, allowed_inplace_inputs: list[int]) -> "Op":
         if not allowed_inplace_inputs:
@@ -86,12 +85,18 @@ class SVD(Op):
     def perform(self, node, inputs, outputs):
         (x,) = inputs
         assert x.ndim == 2, "The input of svd function should be a matrix."
+        result = scipy_linalg.svd(
+            x,
+            full_matrices=self.full_matrices,
+            compute_uv=self.compute_uv,
+            overwrite_a=self.overwrite_a,
+        )
         if self.compute_uv:
             u, s, vt = outputs
-            u[0], s[0], vt[0] = np.linalg.svd(x, self.full_matrices, self.compute_uv)
+            u[0], s[0], vt[0] = result
         else:
             (s,) = outputs
-            s[0] = np.linalg.svd(x, self.full_matrices, self.compute_uv)
+            s[0] = result
 
     def infer_shape(self, node, shapes):
         (x_shape,) = shapes

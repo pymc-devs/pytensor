@@ -653,17 +653,12 @@ class TestInplace:
             assert isinstance(op, Blockwise | BlockwiseWithCoreShape) and isinstance(
                 op.core_op, SolveBase
             )
-            if batched_A and not batched_b:
-                if solve_fn == solve:
-                    assert op.destroy_map == {0: [0]}
-                else:
-                    # SolveTriangular does not destroy A
-                    assert op.destroy_map == {}
-            else:
-                assert op.destroy_map == {0: [1]}
         else:
             assert isinstance(op, SolveBase)
-            assert op.destroy_map == {0: [1]}
+        overwrite_a = solve_fn == solve and (batched_A or not batched_b)
+        overwrite_b = batched_b or not batched_A
+        expected = ((0,) if overwrite_a else ()) + ((1,) if overwrite_b else ())
+        assert op.destroyed_inputs == expected
 
         # We test with an F_CONTIGUOUS (core) A as only that will be destroyed by scipy
         rng = np.random.default_rng(
@@ -690,8 +685,8 @@ class TestInplace:
         )
 
         # Confirm input was destroyed
-        assert (A_val == A_val_copy).all() == (op.destroy_map.get(0, None) != [0])
-        assert (b_val == b_val_copy).all() == (op.destroy_map.get(0, None) != [1])
+        assert (A_val == A_val_copy).all() == (not overwrite_a)
+        assert (b_val == b_val_copy).all() == (not overwrite_b)
 
 
 def test_gradient_mixed_discrete_output_core_op():
