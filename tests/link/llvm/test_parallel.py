@@ -12,7 +12,9 @@ from pytensor.compile.mode import get_mode
 ir = pytest.importorskip("pytensor_llvm.ir")
 pytensor_llvm = pytest.importorskip("pytensor_llvm")
 
-MODE = get_mode("LLVM").clone(link_kwargs={"numba_fallback": False})
+MODE = get_mode("LLVM").clone(
+    link_kwargs={"numba_fallback": False, "parallel": True}
+)
 
 
 def test_region_captures_and_results():

@@ -75,8 +75,8 @@ class LLVMLinker(JITLinker):
         input_layout="any",
         check_layouts=False,
         check_memory=False,
-        parallel=True,
-        linalg_parallel=False,
+        parallel=False,
+        linalg_parallel=None,
         debug_info=False,
         **kwargs,
     ):
@@ -88,6 +88,8 @@ class LLVMLinker(JITLinker):
         self.check_layouts = check_layouts
         self.check_memory = check_memory
         self.parallel = parallel
+        if linalg_parallel is None:
+            linalg_parallel = parallel
         self.linalg_parallel = linalg_parallel
         self.debug_info = debug_info
         self.program = None

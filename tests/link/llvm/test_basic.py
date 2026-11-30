@@ -174,7 +174,7 @@ def test_debug_info():
     unit = OpFromGraph(
         [y], [pt.cumsum(pt.exp(y))], execution=Execution.ONE_MODULE, inline=False
     )
-    mode = LLVM.clone(link_kwargs={"debug_info": True})
+    mode = LLVM.clone(link_kwargs={"debug_info": True, "parallel": True})
     f = pytensor.function([x, y], [(pt.log(x) * y).sum(axis=1), unit(y)], mode=mode)
     xv, yv = rng.random((300, 400)), rng.random(400)
     out = f(xv, yv)
