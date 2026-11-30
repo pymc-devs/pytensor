@@ -1556,6 +1556,7 @@ impl Cx<'_> {
     }
 
     fn mark_array(&self, ptr: Value, scope: &str, noalias: Vec<String>) -> PyResult<()> {
+        self.open()?;
         let p = self.v(&ptr)?;
         let mut guard = self.alias.borrow_mut();
         let Some(a) = guard.as_mut() else {
@@ -1566,6 +1567,27 @@ impl Cx<'_> {
         let scope_list = self.md_value(self.md_node(&mut [s]));
         let noalias_list = self.md_value(self.md_node(&mut others));
         a.arrays.insert(p as usize, (scope_list, noalias_list));
+        drop(guard);
+        // The claim holds for one call of the function. The declaration tells LLVM
+        // where the scope starts, so that copies of the code (the function inlined
+        // into a loop, then unrolled) get scopes of their own instead of claiming
+        // that one iteration's accesses don't alias another's.
+        let name = "llvm.experimental.noalias.scope.decl";
+        // SAFETY: declaring the intrinsic (not overloaded) and calling it with the
+        // scope list, metadata of the module's context.
+        unsafe {
+            let id = c::LLVMLookupIntrinsicID(name.as_ptr() as *const _, name.len());
+            let f = c::LLVMGetIntrinsicDeclaration(self.m.module, id, std::ptr::null_mut(), 0);
+            let mut args = [scope_list];
+            c::LLVMBuildCall2(
+                self.b,
+                c::LLVMGlobalGetValueType(f),
+                f,
+                args.as_mut_ptr(),
+                1,
+                NONAME,
+            );
+        }
         Ok(())
     }
 
