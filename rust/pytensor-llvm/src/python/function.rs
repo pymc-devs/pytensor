@@ -113,6 +113,12 @@ impl Function {
         })
     }
 
+    /// Check after every successful call that the call released all memory it took
+    /// but the outputs it returns: a leak is an error (`check_memory`).
+    fn set_check_memory(&self, on: bool) {
+        self.f.set_check_memory(on);
+    }
+
     #[pyo3(signature = (*args))]
     fn __call__(&self, py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyList>> {
         let f = &*self.f;

@@ -1926,6 +1926,52 @@ impl Cx<'_> {
         Ok(self.call_raw(fnty, f, &mut raw, &Ty::Ptr).unwrap())
     }
 
+    fn rt_alloc_result(&self, ctx: Value, nbytes: Operand, handle: Value) -> PyResult<Value> {
+        self.open()?;
+        let nbytes = self.i64_of("rt_alloc_result nbytes", nbytes)?;
+        if ctx.ty != Ty::Ptr || nbytes.ty != Ty::Int(64) || handle.ty != Ty::Ptr {
+            return err("rt_alloc_result(ctx: ptr, nbytes: i64, handle: ptr)");
+        }
+        // SAFETY: an integer constant of this module's context.
+        let align = self.mk(
+            unsafe { c::LLVMConstInt(self.lt(&Ty::Int(64)), 64, 0) },
+            Ty::Int(64),
+        );
+        let (f, fnty) = self.declare(
+            "ptl_rt_alloc_result",
+            &[Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Ptr],
+            &Ty::Ptr,
+            false,
+        );
+        // new memory (or null), not reachable through any other pointer
+        // SAFETY: an attribute on the declaration just looked up.
+        unsafe {
+            c::LLVMAddAttributeAtIndex(
+                f,
+                llvm_sys::LLVMAttributeReturnIndex,
+                enum_attr(self.m, "noalias", 0),
+            )
+        };
+        let mut raw = [
+            self.v(&ctx)?,
+            self.v(&nbytes)?,
+            self.v(&align)?,
+            self.v(&handle)?,
+        ];
+        Ok(self.call_raw(fnty, f, &mut raw, &Ty::Ptr).unwrap())
+    }
+
+    fn rt_release(&self, ctx: Value, handle: Value) -> PyResult<()> {
+        self.open()?;
+        if ctx.ty != Ty::Ptr || handle.ty != Ty::Ptr {
+            return err("rt_release(ctx: ptr, handle: ptr)");
+        }
+        let (f, fnty) = self.declare("ptl_rt_release", &[Ty::Ptr, Ty::Ptr], &Ty::Void, false);
+        let mut raw = [self.v(&ctx)?, self.v(&handle)?];
+        self.call_raw(fnty, f, &mut raw, &Ty::Void);
+        Ok(())
+    }
+
     fn rt_scratch(&self, ctx: Value, nbytes: Operand, at_entry: bool) -> PyResult<Value> {
         self.open()?;
         let nbytes = self.i64_of("rt_scratch nbytes", nbytes)?;
@@ -2558,6 +2604,26 @@ impl Builder {
         owner_slot: Value,
     ) -> PyResult<Value> {
         self.with(py, |cx| cx.rt_alloc(ctx, nbytes, owner_slot))
+    }
+
+    /// The memory of a result of `nbytes` (i64), 64-byte aligned, of the kind the
+    /// release handle at `handle` asks for (`TEMPORARY`: scratch memory; else a new
+    /// buffer). Writes what releases it to `handle` and returns the data pointer (null
+    /// on failure, with the error set).
+    fn rt_alloc_result(
+        &self,
+        py: Python<'_>,
+        ctx: Value,
+        nbytes: Operand,
+        handle: Value,
+    ) -> PyResult<Value> {
+        self.with(py, |cx| cx.rt_alloc_result(ctx, nbytes, handle))
+    }
+
+    /// Give up what the release handle `handle` holds (null: nothing; a buffer
+    /// reference; scratch memory).
+    fn rt_release(&self, py: Python<'_>, ctx: Value, handle: Value) -> PyResult<()> {
+        self.with(py, |cx| cx.rt_release(ctx, handle))
     }
 
     /// Scratch memory: `nbytes` (i64), 64-byte aligned, valid until `rt_scratch_free`

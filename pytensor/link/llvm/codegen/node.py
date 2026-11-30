@@ -4,7 +4,7 @@ instead (dispatch/fallback.py), or the module of its own the node is compiled in
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -29,7 +29,6 @@ from pytensor.link.llvm.planning.signature import (
     Signature,
     destroyed_inputs,
     node_signature,
-    skipped_inputs,
     view_inputs,
 )
 from pytensor.link.llvm.registry import node_emit
@@ -44,6 +43,7 @@ from pytensor.link.llvm.types import (
 
 
 if TYPE_CHECKING:
+    from pytensor.graph.type import Type
     from pytensor.link.llvm.codegen.call import LinkTable
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
     from pytensor.link.llvm.planning.plan import ValueId
@@ -58,9 +58,6 @@ class NodeFunction:
     #: of a graph's function: where its array constants are in the link table
     #: ({value id: entry})
     constants: dict[ValueId, int] = field(default_factory=dict)
-    #: of a node's function: the outputs it puts into scratch memory of the code around
-    #: it (the rest of its new outputs are runtime buffers)
-    in_scratch: frozenset[int] = frozenset()
 
 
 def param_types(signature: Signature) -> list[ir.Type]:
@@ -100,7 +97,6 @@ def node_function(
     name: str,
     node: Apply,
     signature: Signature,
-    scratch_outputs: Collection[int] = frozenset(),
     parallel: bool | None = None,
     exported: bool = False,
     module: KernelModule | None = None,
@@ -109,9 +105,6 @@ def node_function(
     its parameters from `signature` (`node_signature`), its body the node's code (its
     emitter's, or a call of an existing implementation: `emit_node`).
 
-    * `scratch_outputs`: positions of the outputs that are temporaries of the code
-      around it: they go into its scratch memory instead of runtime buffers, unless a
-      kernel allocates them into their slot (`NodeFunction.in_scratch` says which do);
     * `parallel`: may its loops run in parallel? (None: as `unit`'s options say; the
       code around it passes False inside a parallel loop);
     * `exported`: the function is exported instead, for the code of other modules to
@@ -120,37 +113,84 @@ def node_function(
       the function calls that module's exported node function with its own
       parameters.
     """
-    function = unit.module.function(
+    if module is not None:
+        function = _declare(unit, name, signature, exported, _debug_name(node))
+        params = function.params
+        cg = Codegen(function.builder(), params[0], params[1], unit, name=name)
+        _call_own_module(cg, module, signature, params[2:])
+        return NodeFunction(function, signature, unit.links)
+
+    def body(
+        cg: Codegen,
+        inputs: list[EmitterInput],
+        destinations: list[OutputDestination | None],
+    ) -> None:
+        emit_node(cg, node, signature, inputs, destinations)
+
+    return function_of(
+        unit,
         name,
-        param_types(signature),
-        ir.i32,
+        [var.type for var in node.inputs],
+        signature,
+        body,
+        parallel=parallel,
         exported=exported,
-        inline=ir.Inline.Default if exported else ir.Inline.Always,
         debug_name=_debug_name(node),
     )
+
+
+def function_of(
+    unit: KernelModule,
+    name: str,
+    input_types: Sequence[Type],
+    signature: Signature,
+    body: Callable[[Codegen, list[EmitterInput], list[OutputDestination | None]], None],
+    *,
+    parallel: bool | None = None,
+    exported: bool = False,
+    inline: bool = True,
+    debug_name: str | None = None,
+) -> NodeFunction:
+    """Build an LLVM function with `signature` in `unit` (a node's, or a whole graph's:
+    graph.build_graph_function), for inputs of `input_types`, whose code `body(cg,
+    inputs, destinations)` generates, given the inputs as emitters get them and where
+    each output goes. The arguments are as for `node_function`; `inline`: always
+    inlined (unless exported)."""
+    function = _declare(unit, name, signature, exported, debug_name or name, inline)
     b = function.builder()
     params = iter(function.params)
     ctx, config = next(params), next(params)
     cg = Codegen(b, ctx, config, unit, name=name, parallel=parallel)
-    if module is not None:
-        _call_own_module(cg, module, signature, list(params))
-        return NodeFunction(function, signature, unit.links)
     folded, writable = signature.folded_values, signature.writable
-    scopes = _AliasScopes(b, name, node, signature, folded, writable)
-    inputs = _inputs(cg, node, signature, folded, writable, params, scopes)
-    destinations = _destinations(cg, signature, scratch_outputs, params, scopes)
+    scopes = _AliasScopes(b, name, input_types, signature, folded, writable)
+    inputs = _inputs(cg, input_types, signature, folded, writable, params, scopes)
+    destinations = _destinations(cg, signature, params, scopes)
     # (the scratch memory taken inside is freed before the function returns)
     with cg.scratch_scope(function=True):
-        emit_node(cg, node, signature, inputs, destinations)
+        body(cg, inputs, destinations)
     if not b.terminated:
         b.ret(0)
-    # (a kernel that allocates an output into its slot makes it a runtime buffer)
-    in_scratch = frozenset(
-        j
-        for j, destination in enumerate(destinations)
-        if isinstance(destination, SlotDestination) and destination.in_scratch_memory
+    return NodeFunction(function, signature, unit.links)
+
+
+def _declare(
+    unit: KernelModule,
+    name: str,
+    signature: Signature,
+    exported: bool,
+    debug_name: str,
+    inline: bool = True,
+) -> ir.Function:
+    """The function with `signature`, always inlined if `inline` and not `exported`."""
+    always = inline and not exported
+    return unit.module.function(
+        name,
+        param_types(signature),
+        ir.i32,
+        exported=exported,
+        inline=ir.Inline.Always if always else ir.Inline.Default,
+        debug_name=debug_name,
     )
-    return NodeFunction(function, signature, unit.links, in_scratch=in_scratch)
 
 
 def emit_node(
@@ -208,8 +248,7 @@ def _call_own_module(
 ) -> None:
     """The body of the function of a step compiled in a module of its own: a call of
     that module's node function (`NODE`), which has the same parameters, through the
-    link table. Its scratch memory is released after the call, also when it fails, as
-    around a kernel."""
+    link table."""
     from pytensor.link.llvm.codegen.call import linked
     from pytensor.link.llvm.codegen.kernel_module import NODE
 
@@ -219,10 +258,8 @@ def _call_own_module(
             f"{module.description}: its module was built for another signature"
         )
     index = cg.links.link_function(module, NODE)
-    mark = b.rt_scratch_mark(cg.ctx)
     rc = b.call_ptr(linked(cg, index), [cg.ctx, linked(cg, index + 1), *params], ir.i32)
     assert rc is not None
-    b.rt_scratch_release(cg.ctx, mark)
     b.ret(rc)
 
 
@@ -247,20 +284,24 @@ def build_node_function(
 class _AliasScopes:
     """What LLVM is told about aliasing. Every array the function writes (an output's
     new memory, an input it may overwrite) overlaps no other array of the function;
-    inputs that are only read may overlap each other."""
+    inputs that are only read may overlap each other.
+
+    view_map redesign: views an op declares disjoint (the pieces of a Split) could be
+    put in scopes of their own, so a node reading several pieces, or writing into one
+    while reading another, would know they don't overlap."""
 
     def __init__(
         self,
         b: ir.Builder,
         name: str,
-        node: Apply,
+        input_types: Sequence[Type],
         signature: Signature,
         folded: Collection[int],
         writable: Collection[int],
     ):
         self.b = b
         b.alias_domain(name)
-        arguments = _argument_positions(node, folded)
+        arguments = _argument_positions(input_types, folded)
         tensors = [
             position
             for position, representation in zip(
@@ -284,15 +325,19 @@ class _AliasScopes:
         return self.read_only + [w for w in self.written if w != scope]
 
 
-def _argument_positions(node: Apply, folded: Collection[int]) -> list[int]:
-    """Return the node input position of each argument."""
-    skipped = skipped_inputs(node, folded)
-    return [k for k in range(len(node.inputs)) if k not in skipped]
+def _argument_positions(
+    input_types: Sequence[Type], folded: Collection[int]
+) -> list[int]:
+    """Return the input position of each argument: not the folded constants, not the
+    values without data."""
+    return [
+        k for k, t in enumerate(input_types) if k not in folded and not is_absent(t)
+    ]
 
 
 def _inputs(
     cg: Codegen,
-    node: Apply,
+    input_types: Sequence[Type],
     signature: Signature,
     folded: Mapping[int, float],
     writable: Collection[int],
@@ -303,13 +348,13 @@ def _inputs(
     b = cg.b
     representations = iter(signature.inputs)
     inputs: list[EmitterInput] = []
-    for position, var in enumerate(node.inputs):
-        if is_absent(var.type):
+    for position, t in enumerate(input_types):
+        if is_absent(t):
             inputs.append(None)
         elif position in folded:
-            scalar_type = element_type(var.type)
+            scalar_type = element_type(t)  # type: ignore[arg-type]
             value = constant(b, scalar_type, folded[position])
-            if isinstance(repr_of(var.type), ScalarRepr):
+            if isinstance(repr_of(t), ScalarRepr):
                 inputs.append(value)
             else:
                 memory = b.alloca(memory_type(scalar_type))
@@ -330,7 +375,6 @@ def _inputs(
 def _destinations(
     cg: Codegen,
     signature: Signature,
-    scratch_outputs: Collection[int],
     params: Iterator[ir.Value],
     scopes: _AliasScopes,
 ) -> list[OutputDestination | None]:
@@ -357,7 +401,6 @@ def _destinations(
                     param,
                     output,
                     aliased_inputs=output.aliased_inputs,
-                    in_scratch_memory=j in scratch_outputs,
                     alias_scopes=(f"o{j}", scopes.others(f"o{j}")),
                 )
             )

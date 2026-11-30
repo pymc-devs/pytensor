@@ -8,8 +8,9 @@ kernel (its config is the cfunc's address):
 * inputs become numba arrays that view the caller's memory (data, shape, strides; no copy),
   or plain scalars for inputs of ``ScalarType``,
 * numba's result is copied into each output's memory: the memory the caller provides
-  (an output of a static shape), else a buffer the wrapper allocates through
-  ``ctx->rt->alloc`` (the runtime table), so ownership stays with our runtime,
+  (an output of a static shape), else memory the wrapper allocates through
+  ``ctx->rt->alloc_result`` (the runtime table), of the kind the caller asks for in the
+  output's owner field (scratch for a temporary, else a buffer),
 * it returns 1 on success. numba's cfunc wrapper prints an exception as "unraisable"
   and returns 0, which ``numba_entry`` reports as an error.
 
@@ -172,16 +173,16 @@ def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
                 n = ir.Constant(_i64, itemsize)
                 for length in lengths:
                     n = b.mul(n, length)
-                # data = ctx->rt->alloc(ctx, n, 64, &owner)
+                # data = ctx->rt->alloc_result(ctx, n, 64, &owner): the kind of
+                # memory the caller asks for in the owner field (a release handle)
                 fnty = ir.FunctionType(_i8p, [_i8p, _i64, _i64, _i8p.as_pointer()])
-                fptr = _runtime_function(b, ctx_p, "alloc", fnty.as_pointer())
-                owner = cgutils.alloca_once(b, _i8p)
+                fptr = _runtime_function(b, ctx_p, "alloc_result", fnty.as_pointer())
                 data = b.call(
-                    fptr, [b.bitcast(ctx_p, _i8p), n, ir.Constant(_i64, 64), owner]
+                    fptr,
+                    [b.bitcast(ctx_p, _i8p), n, ir.Constant(_i64, 64), slot(3, _i8p)],
                 )
-                # fill the PtArray: data, owner, shape, strides
+                # fill the PtArray: data (the owner field has its handle), shape, strides
                 b.store(data, slot(0, _i8p))
-                b.store(b.load(owner), slot(3, _i8p))
                 packed = [None] * ndim
                 acc = ir.Constant(_i64, itemsize)
                 for d in reversed(order):
@@ -354,7 +355,7 @@ class _CFunc(CFunc):
 
 
 # bump when the generated wrapper changes
-CACHE_VERSION = 10
+CACHE_VERSION = 11
 
 
 def numba_kernel(node, orders=None):

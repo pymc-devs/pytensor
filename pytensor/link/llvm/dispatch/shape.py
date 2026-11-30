@@ -7,7 +7,7 @@ from pytensor.compile.ops import DeepCopyOp, TypeCastingOp
 from pytensor.link.llvm.codegen.array import Array
 from pytensor.link.llvm.codegen.num import cast
 from pytensor.link.llvm.layout import PACKED, Layout, Stride
-from pytensor.link.llvm.registry import llvm_emit, llvm_layout
+from pytensor.link.llvm.registry import default_layouts, llvm_emit, llvm_layout
 from pytensor.link.llvm.types import element_type
 from pytensor.tensor.basic import ScalarFromTensor, TensorFromScalar
 from pytensor.tensor.elemwise import DimShuffle
@@ -39,7 +39,9 @@ def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     """A view that is its input, for the output's possibly more static shape."""
     x = input_layouts[0]
     # A cast of a value without data, like the xtensor rng casts, has no layout.
-    return [None if x is None else x.for_shape(node.outputs[0].type.shape)]
+    if x is None:
+        return default_layouts(node)
+    return [x.for_shape(node.outputs[0].type.shape)]
 
 
 @llvm_emit.register(DimShuffle)

@@ -56,19 +56,40 @@ class LayoutContext:
 def llvm_layout(
     op: Op, node: Apply, input_layouts: list[Layout | None], ctx: LayoutContext
 ) -> list[Layout | None]:
-    """Return the layout of each output of `node`, given its inputs' layouts. `ctx`
-    has what else it may need: an OpFromGraph's emitter plans its graph
-    (`ctx.plan_graph`), and the layouts are the plan's.
+    """Return the layout of each output of `node`, given its inputs' layouts (None for
+    an output without one: not a tensor). `ctx` has what else it may need: an
+    OpFromGraph's emitter plans its graph (`ctx.plan_graph`), and the layouts are the
+    plan's.
 
-    None leaves an output to the default: C-contiguous new memory, or nothing known for
-    a view (an output the `view_map` lists). An emitter may write an output into an
-    input it destroys (`TensorOutput.overwrite`) only where the input's layout implies
-    the one declared here: one that does declares the input's (`overwritten_layout`).
+    This default (`default_layouts`): C for new memory, nothing known for an output
+    the `view_map` lists. An emitter may write an output into an input it destroys
+    (`TensorOutput.overwrite`) only where the input's layout implies the one declared
+    here: one that does declares the input's (`overwritten_layout`).
 
-    New memory is allocated in a packed layout; one that isn't packed means any strides,
-    and the memory is allocated C-contiguous. A view's layout must be true of the view
-    the emitter builds: `TensorOutput.set_view` relies on it."""
-    return [None] * len(node.outputs)
+    New memory is allocated exactly in the layout declared, which must be packed. An
+    output that may be a view can declare less (some strides unknown); where it is a
+    copy, the copy is packed in a layout that implies it (`Layout.allocation`). A view's
+    layout must be true of the view the emitter builds: `TensorOutput.set_view` relies
+    on it."""
+    return default_layouts(node)
+
+
+def default_layouts(node: Apply) -> list[Layout | None]:
+    """The default layout of each output of `node`: C for new memory, nothing known for
+    an output the `view_map` lists, None for an output that isn't a tensor."""
+    layouts: list[Layout | None] = []
+    for k, var in enumerate(node.outputs):
+        ndim = getattr(var.type, "ndim", None)
+        if ndim is None:
+            layouts.append(None)
+        elif node.op.view_map.get(k):
+            # view_map redesign: unknown because the output may be a view or a copy, and
+            # the layout must cover both. An output that is always a view could declare
+            # what the view is (from its input's layout) and never need a copy's.
+            layouts.append(Layout.dynamic(ndim))
+        else:
+            layouts.append(Layout.c(ndim))
+    return layouts
 
 
 @singledispatch
@@ -155,6 +176,7 @@ def node_emit(
 __all__ = [
     "LayoutContext",
     "can_generate",
+    "default_layouts",
     "has_emitter",
     "llvm_emit",
     "llvm_layout",

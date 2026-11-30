@@ -695,8 +695,10 @@ impl<'a> OutSlot<'a> {
         }
         let itemsize = self.dtype.itemsize();
         let n = checked_nbytes(shape, itemsize).ok_or_else(|| bad_size("output", shape))?;
-        let buf = ctx
-            .alloc(n)
+        // (memory of the kind the caller asked for in the owner field: `alloc_result`)
+        let mut handle = self.raw.owner as *mut u8;
+        let data = ctx
+            .alloc_result(n, &mut handle)
             .ok_or_else(|| format!("could not allocate {n} bytes"))?;
         let (out_shape, out_strides) = self.storage();
         out_shape.copy_from_slice(shape);
@@ -705,12 +707,12 @@ impl<'a> OutSlot<'a> {
             out_strides[a] = stride;
             stride = stride.saturating_mul(shape[a].max(1));
         }
-        let (data, dtype) = (buf.data(), self.dtype);
+        let dtype = self.dtype;
         self.raw.data = data;
-        self.raw.owner = buf.into_raw();
+        self.raw.owner = handle as *mut PtBuffer;
         let (shape, strides) = self.into_storage();
-        // SAFETY: a new buffer of this shape, packed in `order` (each axis's stride is
-        // the size of the axes inside it), 64-byte aligned. Its one reference is in the
+        // SAFETY: new memory of this shape, packed in `order` (each axis's stride is
+        // the size of the axes inside it), 64-byte aligned. What releases it is in the
         // output's header, which nobody touches during `'a` (the slot is gone), so the
         // memory stays, and it is ours alone.
         Ok(unsafe { PtArrayMut::new(data, shape, strides, dtype) })

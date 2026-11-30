@@ -37,7 +37,12 @@ from typing import TYPE_CHECKING
 import pytensor.scalar as ps
 from pytensor.link.llvm.codegen.array import Array, advance
 from pytensor.link.llvm.codegen.context import Codegen
-from pytensor.link.llvm.codegen.destination import Captured, OutputDestination
+from pytensor.link.llvm.codegen.destination import (
+    Captured,
+    OutputDestination,
+    TemporaryDestination,
+    check_shape,
+)
 from pytensor.link.llvm.codegen.interface import (
     EmitterInput,
     EmitterOutput,
@@ -340,11 +345,6 @@ def _copy_untraced_states(cg, op, inputs, outputs) -> list[TensorOutput | None]:
 # ------------------------------------------------------------------ the body's outputs
 
 
-def _check_shape(cg, shape, row_shape, message):
-    for n, m in zip(shape, row_shape, strict=True):
-        cg.check(cg.b.eq(n, m), message)
-
-
 @dataclass
 class _StateRow(OutputDestination):
     """Where the body writes a new value of a traced state (one of its write taps).
@@ -369,7 +369,7 @@ class _StateRow(OutputDestination):
     def allocate(self, shape: list) -> Array:
         cg = self.cg
         message = "Scan: a body output has another shape than its rows"
-        _check_shape(cg, shape, self.row.shape, message)
+        check_shape(cg, shape, self.row.shape, message)
         known = self.in_place.const_int
         if known == 1:
             self.target = self.row
@@ -414,8 +414,8 @@ class _NitSotRow(OutputDestination):
         b, nit = self.cg.b, self.nit
         buffer = nit.buffer
         if buffer is None:
-            buffer = nit.output.allocate_once([nit.stored_rows, *shape])
-        _check_shape(
+            buffer = nit.output.destination.allocate_once([nit.stored_rows, *shape])
+        check_shape(
             self.cg,
             shape,
             buffer.shape[1:],
@@ -430,29 +430,20 @@ class _NitSotRow(OutputDestination):
 
 
 @dataclass
-class _UntracedState(OutputDestination):
+class _UntracedState(TemporaryDestination):
     """Where the body writes the next value of an untraced state.
 
     The value goes into temporary memory. It replaces the state when the iteration is
     done (`finish`): until then the iteration may still read the current value."""
 
-    cg: Codegen
-    out: TensorOutput
-    value: Array | None = None
-
-    @property
-    def scalar_type(self):
-        return self.out.scalar_type
-
-    def allocate(self, shape: list) -> Array:
-        self.value = self.cg.temporary(self.out.scalar_type, shape)
-        return self.value
+    out: TensorOutput | None = None
 
     def finish(self) -> None:
-        if self.value is None:
+        if self.array is None or self.out is None:
             raise ValueError("an output was never set")
         # (in new memory if its shape changed)
-        self.out.reallocate(list(self.value.shape)).copy_from(self.cg, self.value)
+        state = self.out.destination.reallocate(list(self.array.shape))
+        state.copy_from(self.cg, self.array)
 
 
 # ------------------------------------------------------------------ after the loop
@@ -478,7 +469,7 @@ def _rotate_and_trim(cg, out, buffer: Array, trace_len, is_while: bool):
             _row_range(b, buffer, rest, shift).copy_from(cg, head)
     with b.if_(b.and_(b.not_(circular), b.sgt(n, trace_len))):
         if is_while:
-            out.truncate(trace_len)
+            out.destination.truncate(trace_len)
         else:
             _fill_zero(cg, _row_range(b, buffer, trace_len, b.sub(n, trace_len)))
 
@@ -541,7 +532,7 @@ def emit_scan(
         body_layouts[k] = _row_layout(s.buffer)
     for k, out in zip(untraced_in_at, untraced, strict=True):
         if out is not None:
-            body_layouts[k] = out.allocated_layout
+            body_layouts[k] = out.destination.allocated_layout
     for k, a in zip(op.inner_non_seqs(ins), non_sequences, strict=True):
         if isinstance(a, Array):
             body_layouts[k] = a.layout
@@ -593,8 +584,8 @@ def emit_scan(
                 untraced_in_at, untraced_out_at, untraced, strict=True
             ):
                 if out is not None:
-                    args[k_in] = out.current()
-                    results[k_out] = _UntracedState(cg, out)
+                    args[k_in] = out.destination.current()
+                    results[k_out] = _UntracedState(cg, out.scalar_type, out=out)
             # cond_type is only set for while-loops.
             if cond_type is not None:
                 cond = Captured(cg, cond_type)
@@ -625,10 +616,12 @@ def emit_scan(
         buffer = nit.buffer
         if buffer is None:
             # allocated by the first iteration; if none ran: an empty array
-            buffer = nit.output.allocate_once([nit.n_rows, *(b.i64(0),) * nit.row_ndim])
+            buffer = nit.output.destination.allocate_once(
+                [nit.n_rows, *(b.i64(0),) * nit.row_ndim]
+            )
         _rotate_and_trim(cg, nit.output, buffer, steps_run, info.as_while)
         with b.if_(b.eq(nit.n_rows, 0)):
-            nit.output.truncate(nit.n_rows)
+            nit.output.destination.truncate(nit.n_rows)
 
 
 __all__ = ["emit_scan", "register"]

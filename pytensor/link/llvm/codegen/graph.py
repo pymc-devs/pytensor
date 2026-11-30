@@ -25,16 +25,14 @@ from pytensor.graph.basic import Apply
 from pytensor.link.llvm.codegen.array import Array, Slot
 from pytensor.link.llvm.codegen.context import Codegen
 from pytensor.link.llvm.codegen.destination import (
-    ProvidedDestination,
     ScalarDestination,
-    SlotDestination,
 )
 from pytensor.link.llvm.codegen.interface import (
     EmitterOutput,
     ScalarOutput,
     TensorOutput,
 )
-from pytensor.link.llvm.codegen.node import NodeFunction, node_function, param_types
+from pytensor.link.llvm.codegen.node import NodeFunction, function_of, node_function
 from pytensor.link.llvm.codegen.num import constant, store
 from pytensor.link.llvm.codegen.types import ir, ir_type, memory_type
 from pytensor.link.llvm.layout import Layout
@@ -46,6 +44,7 @@ from pytensor.link.llvm.types import ScalarRepr, TensorRepr, element_type, repr_
 if TYPE_CHECKING:
     from pytensor.graph.type import Type
     from pytensor.link.llvm.codegen.destination import OutputDestination
+    from pytensor.link.llvm.codegen.interface import EmitterInput
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
     from pytensor.link.llvm.planning.plan import PlannedGraph, Step, ValueId
     from pytensor.scalar.basic import ScalarType
@@ -204,7 +203,7 @@ class GraphFunction:
             profile=profile,
         )
         for slot in held:
-            cg.release_later(slot.field(b, Slot.OWNER))
+            cg.release_later(slot.field(b, Slot.RELEASE))
 
         for k, (value_id, out) in enumerate(
             zip(planned.out_ids, destinations, strict=True)
@@ -265,29 +264,22 @@ def build_graph_function(
         if not output.is_tensor or output.aliased_inputs:
             raise NotImplementedError(f"function outputs can't be {output}")
     signature = Signature(tuple(in_reprs), tuple(outputs))
-    fn = unit.module.function(name, param_types(signature), ir.i32, debug_name=name)
-    b = fn.builder()
-    params = iter(fn.params)
-    ctx, config = next(params), next(params)
-    cg = Codegen(b, ctx, config, unit, name=name)
-    inputs: list[Array | ir.Value | None] = []
-    for pos, representation in enumerate(in_reprs):
-        a = Array.unpack(b, representation, next(params))
-        a.base, a.writable = pos, False
-        inputs.append(a)
-    outs: list[OutputDestination | None] = [
-        ProvidedDestination(cg, Array.unpack(b, output.tensor, v))
-        if output.passing is Passing.CALLER_BUFFER
-        else SlotDestination.for_output(cg, v, output)
-        for output, v in zip(outputs, params, strict=True)
-    ]
-    # (temporaries are freed before the function returns)
-    with cg.scratch_scope(function=True):
+    bound: list[GraphFunction] = []
+
+    def body(
+        cg: Codegen,
+        inputs: list[EmitterInput],
+        destinations: list[OutputDestination | None],
+    ) -> None:
         graph = GraphFunction.bind(cg, planned, name)
         cells = None if profile is None else unit.links.link_array(profile, share=False)
-        graph.emit_call(cg, inputs, outs, profile=cells)
-    b.ret(0)
-    return NodeFunction(fn, signature, unit.links, constants=graph.entries)
+        graph.emit_call(cg, inputs, destinations, profile=cells)
+        bound.append(graph)
+
+    # (not inlined: the program's kernel wrapper calls it)
+    function = function_of(unit, name, in_types, signature, body, inline=False)
+    function.constants = bound[0].entries
+    return function
 
 
 # ------------------------------------------------------------------ emitting the steps
@@ -328,8 +320,6 @@ class _SlotRead:
     value_id: ValueId
     slot: Slot
     output: Output
-    #: it is scratch memory of the generated node (freed with the surrounding scope)
-    in_scratch: bool = False
 
 
 def _bind_constants(
@@ -465,19 +455,11 @@ def _emit_steps(
                     if slot is not None:
                         into_slot[j] = slot
                         written.add(value_id)
-        # results the node allocates that go nowhere else: its scratch memory
-        scratch = {
-            j
-            for j, (_, output) in enumerate(results)
-            if output.passing is Passing.CALLEE_SLOT and j not in into_slot
-        }
-
         function = node_function(
             cg.unit,
             f"{name}_n{n}",
             step.node,
             signature,
-            scratch_outputs=frozenset(scratch),
             parallel=cg.parallel,
             module=cg.unit.own_modules[step] if step.own_module else None,
         )
@@ -538,17 +520,17 @@ def _emit_steps(
                 scalar_reads.append((value_id, pointer, scalar_ir_type))
             else:
                 ndim = output.tensor.ndim
-                # A result in scratch memory, or a view, has no runtime buffer.
-                in_scratch = j in function.in_scratch
                 if j in into_slot:
                     slot = into_slot[j]
                 else:
+                    # a result that goes nowhere else is a temporary: if new memory,
+                    # it is scratch memory (released like a buffer: its handle)
                     slot = Slot.alloca(b, ndim)
-                    if not in_scratch:
-                        owned[value_id] = slot
-                        held_at[value_id] = len(held_at)
+                    slot.mark_temporary(b)
+                    owned[value_id] = slot
+                    held_at[value_id] = len(held_at)
                 args.append(slot.pointer)
-                slot_reads.append(_SlotRead(value_id, slot, output, in_scratch))
+                slot_reads.append(_SlotRead(value_id, slot, output))
 
         if profile is not None:
             with b.if_(profiling):
@@ -566,14 +548,14 @@ def _emit_steps(
             if read.value_id in owned:
                 assert held is not None
                 entry = b.gep(ir.ptr, held, held_at[read.value_id])
-                b.store(read.slot.owner(b), entry)
+                b.store(read.slot.handle(b), entry)
         failed = b.ne(rc, 0)
         with b.if_(failed):
             b.rt_error_context(ctx, " ".join(step.description.split())[:200])
             if held_at:
                 assert held is not None
                 with b.loop(b.i64(len(held_at))) as i:
-                    b.rt_decref(ctx, b.load(ir.ptr, b.gep(ir.ptr, held, i)))
+                    b.rt_release(ctx, b.load(ir.ptr, b.gep(ir.ptr, held, i)))
             b.ret(rc)
 
         for value_id, pointer, scalar_ir_type in scalar_reads:
@@ -590,10 +572,6 @@ def _emit_steps(
                     for a in signature.alias_arguments(read.output)
                 ]
                 _maybe_view(b, array, sources, read.slot)
-            if read.in_scratch:
-                # The owner of a result in scratch memory is the scratch memory, see
-                # `SlotDestination.in_scratch_memory`.
-                cg.free_later(read.slot.owner(b))
         for value_id in release_after.get(n, ()):
             slot = owned.pop(value_id, None)
             if slot is not None:
@@ -611,12 +589,17 @@ def _maybe_view(
     `a` was returned through `slot` by a node that may return a view of `sources`
     (some of its inputs). If all of `sources` lie in the memory of the same graph input,
     `a` may too: `a.base` is set to that input. Whether it really is a view is only
-    known at run time: when the slot has no owner (a view has none, new memory does).
-    `a.base_if` is set to that condition."""
+    known at run time: when the slot has nothing to release (a view has nothing, new
+    memory has its handle).
+    `a.base_if` is set to that condition.
+
+    view_map redesign: for an output `view_map` says is always a view, the condition
+    is true when generating: no handle to test and no copy branch where it leaves the
+    graph."""
     bases = {s.base if isinstance(s, Array) else None for s in sources}
     if len(bases) != 1 or None in bases:
         return
-    really = b.eq(slot.owner(b), b.null())
+    really = b.eq(slot.handle(b), b.null())
     for s in sources:
         if isinstance(s, Array) and s.base_if is not None:
             really = b.and_(really, s.base_if)

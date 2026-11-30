@@ -167,10 +167,14 @@ def build_kernel_wrapper(
             call_args.append(read(n_in + k, output.tensor))
         else:
             slot = Slot.alloca(b, output.tensor.ndim)
+            # the kind of memory the caller asks for (its owner field: a release
+            # handle, `rt_alloc_result`)
+            asked = field(arg(n_in + k), PtArray.OWNER)
+            b.store(asked, slot.field(b, Slot.RELEASE))
             call_args.append(slot.pointer)
             slots.append((k, output, slot))
     rc = b.call(node_function.function, call_args)
-    # copy the slots back, also on failure (the caller releases owners)
+    # copy the slots back, also on failure (the caller releases what they hold)
     for k, output, slot in slots:
         p = arg(n_in + k)
         b.store(
@@ -182,12 +186,13 @@ def build_kernel_wrapper(
         for a in range(output.tensor.ndim):
             b.store(b.load(ir.i64, b.gep(ir.i64, lp, a)), b.gep(ir.i64, shape_p, a))
             b.store(b.load(ir.i64, b.gep(ir.i64, sp, a)), b.gep(ir.i64, strides_p, a))
-        owner = slot.owner(b)
+        # the owner of the kernel ABI: what keeps the data alive. For new memory, its
+        # release handle; a view lies in the input's buffer, unless it is new memory.
+        # (With several inputs it may alias, a view's owner stays null: the caller
+        # keeps all of them alive.)
+        owner = slot.handle(b)
         alias_arguments = signature.alias_arguments(output)
         if len(alias_arguments) == 1:
-            # a view lies in the input's buffer, unless the kernel allocated one. (With
-            # several inputs it may alias, a view's owner stays null: the caller keeps
-            # all of them alive.)
             mine = b.ne(owner, b.null())
             input_owner = field(arg(alias_arguments[0]), PtArray.OWNER)
             owner = b.select(mine, owner, input_owner)

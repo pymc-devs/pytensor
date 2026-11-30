@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pytensor.link.llvm.codegen.array import Array, Slot, size
+from pytensor.link.llvm.codegen.array import Array, Slot, size, temporary_handle
 from pytensor.link.llvm.codegen.context import Codegen
 from pytensor.link.llvm.codegen.num import load
 from pytensor.link.llvm.codegen.types import ir
@@ -77,27 +77,39 @@ class OutputDestination:
         producer must allocate it there."""
         return None
 
-    # ---- behind `TensorOutput`'s methods for ops that run an inner graph
+    # ---- for outputs built up over a loop (a Scan's: `output.destination`)
 
     def allocate_once(self, shape: list[ir.Value]) -> Array:
-        """`TensorOutput.allocate_once`."""
+        """Return the result's memory, allocated now with `shape` unless it already
+        was when this code runs (by an earlier iteration of a loop, or `allocate`).
+
+        For a shape only an iteration knows: the first one allocates, the others get
+        the same memory."""
         raise NotImplementedError(f"{type(self).__name__}: allocate_once")
 
     def reallocate(self, shape: list[ir.Value]) -> Array:
-        """`TensorOutput.reallocate`."""
+        """Return memory of `shape` for the result: new memory if the result had
+        another shape when this code runs, else the memory it has. What it held is
+        lost; the old memory stays readable until the innermost `scratch_scope` ends.
+
+        For a result whose shape may change from one iteration to the next (a Scan's
+        untraced state). Fails at run time for memory the caller provides."""
         raise NotImplementedError(f"{type(self).__name__}: reallocate")
 
     def truncate(self, length: ir.Value) -> None:
-        """`TensorOutput.truncate`."""
+        """Shorten the result's first axis to `length` (when this code runs; its
+        strides stay). For a result allocated longer than it turned out (a while-loop's
+        trace)."""
         raise NotImplementedError(f"{type(self).__name__}: truncate")
 
     def current(self) -> Array:
-        """`TensorOutput.current`."""
+        """Return the result's memory as it is when this code runs (after `allocate`,
+        `allocate_once` or `reallocate`), in `allocated_layout`."""
         raise NotImplementedError(f"{type(self).__name__}: current")
 
     @property
     def allocated_layout(self) -> Layout:
-        """`TensorOutput.allocated_layout`."""
+        """The layout of the memory `allocate` returns (and `current`)."""
         raise NotImplementedError(f"{type(self).__name__}: allocated_layout")
 
 
@@ -178,11 +190,9 @@ class SlotDestination(OutputDestination):
     scalar_type: ScalarType
     #: Positions of the node inputs the result may be a view of.
     aliased_inputs: tuple[int, ...] = ()
-    #: Allocate in the scratch memory of the surrounding compiled unit instead of a
-    #: runtime buffer. The slot's owner is then that scratch memory, which the unit
-    #: frees (`_emit_steps`).
-    in_scratch_memory: bool = False
-    #: The packed layout `allocate` produces. None: C-contiguous.
+    #: The packed layout `allocate` produces: the required one, or for a result that
+    #: may be a view one that implies it (`Layout.allocation`). None: no new memory has
+    #: the required layout (the result can only be a view).
     allocation_layout: Layout | None = None
     #: The layout the result must have, a view or new memory.
     required_layout: Layout | None = None
@@ -198,33 +208,29 @@ class SlotDestination(OutputDestination):
         pointer: ir.Value,
         output: Output,
         aliased_inputs: tuple[int, ...] = (),
-        in_scratch_memory: bool = False,
         alias_scopes: tuple[str, list[str]] | None = None,
     ) -> SlotDestination:
         """Create the destination of `output`, a signature `Output` passed in the slot
         at `pointer`.
 
-        New memory is allocated in the output's layout if that layout fixes every
-        stride (it is packed). Otherwise it is allocated C-contiguous, which then
-        implies the output's layout."""
+        New memory is allocated in the output's layout, which is packed for new memory;
+        a copy of what may be a view in a packed layout that implies it."""
         representation = output.tensor
         layout = representation.layout
-        packed = layout.fully_packed(representation.shape)
+        itemsize = np.dtype(representation.scalar_type.dtype).itemsize
         return cls(
             cg,
             Slot(pointer, representation.ndim),
             representation.scalar_type,
             aliased_inputs=aliased_inputs,
-            in_scratch_memory=in_scratch_memory,
-            allocation_layout=layout if packed else None,
+            allocation_layout=layout.allocation(list(representation.shape), itemsize),
             required_layout=layout,
             alias_scopes=alias_scopes,
         )
 
     def slot_for_new_memory(self, representation: TensorRepr) -> Slot | None:
-        # Memory in scratch is freed by the surrounding unit; memory a kernel allocated
-        # into the slot would not be. And the new memory must have the required layout.
-        if self.in_scratch_memory or self.required_layout is None:
+        # (the new memory must have the required layout)
+        if self.required_layout is None:
             return None
         shape, size = (
             representation.shape,
@@ -236,28 +242,24 @@ class SlotDestination(OutputDestination):
         return self.slot
 
     def allocate(self, shape: list[ir.Value]) -> Array:
-        """Allocate a buffer of `shape` in `allocation_layout`, owned by the slot.
+        """Allocate memory of `shape` in `allocation_layout`, of the kind the slot's
+        release handle asks for (`rt_alloc_result`: scratch memory for a temporary of
+        the caller, else a buffer), which then releases it.
 
         A result that may be a view can still be new memory (a reshape of a
-        non-contiguous array): the slot's owner tells the caller which it is."""
+        non-contiguous array): the release handle tells the caller which it is."""
+        if self.allocation_layout is None:
+            raise ValueError(
+                f"no new memory has the layout {self.required_layout} of this result"
+            )
         cg, b = self.cg, self.cg.b
-        if self.in_scratch_memory:
-            # The unit reads it after this node's function returned, and frees it.
-            array = cg.temporary(
-                self.scalar_type, shape, self.allocation_layout, escapes=True
-            )
-            self._write(array.data, array.shape, array.strides)
-            b.store(array.data, self.slot.field(b, Slot.OWNER))
-        else:
-            nbytes = b.mul(
-                size(b, shape), np.dtype(self.scalar_type.dtype).itemsize, nsw=True
-            )
-            data = b.rt_alloc(cg.ctx, nbytes, self.slot.field(b, Slot.OWNER))
-            cg.check(b.ne(data, b.null()), None)
-            array = Array.packed(
-                b, self.scalar_type, data, shape, self.allocation_layout
-            )
-            self._write(data, shape, array.strides)
+        nbytes = b.mul(
+            size(b, shape), np.dtype(self.scalar_type.dtype).itemsize, nsw=True
+        )
+        data = b.rt_alloc_result(cg.ctx, nbytes, self.slot.field(b, Slot.RELEASE))
+        cg.check(b.ne(data, b.null()), None)
+        array = Array.packed(b, self.scalar_type, data, shape, self.allocation_layout)
+        self._write(data, shape, array.strides)
         if self.alias_scopes is not None:
             b.mark_array(array.data, *self.alias_scopes)
         self.done = True
@@ -294,8 +296,11 @@ class SlotDestination(OutputDestination):
 
     def set_view(self, array: Array) -> None:
         """Put `array` into the slot as it is, for a caller that knows the result may
-        be this view (a compiled unit, which checks at run time)."""
+        be this view (a compiled unit, which checks at run time). A view has nothing
+        to release."""
         self._write(array.data, array.shape, array.strides)
+        b = self.cg.b
+        b.store(b.null(), self.slot.field(b, Slot.RELEASE))
         self.done = True
 
     def finish(self) -> None:
@@ -316,12 +321,17 @@ class SlotDestination(OutputDestination):
             differs = b.or_(differs, b.ne(wanted, length))
         if differs.const_int == 0:
             return current
-        old_owner = b.alloca(ir.ptr)
-        b.store(b.null(), old_owner)
+        old = b.alloca(ir.ptr)
+        b.store(b.null(), old)
         with b.if_(differs):
-            b.store(self.slot.owner(b), old_owner)
+            b.store(self.slot.handle(b), old)
+            # ask for new memory of the old one's kind: scratch if its handle is
+            # tagged as scratch (the low bit), else a buffer
+            field = self.slot.field(b, Slot.RELEASE)
+            tagged = b.ne(b.and_(b.load(ir.i64, field), b.i64(1)), b.i64(0))
+            b.store(b.select(tagged, temporary_handle(b), b.null()), field)
             self.allocate(shape)
-        cg.release_later(old_owner)
+        cg.release_later(old)
         return self.current()
 
     def truncate(self, length: ir.Value) -> None:
@@ -335,7 +345,9 @@ class SlotDestination(OutputDestination):
 
     @property
     def allocated_layout(self) -> Layout:
-        return self.allocation_layout or Layout.c(self.ndim)
+        if self.allocation_layout is None:
+            raise ValueError("this result is never allocated")
+        return self.allocation_layout
 
     @property
     def ndim(self) -> int:
@@ -345,6 +357,16 @@ class SlotDestination(OutputDestination):
         self, data: ir.Value, shape: Sequence[ir.Value], strides: Sequence[ir.Value]
     ) -> None:
         self.slot.write(self.cg.b, data, shape, strides)
+
+
+def check_shape(
+    cg: Codegen, shape: Sequence[ir.Value], expected: Sequence[ir.Value], message: str
+) -> None:
+    """Fail with `message` where the lengths `shape` aren't `expected` (a result
+    written into memory a destination picked, such as a row of a loop's output)."""
+    for n, m in zip(shape, expected, strict=True):
+        if n.const_int is None or n.const_int != m.const_int:
+            cg.check(cg.b.eq(n, m), message)
 
 
 @dataclass
@@ -430,4 +452,4 @@ class Captured(OutputDestination):
         return self.value
 
 
-__all__ = ["Captured", "OutputDestination", "TemporaryDestination"]
+__all__ = ["Captured", "OutputDestination", "TemporaryDestination", "check_shape"]

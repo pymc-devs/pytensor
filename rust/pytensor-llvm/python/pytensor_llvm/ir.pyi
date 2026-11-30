@@ -384,6 +384,15 @@ class Builder:
         """
     def rt_decref(self, ctx: Value, buffer: Value) -> None:
         """Give up a buffer reference (`buffer`: a PtBuffer pointer, may be null)."""
+    def rt_alloc_result(self, ctx: Value, nbytes: Operand, handle: Value) -> Value:
+        """The memory of a result of `nbytes` (i64), 64-byte aligned, of the kind the
+        release handle at `handle` asks for (`TEMPORARY`: scratch memory; else a new
+        buffer). Writes what releases it to `handle` and returns the data pointer (null
+        on failure, with the error set).
+        """
+    def rt_release(self, ctx: Value, handle: Value) -> None:
+        """Give up what the release handle `handle` holds (null: nothing; a buffer
+        reference; scratch memory)."""
     def rt_error_context(self, ctx: Value, context: str) -> None:
         """Prefix the error reported on `ctx` with `context` ("context: message")."""
     def rt_clock_ns(self) -> Value:

@@ -27,7 +27,12 @@ from pytensor.link.llvm.codegen.call import Kernel, call_node_kernel
 from pytensor.link.llvm.codegen.interface import TensorOutput
 from pytensor.link.llvm.kernels.rust import rust_kernel
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.registry import has_emitter, llvm_emit, llvm_layout
+from pytensor.link.llvm.registry import (
+    default_layouts,
+    has_emitter,
+    llvm_emit,
+    llvm_layout,
+)
 from pytensor.link.llvm.types import is_absent
 
 
@@ -46,7 +51,7 @@ def layout(
     input layouts, else numba's (the default, C)."""
     kernel = _rust(node, input_layouts, ctx.options.linalg_parallel)
     if kernel is None:
-        return [None] * len(node.outputs)
+        return default_layouts(node)
     return _rust_layouts(kernel, node)
 
 

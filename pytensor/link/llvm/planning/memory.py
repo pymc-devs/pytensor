@@ -12,6 +12,11 @@ at run time. So a value may be in several buffers: its own, and those of the val
 may be a view of. A buffer is free after the last step that reads any value that may
 be in it.
 
+view_map redesign: with `view_map` able to say "always a view", and in-place writes
+declared as such views of the destroyed input, a sure view would be in its base's
+buffer only: no buffer of its own, no allocation, and its base's lifetime extended as
+now.
+
 For example, if step 0 writes `y = exp(x)` into memory it is given, step 1 returns
 `z = y.T`, which may be a view of `y`, and step 2 reads `z`:
 

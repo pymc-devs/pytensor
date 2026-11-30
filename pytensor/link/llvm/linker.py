@@ -57,6 +57,7 @@ class LLVMLinker(JITLinker):
         "numba_fallback",
         "input_layout",
         "check_layouts",
+        "check_memory",
         "parallel",
         "linalg_parallel",
         "debug_info",
@@ -73,6 +74,7 @@ class LLVMLinker(JITLinker):
         numba_fallback=True,
         input_layout="any",
         check_layouts=False,
+        check_memory=False,
         parallel=True,
         linalg_parallel=False,
         debug_info=False,
@@ -84,6 +86,7 @@ class LLVMLinker(JITLinker):
         self.numba_fallback = numba_fallback
         self.input_layout = input_layout
         self.check_layouts = check_layouts
+        self.check_memory = check_memory
         self.parallel = parallel
         self.linalg_parallel = linalg_parallel
         self.debug_info = debug_info

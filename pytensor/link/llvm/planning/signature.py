@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pytensor.graph.basic import Apply
-from pytensor.link.llvm.layout import Layout, new_memory_layout
+from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.types import (
     NoneRepr,
     Representation,
@@ -171,14 +171,23 @@ def can_update_in_place(node: Apply, output: int, input: int) -> bool:
 def view_inputs(node: Apply, output: int) -> tuple[int, ...]:
     """Return the positions of the inputs output `output` of `node` may be a view of:
     what the op's `view_map` says, nothing else (an OpFromGraph that hands an input on
-    without declaring it copies it)."""
+    without declaring it copies it).
+
+    view_map redesign: "may be" is all `view_map` can say. With `{0: [i]}` meaning
+    always a view and `{0: [i, None]}` maybe, a sure view needs no slot, no release
+    handle and no run-time view check (see `node_outputs`)."""
     return tuple(node.op.view_map.get(output, ()))
 
 
 def destroyed_inputs(node: Apply, output: int) -> tuple[int, ...]:
     """Return the position of the input output `output` of `node` may be written into
     (the first the op's `destroy_map` lists that `can_update_in_place`), or (). The
-    code running the node decides whether it is."""
+    code running the node decides whether it is.
+
+    view_map redesign: `destroy_map` mixes "this input's contents are clobbered" with
+    "the output may live there". With destroyed inputs a set of their own and the
+    output's place in `view_map`, an output written in place is a plain (sure) view of
+    the destroyed input, decided by the op rather than here and by the emitter."""
     for k in node.op.destroy_map.get(output, ()):
         if can_update_in_place(node, output, k):
             return (k,)
@@ -191,13 +200,22 @@ def overwritten_layout(
     """For an op's `llvm_layout`: the layout output `output` declares if its emitter
     writes it into the memory of an input it destroys (`TensorOutput.overwrite`),
     which it may only where the input's layout implies the declared one. That is the
-    input's layout, where new memory can have it too (`new_memory_layout`). None if
-    the output can't overwrite an input."""
+    input's layout, where a copy can have it too (`Layout.allocation`), else nothing
+    known. None if the output can't overwrite an input."""
     destroyed = destroyed_inputs(node, output)
     if not destroyed:
         return None
-    layouts = known_layouts(node, input_layouts)
-    return new_memory_layout(layouts[destroyed[0]], node.outputs[output].type)
+    # view_map redesign: the copy is only possible because the emitter may still
+    # decide not to overwrite; an output that surely is the input's memory would just
+    # have the input's layout.
+    t = node.outputs[output].type
+    layout = known_layouts(node, input_layouts)[destroyed[0]]
+    if (
+        layout is None
+        or layout.allocation(list(t.shape), t.numpy_dtype.itemsize) is None
+    ):
+        return Layout.dynamic(t.ndim)
+    return layout
 
 
 def node_outputs(
@@ -210,8 +228,10 @@ def node_outputs(
     it gives them (`registry.node_layouts`, for `ctx`; default: one that plans
     nothing).
 
-    * Its layout is that one, or the default: C for new memory, nothing known for a
-      view.
+    * Its layout is that one (every tensor output has one). New memory is allocated
+      packed: in that layout, or for a layout declared to cover writing into an input
+      this signature doesn't allow, in a packed one that implies it
+      (`Layout.allocation`).
     * It may alias the inputs its `view_map` lists, and the input it may overwrite: one
       that is `writable` (its op destroys it) and whose layout implies the output's,
       so that the layout is the same whether it is overwritten or not (an op whose
@@ -232,8 +252,7 @@ def node_outputs(
             continue
         viewed = view_inputs(node, position)
         if layout is None:
-            ndim = var.type.ndim
-            layout = Layout.dynamic(ndim) if viewed else Layout.c(ndim)
+            raise ValueError(f"{node.op}: no layout for output {position}")
         shape, itemsize = var.type.shape, var.type.numpy_dtype.itemsize
         aliased = viewed + tuple(
             k
@@ -243,6 +262,22 @@ def node_outputs(
             and (overwritten := input_layouts[k]) is not None
             and overwritten.implies(layout, shape, itemsize)
         )
+        # new memory is allocated in a packed layout: the declared one, or one that
+        # implies it (an output declared to cover writing into an input, which this
+        # signature doesn't allow)
+        if not aliased:
+            allocated = layout.allocation(list(shape), itemsize)
+            if allocated is None:
+                raise ValueError(
+                    f"{node.op}: output {position} is new memory, but no new memory "
+                    f"has its declared layout {layout.describe(shape)}"
+                )
+            layout = allocated
+        # view_map redesign: every output that may alias an input goes through a slot,
+        # since the caller can't know whether it gets a view or new memory. A sure view
+        # needs no slot (the caller could even compute it itself), and a static output
+        # written in place surely into a destroyed input could be passed that input's
+        # memory as a caller buffer. Static graphs would then have no slots at all.
         if aliased or not representation.static:
             passing = Passing.CALLEE_SLOT
         else:

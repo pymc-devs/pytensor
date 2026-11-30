@@ -1,5 +1,8 @@
 """Temporary memory of generated code: the stack for small static sizes, else scratch."""
 
+import re
+from collections import Counter
+
 import numpy as np
 import pytest
 
@@ -46,17 +49,15 @@ def test_small_static_temporaries_are_on_the_stack():
     assert "align 64" in m.ir()
 
 
-def test_large_dynamic_and_escaping_temporaries_are_scratch():
-    """Scratch memory is freed when its scope ends, last first; memory that escapes is
-    the caller's to free."""
+def test_large_and_dynamic_temporaries_are_scratch():
+    """Scratch memory is freed when its scope ends, last first."""
     m, b, cg, n = codegen()
     with cg.scratch_scope(function=True):
         cg.temp_memory(b.i64(STACK_TEMPORARY_BYTES + 1))  # too large
         cg.temp_memory(b.mul(n, 8))  # size only known when running
-        cg.temp_memory(b.i64(8), escapes=True)  # outlives the function
         cg.temporary(ps.float64, [n])
         assert "@ptl_rt_scratch_free" not in m.ir()
-    assert counts(m) == (0, 4)
+    assert counts(m) == (0, 3)
     lines = m.ir().splitlines()
     taken = [ln.split()[0] for ln in lines if "call ptr @ptl_rt_scratch(" in ln]
     freed = [
@@ -64,7 +65,7 @@ def test_large_dynamic_and_escaping_temporaries_are_scratch():
         for ln in lines
         if "call void @ptl_rt_scratch_free" in ln
     ]
-    assert freed == [taken[3], taken[1], taken[0]]
+    assert freed == [taken[2], taken[1], taken[0]]
     assert "declare noalias ptr @ptl_rt_scratch" in m.ir()
     with pytest.raises(ValueError, match="outside of a scratch_scope"):
         cg.temp_memory(b.mul(n, 8))
@@ -114,18 +115,19 @@ def test_temporaries_inside_parallel_loops_belong_to_their_chunk():
 
 def test_units_free_their_temporaries_of_dynamic_shape():
     """Intermediate values of a unit with lengths known only when running are scratch
-    memory their node takes; the unit frees every piece."""
+    memory (asked for through their slots' release handles); the unit releases every
+    one."""
     x = pt.vector("x")
     y = pt.cumsum(pt.exp(x))
     out = pt.cumsum(y[::-1] * 2.0).sum()
     xo = pt.vector("xo")
     unit = OpFromGraph([x], [out], execution=Execution.ONE_MODULE, inline=False)
     f = pytensor.function([xo], unit(xo), mode=STRICT)
-    # (a view's slot has no memory to free: after optimization no call is left for it)
     ir = f.maker.linker.ir(optimized=True)
-    taken = ir.count("call ptr @ptl_rt_scratch(")
+    taken = ir.count("call ptr @ptl_rt_alloc_result(")
     assert taken > 0
-    assert ir.count("call void @ptl_rt_scratch_free(") == taken
+    # (released after its last reader, and on the failure paths of later steps)
+    assert ir.count("call void @ptl_rt_release(") >= taken
     v = np.random.default_rng(2).normal(size=7) * 0.1
     np.testing.assert_allclose(
         f(v), np.cumsum(np.cumsum(np.exp(v))[::-1] * 2.0).sum(), rtol=1e-10
@@ -169,3 +171,39 @@ def test_large_static_temporaries_of_a_batch_loop_are_taken_once():
     assert rest.count("@ptl_rt_scratch_free(") == entry.count("@ptl_rt_scratch(")
     xv = np.random.default_rng(4).random((5, 200))
     np.testing.assert_allclose(f(xv), np.cumsum(np.cumsum(xv, -1) * 2, -1))
+
+
+def _memory_calls(f):
+    text = f.maker.linker.ir(optimized=True)
+    return Counter(
+        re.findall(
+            r"call [^@]*@ptl_rt_(alloc\w*|release|incref|decref|scratch\w*)\(", text
+        )
+    )
+
+
+@pytest.mark.parametrize("rows", [8, 64])  # the frame on the stack, or in scratch
+def test_static_graphs_generate_no_cleanup(rows):
+    """A graph of static shapes whose values are all in frames, given memory or sure
+    views has no handles to release: no allocation, release or mark. Only a frame too
+    large for the stack is scratch memory, taken once and freed once. (In-place
+    outputs are left out: they may be views, so they are passed in slots. view_map
+    redesign: with sure views, the default rewrites would pass this too.)"""
+    mode = STRICT.excluding("inplace")
+    x = pt.matrix("x", shape=(rows, 32))
+    w = pt.matrix("w", shape=(32, 16))
+    b = pt.vector("b", shape=(16,))
+    y = pt.vector("y", shape=(rows,))
+    h = pt.tanh(x @ w + b)
+    mu = h.mean(axis=1)
+    logp = (-0.5 * (y - mu) ** 2).sum() + pt.log(pt.exp(w).sum())
+    f = pytensor.function([x, w, b, y], [logp, h.sum(axis=0)], mode=mode)
+    rng = np.random.default_rng(0)
+    vals = [rng.normal(size=v.type.shape) for v in (x, w, b, y)]
+    expected = pytensor.function(
+        [x, w, b, y], [logp, h.sum(axis=0)], mode="FAST_COMPILE"
+    )(*vals)
+    for got, want in zip(f(*vals), expected, strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-10)
+    frame = {"scratch": 1, "scratch_free": 1} if rows == 64 else {}
+    assert _memory_calls(f) == frame

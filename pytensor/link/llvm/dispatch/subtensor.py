@@ -149,7 +149,9 @@ def _(op, node) -> bool:
 @llvm_layout.register(IncSubtensor)
 def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     # x's, when the result can be written into it (else C)
-    return [overwritten_layout(node, 0, input_layouts)]
+    return [
+        overwritten_layout(node, 0, input_layouts) or Layout.c(node.outputs[0].ndim)
+    ]
 
 
 @llvm_emit.register(IncSubtensor)

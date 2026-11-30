@@ -215,6 +215,16 @@ class Layout:
                 acc *= shape[a]
         return True
 
+    def allocation(self, shape, itemsize: int) -> Layout | None:
+        """The packed layout new memory with this layout is allocated in: packed in this
+        layout's order if that implies it, else C if that does; None if no packed memory
+        has this layout (a static stride packing can't give)."""
+        for order in (self.order, tuple(range(self.ndim))):
+            packed = Layout.make(shape, order, (PACKED,) * self.ndim)
+            if packed.implies(self, shape, itemsize):
+                return packed
+        return None
+
     def implies(self, other: Layout, shape, itemsize) -> bool:
         """Does every array with this layout have layout `other`?"""
         if self == other:
@@ -335,18 +345,14 @@ def common_order(layouts, shape) -> list[int] | None:
     return rest + list(reversed(block))
 
 
-def new_memory_layout(declared: Layout | None, t: TensorType) -> Layout:
-    """`declared` if new memory can have it: packed (allocated in it), or implied by
-    C-contiguous memory; else DYNAMIC. The layout of a value that may be new memory or
-    not (an output of a compiled unit, an output that may overwrite an input)."""
-    if declared is None:
-        return Layout.dynamic(t.ndim)
+def new_memory_layout(declared: Layout, t: TensorType) -> Layout:
+    """The layout new memory of type `t` gets for a value of layout `declared`: the
+    packed layout it is allocated in (`Layout.allocation`), else C. The layout of an
+    output that is a copy of a value (an OpFromGraph's output that isn't in its inputs'
+    memory)."""
     shape = list(t.shape)
-    if declared.fully_packed(shape) or Layout.c(t.ndim).implies(
-        declared, shape, np.dtype(t.dtype).itemsize
-    ):
-        return declared
-    return Layout.dynamic(t.ndim)
+    allocated = declared.allocation(shape, np.dtype(t.dtype).itemsize)
+    return Layout.c(t.ndim) if allocated is None else allocated
 
 
 __all__ = [

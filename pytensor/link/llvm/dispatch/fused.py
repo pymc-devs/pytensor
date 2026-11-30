@@ -67,6 +67,7 @@ from pytensor.link.llvm.dispatch.scalar import emit_scalar, scalar_supported
 from pytensor.link.llvm.layout import Layout, Stride
 from pytensor.link.llvm.registry import (
     LayoutContext,
+    default_layouts,
     llvm_emit,
     llvm_layout,
     llvm_supports,
@@ -338,7 +339,7 @@ def _register() -> None:
         ctx: LayoutContext,
     ) -> list[Layout | None]:
         # (the default: new memory; not its inner graph's, it isn't inlined)
-        return [None] * len(node.outputs)
+        return default_layouts(node)
 
 
 # ------------------------------------------------------------------ the loop shape

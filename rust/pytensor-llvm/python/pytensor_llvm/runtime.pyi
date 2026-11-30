@@ -45,6 +45,9 @@ class Function:
         """Restart the random state of Python calls from `seed`."""
     def set_parallel(self, on: bool) -> None:
         """Allow or forbid parallel loops for Python calls."""
+    def set_check_memory(self, on: bool) -> None:
+        """Check after every successful call that it released all memory it took but
+        the outputs it returns (a leak is an error)."""
     def c_function(self) -> int:
         """A new reference to this function for the C API, as the address of a
         `PtFunction` (release it with `function_decref` from `c_api_table()`)."""

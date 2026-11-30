@@ -302,12 +302,19 @@ def call_kernel(
 
     args = b.alloca(ir.Type.array(ptarray, max(len(args_of), 1)))
     ptrs: list[ir.Value] = []
-    for k, (data, shape, strides, nd, scalar_type, *_) in enumerate(args_of):
+    for k, argument in enumerate(args_of):
+        data, shape, strides, nd, scalar_type, *_ = argument
         p = b.gep_bytes(args, k * PTARRAY_SIZE)
         b.store(data, b.field_ptr(ptarray, p, PtArray.DATA))
         b.store(shape, b.field_ptr(ptarray, p, PtArray.SHAPE))
         b.store(strides, b.field_ptr(ptarray, p, PtArray.STRIDES))
-        b.store(b.null(), b.field_ptr(ptarray, p, PtArray.OWNER))
+        # an output the kernel allocates gets the kind of memory its slot asks for
+        # (the slot's release handle: `rt_alloc_result`); inputs have no owner
+        slot_destination = argument.slot_destination
+        owner = (
+            b.null() if slot_destination is None else slot_destination.slot.handle(b)
+        )
+        b.store(owner, b.field_ptr(ptarray, p, PtArray.OWNER))
         b.store(b.i32(nd), b.field_ptr(ptarray, p, PtArray.NDIM))
         b.store(b.i32(dtype_code(scalar_type)), b.field_ptr(ptarray, p, PtArray.DTYPE))
         ptrs.append(p)
@@ -342,19 +349,16 @@ def call_kernel(
         )
         b.store(
             b.load(ir.ptr, b.field_ptr(ptarray, p, PtArray.OWNER)),
-            destination.slot.field(b, Slot.OWNER),
+            destination.slot.field(b, Slot.RELEASE),
         )
         destination.done = True
-        # (what the kernel allocated is a runtime buffer, also where the slot was meant
-        # for scratch memory: `NodeFunction.in_scratch`)
-        destination.in_scratch_memory = False
     with b.if_(b.ne(rc, 0)):
         for _, _, owner in scalars:
-            b.rt_decref(cg.ctx, owner)
+            b.rt_release(cg.ctx, owner)
         b.ret(rc)
     for destination, data, owner in scalars:
         destination.set(load(b, destination.scalar_type, data))
-        b.rt_decref(cg.ctx, owner)
+        b.rt_release(cg.ctx, owner)
 
 
 def call_node_kernel(

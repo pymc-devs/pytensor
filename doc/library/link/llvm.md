@@ -79,9 +79,11 @@ graph into units.
 * **temporary**: memory a kernel needs only while it runs (section 4): stack memory if
   it is small and of static size, else scratch.
 * **scratch**: temporary memory from the context, freed piece by piece by generated
-  code, else released by marks (at the latest when the call of the kernel ends).
-* **buffer**: refcounted memory (`PtBuffer`), owned through `owner` pointers.
+  code; the mark of the program's call releases what an error left behind.
+* **buffer**: refcounted memory (`PtBuffer`): what outputs handed to the caller are in.
 * **output slot**: the struct a returned output comes back through.
+* **release handle**: what the reader of a slot gives up when done with it (section
+  3): null (a view, nothing to give up), a scratch piece or a buffer reference.
 
 *Scan*
 
@@ -162,10 +164,15 @@ slots). The shared loop builder uses it:
   checked at run time, and then there is one extra variant (flat or nest), not one per
   combination: an elementwise op with six C inputs and one unknown has one check.
 
-So far Elemwise, FusedElemwise (the flat loop) and CAReduce use it: a reduction loops
-in its input's memory order and accumulates the innermost memory axis in a register
-(summing `x.T` over axis 0 reads rows contiguously), and a full reduction of an array
-contiguous in any order is one flat loop. FusedElemwise's loop nest and the Rust kernels
+Elemwise, CAReduce, FusedElemwise and advanced indexing are all the same loop
+(`dispatch/fused.py`, `emit_loop`): an Elemwise without indices, a CAReduce an identity
+Elemwise whose output is reduced, a gather an identity Elemwise reading through index
+arrays, a scatter one writing through them. A reduction loops in its input's memory
+order (accumulators don't vote on it) and accumulates the innermost memory axis in a
+register (summing `x.T` over axis 0 reads rows contiguously), with a version of that
+loop for unit strides when they are only known at run time; a full reduction of an
+array contiguous in any order is one flat loop. The loop runs in parallel over the
+axes no output reduces, unless an output is written through indices. The Rust kernels
 don't follow the layout yet.
 
 Code adapts to the layout, not the other way around: nothing copies an array to give
@@ -202,12 +209,12 @@ Every kernel has the kernel ABI (section 6), and generated code calls Rust kerne
 numba kernels and code compiled on its own the same way
 (`codegen/call.py`): it
 packs `PtArray`s (with the number of axes and the dtype of each), calls the kernel, and copies what it wrote for allocated and view
-outputs (owner included) into the node's output slots. Every node has an emitter, its
+outputs (the release handle included) into the node's output slots. Every node has an emitter, its
 op's or the fallback emitter, and a node function like any other
 (`node.node_function`), whose body the emitter writes: a kernel call for the fallback,
 so units and generated loops can contain every kind of node. The called kernel's
 scratch is released after the call; an error returns its code (the kernel set the
-message).
+message); the results it hands back stay (section 4).
 
 Addresses aren't part of the IR. A generated kernel's **link table** (`LinkTable`) holds them as
 pointer-sized entries: two per called kernel (its address, then its config), one per
@@ -228,8 +235,8 @@ own: its graph is how it is implemented, not code to run. Dot and BatchedDot are
 (`dispatch/dot.py`): the generated code calls faer for products large enough for it,
 deciding when the code is generated where the lengths are static, else at run time. An
 OpFromGraph runs its inner graph, planned for it (dispatch/ofg.py), and is never inlined: a
-rewrite does that where it is wanted. A unit (and a program) releases the buffers the
-kernels it calls allocate for values inside it when it returns (also on errors).
+rewrite does that where it is wanted. A unit (and a program) releases what the nodes it
+runs return for values inside it after their last reader (section 4).
 
 ### Aliasing
 
@@ -274,10 +281,12 @@ may overwrite). The only addition is its layout, declared by a dispatch per op:
 has `plan_graph`, with which the OpFromGraph emitter plans its graph to know them, and
 the options). `node_outputs` (`planning/signature.py`) combines them, in one place:
 
-* the layout is the declared one, or the default: C for new memory, DYNAMIC for a view;
-  an output that may overwrite an input declares that input's layout, where new memory
-  can have it too (`new_memory_layout`), so it is the same whether the input is
-  overwritten or not;
+* the layout is the declared one: every tensor output has one (the base dispatch
+  gives the default, C for new memory, DYNAMIC for a view). New memory is packed: in
+  the declared layout, or in a packed one that implies it (`Layout.allocation`), for an
+  output that may be a view or overwrite an input but is a copy. An output that may
+  overwrite an input declares that input's layout where a copy can have it too
+  (`overwritten_layout`), so it is the same whether the input is overwritten or not;
 * the output may alias the inputs its `view_map` lists, and the input its op destroys
   for it (`writable`), where that input's layout implies the output's.
 
@@ -312,19 +321,34 @@ Layouts are binding:
 | passing | argument | the caller | the called function |
 |---|---|---|---|
 | caller buffer | the representation, like an input | owns the memory, chooses lengths and strides | writes the elements |
-| callee slot | `ptr` to an output slot | zero-initializes the slot | allocates and fills the slot (one new reference), or fills data, lengths and strides of a view of an input it may alias |
+| callee slot | `ptr` to an output slot | presets the slot's release handle: the kind of memory it wants | allocates with `rt_alloc_result` and fills the slot, or fills data, lengths and strides of a view of an input it may alias and clears the handle |
 | (scalar) | `ptr` to the value | | stores the value |
 | (no data) | none | | (a value without data: a random generator) |
 
-An output slot is `{ ptr data, [ndim x i64] lengths, [ndim x i64] strides, ptr owner }`
-(all lengths: the caller needs them). Representations don't carry buffer owners. For
-an output in a slot that may alias exactly one input, the wrapper sets a null owner to
-that input's. One that may alias several comes back without an owner: the program
-keeps all the candidates alive as long as the output, and copies it if it leaves. Inside
-an inner graph (`emit_call`), a value a node returns that may be a view of one input
-of the graph carries that input (`Array.base`) and whether it really is a view
-(`Array.base_if`: the slot has no owner); an output of the graph is handed on as a view
-only then, else copied.
+An output slot is `{ ptr data, [ndim x i64] lengths, [ndim x i64] strides, ptr
+release }` (all lengths: the caller needs them). Representations don't carry owners.
+
+**Release handles.** A slot's last field (`Slot.RELEASE`) is what its reader gives up
+when done: null for a view (nothing to give up), else a buffer reference or a piece of
+scratch, tagged in the low bit of the pointer. One runtime function releases any of
+them, `rt_release(ctx, handle)` (null: nothing). The caller says what memory it wants
+by presetting the handle before the call: the marker `TEMPORARY` (the pointer value 1:
+`Slot.mark_temporary`) for a value that can't reach a graph output, which then is
+scratch; null ("kept") for anything else, which then is a buffer. The producer allocates
+with `rt_alloc_result(ctx, bytes, align, &handle)`, which reads the marker and stores the
+handle of what it allocated; a destination's `allocate`, Rust kernels (`OutSlot::alloc`)
+and numba kernels (`allocated_output`) all do. Where the call is inlined the marker is
+a constant LLVM folds; a step compiled in its own module needs no compile-time
+knowledge of it. Outputs handed to the caller of the program are always kept.
+
+In the kernel ABI the field is the `PtArray`'s `owner`, which keeps its C meaning for
+what is handed out: what keeps the data alive. For an output in a slot that may alias
+exactly one input, the wrapper sets a null owner to that input's. One that may alias
+several comes back without an owner: the program keeps all the candidates alive as long
+as the output, and copies it if it leaves. Inside an inner graph (`emit_call`), a value
+a node returns that may be a view of one input of the graph carries that input
+(`Array.base`) and whether it really is a view (`Array.base_if`: the slot has no
+handle); an output of the graph is handed on as a view only then, else copied.
 
 **What emitters do** (`codegen/interface.py`). An emitter gets an `Array` per tensor
 input, read-only unless its op destroys it (`writable`), and per
@@ -332,11 +356,12 @@ output a `TensorOutput`: `allocate(shape)`, `set_view(array)` (for an output the
 `view_map` lists), and for one the `destroy_map` lists `may_overwrite(x)` (decided by
 the signature, known while generating) and `overwrite(x)`. A ScalarType output gets a
 `ScalarOutput` (`set(value)`). Ops that run an inner graph (Scan, Blockwise, compiled
-units) hand their handles on to it, and build outputs up over a loop with a few more
-`TensorOutput` methods: `allocate_once(shape)` (the first iteration that gets there
-allocates, the others get the same memory), `current()` (the memory as it is at that
-point), `reallocate(shape)` (new memory if the shape changed; the old memory stays
-readable until the scope ends) and `truncate(length)` (shorten the first axis). A
+units) hand their handles on to it. A Scan builds its outputs up over a loop with a
+few more methods of their destinations (`output.destination`): `allocate_once(shape)`
+(the first iteration that gets there allocates, the others get the same memory),
+`current()` (the memory as it is at that point), `reallocate(shape)` (new memory if
+the shape changed; the old memory stays readable until the scope ends) and
+`truncate(length)` (shorten the first axis). A
 result that goes somewhere of the op's own (a row of a Scan's buffer) gets a subclass
 of `OutputDestination` (`codegen/destination.py`), and one the op keeps for itself (a
 while-loop's condition) a `Captured`. Index loops are `cg.for_range(n, body,
@@ -390,11 +415,16 @@ temporary (`Codegen.temp_memory`, `Codegen.temporary` for an array):
   * `ptl_rt_scratch_free(ctx, p)`: gives `p` back (anything that isn't a live piece of
     scratch, null included, is ignored). It may touch `p`'s memory (`memory(argmem:
     readwrite, inaccessiblemem: readwrite)`), so nothing using `p` moves past it.
+  * `ptl_rt_alloc_result(ctx, bytes, align, &handle) -> ptr` and `ptl_rt_release(ctx,
+    handle)`: memory for a result in a slot, and giving it up (section 3): scratch if
+    the caller marked the slot temporary, else a buffer.
   * `ptl_rt_scratch_mark(ctx) -> mark`, `ptl_rt_scratch_release(ctx, mark)`: release
-    everything taken since the mark. Generated code marks around every call of another
-    kernel (a program around each of its steps: this also frees what an error left
-    behind), and the function around a call of the program, so nested calls never
-    release their caller's scratch.
+    everything taken since the mark but the results handed back (`rt_alloc_result`).
+    Generated code marks around every call of a Rust or numba kernel (their work
+    space), and the function around a call of the program, so nested calls never
+    release their caller's scratch and what an error left behind is freed. Generated
+    functions take no mark of their own: what they take they free, what they return is
+    their caller's.
 
   Scratch is an arena of the context that keeps its largest size: after the first call
   a request is a bump of a pointer. Pieces may be freed in any order; the arena moves
@@ -408,17 +438,24 @@ Scratch of a static size is taken in the entry block of the function being gener
 (of a parallel body: per chunk), like stack memory, and freed when the function ends:
 a loop asking for it in every iteration gets the same memory, with no calls in the
 loop. Other scratch is held only until its scope ends. On errors, nothing is freed: the
-caller's mark releases it.
+mark of the program's call releases it.
 
 Node functions are inlined where they are called, entry block included, so their own
 static scratch (above the stack limit) is taken per call: inside a Blockwise or Scan
 loop, per iteration. The values passed between the nodes of a loop body are the loop
 function's own temporaries, taken once.
 
-Memory that is still used after the function that asked for it returned is never stack
-memory: the output of a node inside a unit, when it is a temporary of the unit, is
-scratch (`escapes=True`). The node writes the piece into the output slot's owner (null
-for a view), and the unit frees it at the end of its own scope.
+A result a node returns in a slot outlives the node: it is never stack memory, and
+what it is decides the graph around it (section 3). Every graph, the program and each
+unit alike, places its values by one rule:
+
+| value | memory | freed |
+|---|---|---|
+| a graph input or constant | not the graph's | never by the graph |
+| static size, can't reach a graph output | the graph's frame (below) | with the frame |
+| dynamic size, can't reach a graph output | scratch (a slot marked temporary) | after its last reader |
+| can reach a graph output | where the caller says: given memory, or a slot it reads | by the caller |
+| a view | none of its own | its base's memory covers it |
 
 Where the values passed between the steps of a graph (a program, a unit, a loop body)
 live is part of its plan (`PlannedGraph.memory`, `planning/memory.py`). Each value is
@@ -428,9 +465,21 @@ of a fixed size that aren't graph outputs are the graph's temporaries. They are 
 in two frames, where buffers that are never needed at the same time share space: the
 stack frame holds those of up to `STACK_TEMPORARY_BYTES` and goes on the stack if the
 function's stack budget allows, where LLVM may keep them in registers
-(`Codegen.frame`); the scratch frame is always scratch memory. Buffers kernels
-return are released right after the last step that may read them; those a graph
-output may be in, when the function returns.
+(`Codegen.frame`); the scratch frame is always scratch memory, taken at entry and freed
+once. What the steps return in slots is released (`rt_release`) right after the last
+step that may read it; what a graph output may be in, when the function returns.
+
+A graph of static shapes whose values are all in frames, given memory or views that
+can't be copies has no handles: no slots, no allocation and no release, only freeing a
+scratch frame if it is too large for the stack. Today an output that may be a view
+(`view_map`) or that is written in place (`destroy_map`) is still passed in a slot,
+since PyTensor can't say "always a view".
+
+**Checking it** (`check_memory`, or `PYTENSOR_LLVM_CHECK_MEMORY=1`; on in the LLVM
+tests): after every successful call, the function checks that no scratch piece taken
+since its mark is left and that the buffer references the call took (the context counts
+`alloc`, `incref` and `decref`) are those of the outputs it hands over; a leak is an
+error. After a failed call leftovers are expected, and the mark frees the scratch.
 
 `program.dump()` shows all of this. In the values table, a temporary's memory is
 `stack +offset` or `scratch +offset`. The frames table lists every place in a frame,
@@ -448,9 +497,10 @@ of interval in the planner.
 ## 5. Errors
 
 On failure a function returns nonzero after setting the message
-(`ptl_rt_set_error(ctx, code, msg)`). It does not clean up: scratch belongs to the caller,
-and the caller releases every non-null owner in the output slots. A function therefore
-only has to fill a slot's owner as soon as it allocates.
+(`ptl_rt_set_error(ctx, code, msg)`). It does not clean up its scratch: the mark of the
+program's call releases it. The caller releases every handle in the output slots of the
+steps run so far (they may hold buffers), so a function fills a slot's handle as soon as
+it allocates (`rt_alloc_result` does).
 
 ## 5a. Runtime, session, context
 
@@ -536,7 +586,8 @@ and a kernel is passed a scalar as a 0-d array.
 and `strides` pointers of every argument, outputs included, and passes the number of
 inputs and outputs. Kernels never write these. An output has `data` if the caller
 provides its memory, and a NULL `data` if the kernel is to return it (allocated, or a
-view). So a kernel can tell whether it is called with the arguments it was made for.
+view); then its `owner` is the release handle's marker (section 3), which the kernel
+passes to `alloc_result` if it allocates. So a kernel can tell whether it is called with the arguments it was made for.
 Generated kernels know their arguments from their signature and don't look (with
 `check_layouts`, or `PYTENSOR_LLVM_CHECK_LAYOUTS=1`, the wrapper does, on every call:
 the counts, every `ndim` and `dtype`, and the layouts the signature claims). Rust
@@ -652,9 +703,9 @@ On top of it, in Python (`codegen/`):
   (`cg.temporary(scalar_type, shape)`) and loops (`cg.for_each(shape, arrays, body)`,
   `cg.loop_nest(shape, arrays, body, order)`).
 * `array.Slot` is an output slot, the struct a node fills with its result
-  (`{data, lengths, strides, owner}`; the owner is null for a view):
-  `Slot.alloca(b, ndim)`, `slot.read(b, scalar_type, shape, layout) -> Array`,
-  `slot.write(...)`, `slot.owner(b)`, `slot.release(b, ctx)`. `types.PtArray` names
+  (`{data, lengths, strides, release}`; the release handle is null for a view):
+  `Slot.alloca(b, ndim)`, `slot.mark_temporary(b)`, `slot.read(b, scalar_type, shape,
+  layout) -> Array`, `slot.write(...)`, `slot.handle(b)`, `slot.release(b, ctx)`. `types.PtArray` names
   the fields of the kernel ABI's array struct.
 
 ## 8. Programs
@@ -676,8 +727,9 @@ kernel ABI, boxes them.
 Then:
 
 1. **The program's function** (`program._build`): the planned steps run as a graph
-   (`build_graph_function`: `GraphFunction.emit_call`, as a unit's inner graph, with
-   the function's outputs as `OutputDestination`s): values flow between the steps in the
+   (`build_graph_function`: `GraphFunction.emit_call`, as a unit's inner graph, in a
+   function built like a node's, `node.function_of`, with the function's outputs as
+   `OutputDestination`s): values flow between the steps in the
    function, temporaries are in its frames (`planning/memory.py`),
    graph outputs are produced in the caller's memory or allocated straight into their
    slots (`OutputDestination.slot_for_new_memory`; copied where they can't be), and array constants are
@@ -687,7 +739,7 @@ Then:
 
 `program.dump()` prints a program as tables: every value with its type, its memory
 (`input 0`, `constant`, `stack +64` or `scratch +0` in a frame, `output 0`, `allocated`
-by its step, or a `temporary` of a size only known when running), its layout and the
+by its step and returned in a slot (scratch for a temporary, a buffer if kept), or a `temporary` of a size only known when running), its layout and the
 values it may be a view of; then the frames, with the steps each value uses its place
 for; and a block for every step: what it runs (its op, and the input layouts its code
 is made for), its kind (an `LLVM module` of its own or `LLVM, inlined`), the values it
@@ -710,8 +762,8 @@ allocates goes straight into the output's slot where the output takes it
 (`slot_for_new_memory`: an output slot of the function, not a unit's temporary, whose
 layout the new memory's implies); the others are `assign`ed or `set` afterwards.
 Every output is then `finish`ed, after all were produced: until then the graph's
-inputs may still be read. Nodes we generate are inlined, the others called. Buffers
-called kernels allocate are released when the innermost `scratch_scope` ends.
+inputs may still be read. Nodes we generate are inlined, the others called. What the
+nodes return in slots is released after its last reader.
 
 Scan is generated (`dispatch/scan.py`): one kernel holds the loop, the buffers and the
 loop body, its inner graph run by every iteration. The buffer conventions are

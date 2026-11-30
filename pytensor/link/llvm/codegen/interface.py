@@ -106,8 +106,9 @@ class TensorOutput:
     def may_overwrite(self, input: Array) -> bool:
         """May the result go into `input`'s memory?
 
-        Yes if the op destroys that input for this output (`destroy_map`) and the
-        planner lets the node overwrite it. This is known while generating the code."""
+        Yes if the op destroys that input for this output (`destroy_map`, which the
+        DestroyHandler validated) and the input's `Array` is writable. This is known
+        while generating the code."""
         return input.writable and input.base in self.destroyed_inputs
 
     def overwrite(self, input: Array) -> Array:
@@ -121,41 +122,6 @@ class TensorOutput:
             )
         self.overwrote = True
         return self.destination.assign(input)
-
-    # ---- for outputs built up over a loop (ops that run an inner graph)
-
-    def allocate_once(self, shape: list[ir.Value]) -> Array:
-        """Return the result's memory, allocated now with `shape` unless it already
-        was when this code runs (by an earlier iteration of a loop, or `allocate`).
-
-        For a shape only an iteration knows: the first one allocates, the others get
-        the same memory."""
-        return self.destination.allocate_once(shape)
-
-    def current(self) -> Array:
-        """Return the result's memory as it is when this code runs (after `allocate`,
-        `allocate_once` or `reallocate`), in `allocated_layout`."""
-        return self.destination.current()
-
-    @property
-    def allocated_layout(self) -> Layout:
-        """The layout of the memory `allocate` returns (and `current`)."""
-        return self.destination.allocated_layout
-
-    def reallocate(self, shape: list[ir.Value]) -> Array:
-        """Return memory of `shape` for the result: new memory if the result had
-        another shape when this code runs, else the memory it has. What it held is
-        lost; the old memory stays readable until the innermost `scratch_scope` ends.
-
-        For a result whose shape may change from one iteration to the next (a Scan's
-        untraced state). Fails at run time for memory the caller provides."""
-        return self.destination.reallocate(shape)
-
-    def truncate(self, length: ir.Value) -> None:
-        """Shorten the result's first axis to `length` (when this code runs; its
-        strides stay). For a result allocated longer than it turned out (a while-loop's
-        trace)."""
-        self.destination.truncate(length)
 
 
 def _contradicts(

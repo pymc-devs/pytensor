@@ -81,6 +81,10 @@ class Options:
     #: generated code verifies the layouts its signatures claim (for testing; also
     #: turned on by PYTENSOR_LLVM_CHECK_LAYOUTS=1)
     check_layouts: bool = False
+    #: after every successful call, check that the call released all memory it took
+    #: but the outputs it returns, and fail if not (for testing; also turned on by
+    #: PYTENSOR_LLVM_CHECK_MEMORY=1)
+    check_memory: bool = False
     #: give the generated code debug information: every instruction is located at the
     #: Python code that emitted it, in a function named after its node (for remarks,
     #: perf, debuggers; also turned on by PYTENSOR_LLVM_DEBUG_INFO=1)
@@ -103,6 +107,8 @@ class Options:
 
         if os.environ.get("PYTENSOR_LLVM_CHECK_LAYOUTS", "0") not in ("", "0"):
             self.check_layouts = True
+        if os.environ.get("PYTENSOR_LLVM_CHECK_MEMORY", "0") not in ("", "0"):
+            self.check_memory = True
         if os.environ.get("PYTENSOR_LLVM_DEBUG_INFO", "0") not in ("", "0"):
             self.debug_info = True
 
@@ -304,6 +310,7 @@ class Program:
         contiguous,
         modes,
         uses_pool,
+        check_memory=False,
     ):
         steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
         self.planned = planned
@@ -333,6 +340,7 @@ class Program:
             # The exception table is complete: everything is generated.
             unit.exceptions.classes,
         )
+        self.function.set_check_memory(check_memory)
         self._dump = _dump(
             types,
             node_function,
@@ -747,6 +755,7 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
         contiguous,
         modes,
         any(m.uses_pool for m in (*modules.values(), unit)),
+        opts.check_memory,
     )
 
 

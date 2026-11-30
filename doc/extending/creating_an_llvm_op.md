@@ -693,10 +693,12 @@ Most of what the backend needs to know about an output, the op already says:
 * its `destroy_map` lists the input the output may overwrite.
 
 The one thing it doesn't say is the output's layout. An implementation declares that
-with `llvm_layout(op, node, input_layouts, ctx)`, which returns one layout per output,
-or None for the default: C-contiguous new memory, or nothing known for a view (`ctx`
-holds what else it may use, such as `ctx.plan_graph`, with which an OpFromGraph's
-plans its graph). `CumMax` didn't need one.
+with `llvm_layout(op, node, input_layouts, ctx)`, which returns one layout per tensor
+output (`ctx` holds what else it may use, such as `ctx.plan_graph`, with which an
+OpFromGraph's plans its graph). The default, `default_layouts(node)`, is C-contiguous
+new memory, and nothing known for a view. New memory has the layout declared, which
+must be packed; an output that may be a view can declare less, and where it is a copy
+the copy is packed in a layout that implies it. `CumMax` didn't need one.
 
 From these, the planner works out each output's layout and how it is passed, and the
 emitter gets a `TensorOutput` per tensor output:

@@ -111,6 +111,24 @@ runtime_functions! {
     /// 32 random bits (with `rng_u64` and `rng_uniform`, numpy's `bitgen_t`
     /// interface: numba kernels draw through it).
     rng_u32: fn(*mut PtCtx) -> u32 = crate::runtime::random::rng_u32;
+    /// The memory of a result of `bytes` (aligned to `align`, at most 64), of the kind
+    /// the caller asks for in `*handle` (a release handle, see `release`): scratch
+    /// memory for `TEMPORARY`, else a new buffer. `*handle` gets what releases it.
+    /// NULL with the error set if it can't be allocated.
+    alloc_result: fn(*mut PtCtx, usize, usize, *mut *mut u8) -> *mut u8 = rt_alloc_result;
+    /// Give up what a release handle holds: nothing (null), a buffer reference, or a
+    /// piece of scratch memory (tagged: its address + 1).
+    release: fn(*mut PtCtx, *mut u8) = rt_release;
+}
+
+/// The release handle a caller presets to ask for scratch memory (`alloc_result`):
+/// a result that can't outlive the call. Anything else asks for a buffer.
+pub const TEMPORARY: *mut u8 = std::ptr::without_provenance_mut(1);
+
+/// Release handles of scratch memory are its address + 1 (buffer references are
+/// aligned, so their low bit is 0).
+fn scratch_handle(p: *mut u8) -> *mut u8 {
+    p.wrapping_add(1)
 }
 
 /// The process-wide runtime: the function table every context points to, and the
@@ -225,6 +243,9 @@ pub struct PtCtx {
     /// may parallel loops of this session use the thread pool? (Results are
     /// the same either way.)
     pub parallel: bool,
+    /// buffer references taken minus given up through the runtime functions (`alloc`,
+    /// `buffer_incref`, `buffer_decref`): what the call boundary's memory check counts
+    pub buffers: i64,
 }
 
 /// Bump arena behind `scratch`.
@@ -261,6 +282,9 @@ struct Piece {
     /// the arena's position before the piece
     before: ScratchMark,
     freed: bool,
+    /// a result (`alloc_result`): its owner frees it, not the release of a mark the
+    /// code that made it took (`PtCtx::scratch_release_work`)
+    result: bool,
 }
 
 const SCRATCH_ALIGN: usize = 64;
@@ -304,6 +328,7 @@ impl Scratch {
             ptr: p,
             before,
             freed: false,
+            result: false,
         });
         p
     }
@@ -424,25 +449,33 @@ unsafe extern "C" fn rt_alloc(
             (std::ptr::null_mut(), std::ptr::null_mut())
         }
     };
+    if !buffer.is_null() {
+        // SAFETY: the contract of the runtime functions.
+        unsafe { context(ctx) }.buffers += 1;
+    }
     // SAFETY: `owner` points to the kernel's output slot (a PtArray field).
     unsafe { *owner = buffer };
     data
 }
 
-unsafe extern "C" fn rt_incref(_ctx: *mut PtCtx, b: *mut PtBuffer) {
+unsafe extern "C" fn rt_incref(ctx: *mut PtCtx, b: *mut PtBuffer) {
     if b.is_null() {
         return;
     }
+    // SAFETY: the contract of the runtime functions.
+    unsafe { context(ctx) }.buffers += 1;
     // SAFETY: kernels only pass owners of arrays they were given or allocated, which
     // their caller keeps alive. The new reference is the kernel's.
     unsafe { OwnedBuf::from_borrowed(b) }.into_raw();
 }
 
-unsafe extern "C" fn rt_decref(_ctx: *mut PtCtx, b: *mut PtBuffer) {
+unsafe extern "C" fn rt_decref(ctx: *mut PtCtx, b: *mut PtBuffer) {
     // (null: nothing held, e.g. a view; generated code releases slots unconditionally)
     if b.is_null() {
         return;
     }
+    // SAFETY: the contract of the runtime functions.
+    unsafe { context(ctx) }.buffers -= 1;
     // SAFETY: as above, and the kernel gives up a reference it holds.
     drop(unsafe { OwnedBuf::from_raw(b) })
 }
@@ -455,6 +488,48 @@ unsafe extern "C" fn rt_scratch(ctx: *mut PtCtx, bytes: usize) -> *mut u8 {
         return std::ptr::null_mut();
     }
     ctx.scratch.get(bytes)
+}
+
+unsafe extern "C" fn rt_alloc_result(
+    ctx: *mut PtCtx,
+    bytes: usize,
+    align: usize,
+    handle: *mut *mut u8,
+) -> *mut u8 {
+    // SAFETY: `handle` points to the result's slot (a PtArray or slot field).
+    if unsafe { *handle } != TEMPORARY {
+        // SAFETY: as above; a buffer reference is a release handle.
+        return unsafe { rt_alloc(ctx, bytes, align, handle as *mut *mut PtBuffer) };
+    }
+    // SAFETY: the contract of the runtime functions.
+    let ctx = unsafe { context(ctx) };
+    if bytes > isize::MAX as usize || align > SCRATCH_ALIGN {
+        ctx.fail(1, &format!("could not allocate {bytes} bytes of scratch"));
+        // SAFETY: as above.
+        unsafe { *handle = std::ptr::null_mut() };
+        return std::ptr::null_mut();
+    }
+    let p = ctx.scratch.get(bytes);
+    if let Some(piece) = ctx.scratch.live.last_mut() {
+        piece.result = true;
+    }
+    // SAFETY: as above.
+    unsafe { *handle = scratch_handle(p) };
+    p
+}
+
+unsafe extern "C" fn rt_release(ctx: *mut PtCtx, handle: *mut u8) {
+    if handle.is_null() {
+        return;
+    }
+    if handle as usize & 1 == 1 {
+        // SAFETY: the contract of the runtime functions.
+        unsafe { context(ctx) }.scratch_free(handle.wrapping_sub(1));
+    } else {
+        // SAFETY: a release handle with the low bit clear is a buffer reference the
+        // caller holds.
+        unsafe { rt_decref(ctx, handle as *mut PtBuffer) }
+    }
 }
 
 unsafe extern "C" fn rt_scratch_free(ctx: *mut PtCtx, p: *mut u8) {
@@ -505,7 +580,7 @@ unsafe extern "C" fn rt_scratch_mark(ctx: *mut PtCtx) -> i64 {
 
 unsafe extern "C" fn rt_scratch_release(ctx: *mut PtCtx, token: i64) {
     // SAFETY: the contract of the runtime functions.
-    unsafe { context(ctx) }.scratch_release(token)
+    unsafe { context(ctx) }.scratch_release_work(token)
 }
 
 impl PtCtx {
@@ -517,6 +592,7 @@ impl PtCtx {
             marks: Vec::new(),
             rng: entropy_rng(),
             parallel: true,
+            buffers: 0,
         }
     }
 
@@ -554,6 +630,38 @@ impl PtCtx {
         }
     }
 
+    /// Release back to the mark `token`, but keep the results taken since
+    /// (`alloc_result`): generated code marks around a kernel it calls, whose results
+    /// it frees itself. Everything else taken since is freed; the arena moves back
+    /// once the results are freed too.
+    pub fn scratch_release_work(&mut self, token: i64) {
+        if token < 0 || token as usize >= self.marks.len() {
+            return;
+        }
+        let m = self.marks[token as usize];
+        if !self.scratch.live[m.n_live..].iter().any(|x| x.result) {
+            return self.scratch_release(token);
+        }
+        self.marks.truncate(token as usize);
+        for piece in &mut self.scratch.live[m.n_live..] {
+            if !piece.result {
+                piece.freed = true;
+            }
+        }
+        self.scratch.pop_freed(self.scratch_floor());
+    }
+
+    /// How many pieces of scratch memory taken since the mark `token` are not freed.
+    pub fn scratch_taken_since(&self, token: i64) -> usize {
+        let Some(m) = usize::try_from(token).ok().and_then(|t| self.marks.get(t)) else {
+            return 0;
+        };
+        self.scratch.live[m.n_live.min(self.scratch.live.len())..]
+            .iter()
+            .filter(|x| !x.freed)
+            .count()
+    }
+
     /// Give up the scratch memory `p` (see `rt->scratch_free`).
     pub fn scratch_free(&mut self, p: *mut u8) {
         let floor = self.scratch_floor();
@@ -585,6 +693,19 @@ impl PtCtx {
     pub fn fail(&mut self, code: i32, msg: &str) -> i32 {
         self.error = Some((code, msg.to_string()));
         code
+    }
+
+    /// The memory of a result of `bytes` (not initialized), of the kind `*handle` asks
+    /// for (`rt->alloc_result`), which gets its release handle. None if that is more
+    /// than can be allocated.
+    pub fn alloc_result(&mut self, bytes: usize, handle: &mut *mut u8) -> Option<*mut u8> {
+        // SAFETY: `self` is a valid context and `handle` a valid handle to fill.
+        let p = unsafe { rt_alloc_result(self, bytes, SCRATCH_ALIGN, handle) };
+        if p.is_null() {
+            self.error = None;
+            return None;
+        }
+        Some(p)
     }
 
     /// A new buffer of `bytes` (not initialized), e.g. for a kernel-allocated output.

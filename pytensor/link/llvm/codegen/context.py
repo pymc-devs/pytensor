@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from pytensor.graph.basic import Constant, Variable
-from pytensor.link.llvm.codegen.array import Array, advance, size
+from pytensor.link.llvm.codegen.array import Array, advance, release, size
 from pytensor.link.llvm.codegen.types import ir, memory_type
 from pytensor.link.llvm.layout import Layout
 from pytensor.scalar.basic import ScalarType
@@ -156,7 +156,7 @@ class Codegen:
         body = self.unit.plan_graph(inputs, outputs, in_layouts)
         return GraphFunction.bind(self, body, f"{self.name}_{name}")
 
-    def temp_memory(self, nbytes: ir.Value, escapes: bool = False) -> ir.Value:
+    def temp_memory(self, nbytes: ir.Value) -> ir.Value:
         """Temporary memory of `nbytes` (i64), 64-byte aligned, uninitialized.
 
         Small memory of static size is on the stack of the function being generated:
@@ -166,20 +166,15 @@ class Codegen:
         the same memory), and freed when the function's scope ends; else it is freed
         when the innermost `scratch_scope` ends.
 
-        `escapes`: the memory is used after the function being generated returns (an
-        output that is a temporary of the unit around it); then it is never on the stack,
-        and the caller frees it.
-
         Each call is a new piece of scratch: ask before a loop, not inside it."""
         b = self.b
         n = nbytes.const_int
-        if n is not None and not escapes:
+        if n is not None:
             p = self._stack_memory(n) if n <= STACK_TEMPORARY_BYTES else None
             return p if p is not None else self._scratch_at_entry(n)
         p = b.rt_scratch(self.ctx, nbytes)
         self.check(b.ne(p, b.null()), None)
-        if not escapes:
-            self.free_later(p)
+        self.free_later(p)
         return p
 
     def frame(self, nbytes: int, stack: bool) -> ir.Value:
@@ -223,18 +218,18 @@ class Codegen:
             raise ValueError("scratch memory outside of a scratch_scope")
         scopes[-1].append((self.ctx, p, False))
 
-    def release_later(self, owner: ir.Value) -> None:
-        """Release the buffer reference stored at `owner` (a slot's owner field, ...)
-        when the innermost `scratch_scope` ends. What is stored there then counts: a
-        null reference is fine."""
+    def release_later(self, handle: ir.Value) -> None:
+        """Release the release handle stored at `handle` (a slot's field, ...) when the
+        innermost `scratch_scope` ends. What is stored there then counts: null is
+        fine."""
         if not self.scratch_scopes:
             raise ValueError("a buffer to release outside of a scratch_scope")
-        self.scratch_scopes[-1].append((self.ctx, owner, True))
+        self.scratch_scopes[-1].append((self.ctx, handle, True))
 
     @contextmanager
     def scratch_scope(self, function: bool = False) -> Generator[None]:
         """The scratch memory taken inside is freed at its end (on the way out of the
-        code emitted inside, unless that returned; on errors the caller's mark releases
+        code emitted inside, unless that returned; on errors the mark of the program's call releases
         it). The code emitted inside must be one region of control flow: a function body
         (`function`, also a parallel body), a loop iteration, a branch."""
         taken = _ScratchScope(function)
@@ -247,7 +242,7 @@ class Codegen:
             b = self.b
             for ctx, p, is_owner in reversed(taken):
                 if is_owner:
-                    b.rt_decref(ctx, b.load(ir.ptr, p))
+                    release(b, ctx, b.load(ir.ptr, p))
                     continue
                 # (folds away for checked scratch, and where a view left null)
                 with b.if_(b.ne(p, b.null())):
@@ -258,14 +253,13 @@ class Codegen:
         scalar_type: ScalarType,
         shape: Sequence[ir.Value | int],
         layout: Layout | None = None,
-        escapes: bool = False,
     ) -> Array:
         """A temporary array (`temp_memory`), packed in `layout` (default C). `shape`:
         i64 values or Python ints."""
         b = self.b
         lengths = [b.i64(n) if isinstance(n, int) else n for n in shape]
         nbytes = b.mul(size(b, lengths), np.dtype(scalar_type.dtype).itemsize, nsw=True)
-        data = self.temp_memory(nbytes, escapes)
+        data = self.temp_memory(nbytes)
         return Array.packed(b, scalar_type, data, lengths, layout)
 
     # ---- loops and indices

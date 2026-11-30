@@ -20,6 +20,7 @@ use crate::array::{OwnedArray, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
 use crate::runtime::parallel::CallerWaits;
 use crate::runtime::{ERR_RUNTIME, ERR_VALUE, PtCtx, runtime};
+use std::sync::atomic::Ordering;
 
 pub type R<T> = Result<T, String>;
 
@@ -120,6 +121,9 @@ pub struct Function {
     returned_header_size: usize,
     /// may the kernel run work on the runtime's thread pool (`runs_on_pool`)?
     uses_pool: bool,
+    /// check after every successful call that the kernel released all memory it took
+    /// but the outputs it returns (`set_check_memory`)
+    check_memory: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: the kernel and its config are usable from any thread (`Function::new`'s
@@ -129,6 +133,12 @@ unsafe impl Send for Function {}
 unsafe impl Sync for Function {}
 
 impl Function {
+    /// Check after every successful call that it released all memory it took but its
+    /// returned outputs (a test of the generated code: a leak is an error).
+    pub fn set_check_memory(&self, on: bool) {
+        self.check_memory.store(on, Ordering::Relaxed);
+    }
+
     /// # Safety
     /// `address` is a function with the kernel ABI and `config` the config it expects,
     /// both valid as long as the function is used, from any thread. It computes
@@ -183,6 +193,7 @@ impl Function {
             provided_bytes,
             returned_header_size,
             uses_pool,
+            check_memory: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -383,6 +394,7 @@ impl Function {
         }
         let ctx = &mut s.ctx;
         let mark = ctx.scratch_mark();
+        let buffers = ctx.buffers;
         let (kernel, config, args) = (self.kernel, self.config, s.args.as_mut_ptr());
         // SAFETY: the kernel contract (`new`): `ctx` is ours for the call; the inputs
         // are valid arrays of their types, borrowed until we return; provided outputs
@@ -401,9 +413,33 @@ impl Function {
         } else {
             run(ctx)
         };
+        let leaked = if rc == 0 && self.check_memory.load(Ordering::Relaxed) {
+            // what the kernel took and didn't give up: scratch pieces, and buffer
+            // references but those of the outputs it returns
+            let returned = (0..n_out)
+                .filter(|&o| !self.provided[o] && !s.args[n_in + o].owner.is_null())
+                .count() as i64;
+            let scratch = s.ctx.scratch_taken_since(mark);
+            let held = s.ctx.buffers - buffers - returned;
+            (scratch > 0 || held != 0).then(|| {
+                format!(
+                    "memory check: the call left {scratch} pieces of scratch memory and \
+                     {held} buffer references it didn't release"
+                )
+            })
+        } else {
+            None
+        };
+        let ctx = &mut s.ctx;
         ctx.scratch_release(mark);
         let mut result = match rc {
-            0 => Ok(()),
+            0 => match leaked {
+                None => Ok(()),
+                Some(message) => Err(CallError {
+                    code: ERR_RUNTIME,
+                    message,
+                }),
+            },
             _ => Err(ctx
                 .error
                 .take()

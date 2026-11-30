@@ -514,10 +514,14 @@ def _slot_ir_type(ndim: int) -> ir.Type:
 @dataclass(frozen=True)
 class Slot:
     """An output slot, which a node fills with its result:
-    `{ptr data, [ndim x i64] lengths, [ndim x i64] strides, ptr owner}`.
+    `{ptr data, [ndim x i64] lengths, [ndim x i64] strides, ptr release}`.
 
-    The owner is the buffer reference of new memory, and null for a view. Whoever
-    created the slot releases the owner once the result is no longer needed."""
+    `release` is the slot's release handle: what whoever reads the slot gives up once
+    the result is no longer needed (`rt_release`). Null for a view (nothing to give
+    up), else a buffer reference or scratch memory. Before the call, the slot's creator
+    presets it to the kind of memory it wants for a result that is new memory: null for
+    a buffer that may outlive the call, `TEMPORARY` (`mark_temporary`) for scratch
+    memory (`rt_alloc_result`)."""
 
     pointer: ir.Value
     ndim: int
@@ -525,7 +529,7 @@ class Slot:
     DATA: ClassVar[int] = 0
     LENGTHS: ClassVar[int] = 1
     STRIDES: ClassVar[int] = 2
-    OWNER: ClassVar[int] = 3
+    RELEASE: ClassVar[int] = 3
 
     @staticmethod
     def ir_type(ndim: int) -> ir.Type:
@@ -546,8 +550,14 @@ class Slot:
     def data(self, b: ir.Builder) -> ir.Value:
         return b.load(ir.ptr, self.field(b, Slot.DATA))
 
-    def owner(self, b: ir.Builder) -> ir.Value:
-        return b.load(ir.ptr, self.field(b, Slot.OWNER))
+    def handle(self, b: ir.Builder) -> ir.Value:
+        """The release handle (null: nothing to release, a view)."""
+        return b.load(ir.ptr, self.field(b, Slot.RELEASE))
+
+    def mark_temporary(self, b: ir.Builder) -> None:
+        """Ask for scratch memory for the result, if it is new memory: it can't
+        outlive the call."""
+        b.store(temporary_handle(b), self.field(b, Slot.RELEASE))
 
     def write(
         self,
@@ -556,7 +566,7 @@ class Slot:
         shape: Sequence[ir.Value],
         strides: Sequence[ir.Value],
     ) -> None:
-        """Store an array's data, lengths and strides (not its owner)."""
+        """Store an array's data, lengths and strides (not its release handle)."""
         b.store(data, self.field(b, Slot.DATA))
         lengths, stride_fields = (
             self.field(b, Slot.LENGTHS),
@@ -592,8 +602,20 @@ class Slot:
         return Array(scalar_type, data, shape, strides, layout)
 
     def release(self, b: ir.Builder, ctx: ir.Value) -> None:
-        """Give up the owner (a no-op for null)."""
-        b.rt_decref(ctx, self.owner(b))
+        """Give up what the release handle holds (nothing for a view: null, which
+        folds away where the view is known)."""
+        release(b, ctx, self.handle(b))
+
+
+def release(b: ir.Builder, ctx: ir.Value, handle: ir.Value) -> None:
+    """Give up what the release handle `handle` holds, if anything (`rt_release`)."""
+    with b.if_(b.ne(handle, b.null())):
+        b.rt_release(ctx, handle)
+
+
+def temporary_handle(b: ir.Builder) -> ir.Value:
+    """The release handle that asks for scratch memory (the runtime's `TEMPORARY`)."""
+    return b.gep_bytes(b.null(), 1)
 
 
 __all__ = [

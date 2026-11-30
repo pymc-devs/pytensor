@@ -29,13 +29,14 @@ from pytensor.graph.traversal import io_toposort
 from pytensor.link.llvm.analysis.work import llvm_work
 from pytensor.link.llvm.codegen.array import Array, size
 from pytensor.link.llvm.codegen.context import Codegen
-from pytensor.link.llvm.codegen.destination import OutputDestination
+from pytensor.link.llvm.codegen.destination import OutputDestination, check_shape
 from pytensor.link.llvm.codegen.interface import (
     TensorOutput,
 )
 from pytensor.link.llvm.codegen.types import ir
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.registry import (
+    default_layouts,
     llvm_emit,
     llvm_layout,
     llvm_supports,
@@ -80,7 +81,7 @@ def _inner_node(op: OpWithCoreShape) -> Apply:
 @llvm_layout.register(OpWithCoreShape)
 def _(op, node, input_layouts, ctx):
     # (the default: new memory, C-contiguous; not its inner graph's, it isn't inlined)
-    return [None] * len(node.outputs)
+    return default_layouts(node)
 
 
 #: node -> its core graph (`blockwise_core`)
@@ -106,18 +107,19 @@ def blockwise_core(node) -> tuple[list, list]:
     return _cores[node]
 
 
+def core_variable(var: Variable, batch_ndim: int) -> Variable:
+    """A variable of the core type of `var`, whose first `batch_ndim` axes are batch
+    axes: the core part of a constant that isn't batched, else a new variable."""
+    if isinstance(var, Constant) and all(var.type.broadcastable[:batch_ndim]):
+        data = var.data.reshape(var.data.shape[batch_ndim:])
+        return constant(data, dtype=var.type.dtype)
+    return tensor(dtype=var.type.dtype, shape=var.type.shape[batch_ndim:])
+
+
 def _make_core(node) -> tuple[list, list]:
     op = node.op
     batch_ndim = op.batch_ndim(node)
-    core_inputs: list[Variable] = []
-    for inp in node.inputs:
-        if isinstance(inp, Constant) and all(inp.type.broadcastable[:batch_ndim]):
-            data = inp.data.reshape(inp.data.shape[batch_ndim:])
-            core_inputs.append(constant(data, dtype=inp.type.dtype))
-        else:
-            core_inputs.append(
-                tensor(dtype=inp.type.dtype, shape=inp.type.shape[batch_ndim:])
-            )
+    core_inputs = [core_variable(inp, batch_ndim) for inp in node.inputs]
     core_op = op.core_op
     if isinstance(core_op, OpFromGraph) and not isinstance(
         core_op, FinalizedOpFromGraph
@@ -253,13 +255,8 @@ class _BatchRow(OutputDestination):
     def allocate(self, shape: list) -> Array:
         b = self.cg.b
         self.row = _at(b, self.whole, self.index)
-        for m, length in zip(shape, self.row.shape, strict=True):
-            if m.const_int is None or m.const_int != length.const_int:
-                self.cg.check(
-                    b.eq(m, length),
-                    f"{self.what}: core output {self.k} doesn't have the shape its "
-                    "core shape says",
-                )
+        message = f"{self.what}: core output {self.k} doesn't have the shape its "
+        check_shape(self.cg, shape, self.row.shape, message + "core shape says")
         return self.row
 
     def finish(self) -> None:
@@ -369,6 +366,7 @@ __all__ = [
     "blockwise_core_layouts",
     "core_layout",
     "core_lengths",
+    "core_variable",
     "unwrapped",
     "wrapped_positions",
 ]

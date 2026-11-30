@@ -26,7 +26,7 @@ import weakref
 import numpy as np
 
 import pytensor.scalar as ps
-from pytensor.graph.basic import Apply, Constant, Variable
+from pytensor.graph.basic import Apply
 from pytensor.link.llvm.codegen.array import Array, c_strides, size
 from pytensor.link.llvm.codegen.num import cast, load, store
 from pytensor.link.llvm.codegen.types import ir
@@ -36,14 +36,13 @@ from pytensor.link.llvm.dispatch.blockwise import (
     batch_shape,
     core_layout,
     core_lengths,
+    core_variable,
     unwrapped,
     wrapped_positions,
 )
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.registry import llvm_emit, llvm_supports, supported_types
 from pytensor.link.llvm.types import is_absent
-from pytensor.tensor.basic import constant
-from pytensor.tensor.type import tensor
 
 
 def _register():
@@ -248,16 +247,12 @@ def _core_draw(node) -> tuple[list, list]:
     if node not in _core_draws:
         op = node.op
         rng = op.rng_param(node).type()
-        params: list[Variable] = []
-        for var, core_ndim in zip(op.dist_params(node), op.ndims_params, strict=True):
-            param_batch = var.type.ndim - core_ndim
-            if isinstance(var, Constant) and all(var.type.broadcastable[:param_batch]):
-                data = var.data.reshape(var.data.shape[param_batch:])
-                params.append(constant(data, dtype=var.type.dtype))
-            else:
-                params.append(
-                    tensor(dtype=var.type.dtype, shape=var.type.shape[param_batch:])
-                )
+        params = [
+            core_variable(var, var.type.ndim - core_ndim)
+            for var, core_ndim in zip(
+                op.dist_params(node), op.ndims_params, strict=True
+            )
+        ]
         outputs = op.make_node(rng, None, *params).outputs
         _core_draws[node] = ([rng, *params], outputs)
     return _core_draws[node]

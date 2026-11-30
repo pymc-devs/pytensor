@@ -40,7 +40,7 @@ def _(op, node, input_layouts, ctx) -> list[Layout | None]:
         shape = tuple(None if s is None else int(s) for s in output.type.shape)
         order = common_order(input_layouts, shape)
         if order is None:
-            layouts.append(None)
+            layouts.append(Layout.c(len(shape)))
         else:
             layouts.append(Layout.make(shape, order, [PACKED] * len(shape)))
     return layouts
