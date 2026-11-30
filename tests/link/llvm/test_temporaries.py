@@ -158,9 +158,11 @@ def test_large_static_temporaries_of_a_batch_loop_are_taken_once():
     loop reuses it in every iteration and frees it after the loop."""
     from pytensor.tensor.blockwise import Blockwise
 
-    v = pt.vector("v", shape=(200,))  # intermediates of 1600 bytes: scratch
+    # Intermediates of 16000 bytes go to scratch. Each node does enough work to be a
+    # step of its own, not part of a unit.
+    v = pt.vector("v", shape=(2000,))
     core = OpFromGraph([v], [pt.cumsum(pt.cumsum(v) * 2.0)])
-    x = pt.matrix("x", shape=(5, 200))
+    x = pt.matrix("x", shape=(5, 2000))
     f = pytensor.function([x], Blockwise(core, signature="(n)->(n)")(x), mode=STRICT)
     ir = f.maker.linker.ir(optimized=True)
     functions = [fn.split("\n}\n")[0] for fn in ir.split("\ndefine")[1:]]
@@ -169,7 +171,7 @@ def test_large_static_temporaries_of_a_batch_loop_are_taken_once():
     assert entry.count("@ptl_rt_scratch(") > 0
     assert "@ptl_rt_scratch(" not in rest
     assert rest.count("@ptl_rt_scratch_free(") == entry.count("@ptl_rt_scratch(")
-    xv = np.random.default_rng(4).random((5, 200))
+    xv = np.random.default_rng(4).random((5, 2000))
     np.testing.assert_allclose(f(xv), np.cumsum(np.cumsum(xv, -1) * 2, -1))
 
 

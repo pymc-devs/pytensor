@@ -690,6 +690,8 @@ def test_fused_elemwise_index_groups_and_dtypes():
         pt.exp(t[i, j]) + 1,
         pt.exp(x[k]) + 1,
         pt.exp(m[k]) + 1,
+        # two reads of one array, which the inner graph takes as one input
+        pt.exp(m[i, 0]) * m[i, 1],
         (x > 0).sum(),
         (b8 * b8).sum(),
         pt.exp(f32).sum(dtype="float64"),

@@ -251,15 +251,18 @@ def fused_spec(op: FusedElemwise, node: Apply) -> FusedSpec:
             sources, axis = entry
             for src in sources:
                 read_entries.setdefault(int(src), []).append((k, int(axis)))
+    # A variable the node takes several times is one inner input, so the inner graph
+    # may read it at a position other than j. The loop reads node.inputs[j].
+    outer = dict(zip(inner.inputs, node.inputs, strict=True))
     reads: list[Read | None] = [None] * n_elem
     for j, e_in in enumerate(E.inputs):
-        src = inner.inputs[j]
+        src = node.inputs[j]
         if j in read_entries:
             assert isinstance(e_in.owner_op, AdvancedSubtensor)
-            assert e_in.owner.inputs[0] is src
+            assert outer[e_in.owner.inputs[0]] is src
             reads[j] = Read(indices_of(node.inputs, n_elem, read_entries[j]))
         else:
-            assert e_in is src, "transformed Elemwise input"
+            assert outer.get(e_in) is src, "transformed Elemwise input"
     outs: list[Reduce | Write | None] = [None] * len(node.outputs)
     for i, reduced in enumerate(op.reduced_outputs):
         if reduced is None:
