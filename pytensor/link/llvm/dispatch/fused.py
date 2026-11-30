@@ -42,10 +42,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, Self
 
+import numpy as np
+
 import pytensor.scalar as ps
 from pytensor.graph.basic import Apply, Variable
 from pytensor.link.llvm.analysis.work import scalar_cost
-from pytensor.link.llvm.codegen.array import Array, advance, size
+from pytensor.link.llvm.codegen.array import Array, advance, size, unknown_layout
 from pytensor.link.llvm.codegen.context import (
     Codegen,
     Element,
@@ -61,7 +63,6 @@ from pytensor.link.llvm.codegen.interface import (
 )
 from pytensor.link.llvm.codegen.num import cast, constant, load, store
 from pytensor.link.llvm.codegen.types import ir, memory_type
-from pytensor.link.llvm.dispatch.elemwise import NO_EMPTY_REDUCTION, identity_value
 from pytensor.link.llvm.dispatch.scalar import emit_scalar, scalar_supported
 from pytensor.link.llvm.layout import Layout, Stride
 from pytensor.link.llvm.registry import (
@@ -81,10 +82,32 @@ if TYPE_CHECKING:
     from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 
 
+NO_EMPTY_REDUCTION = (ps.Maximum, ps.Minimum, ps.ScalarMaximum, ps.ScalarMinimum)
+
+
+def identity_value(
+    scalar_op: ScalarOp, ident: bool | float | int | None, acc_type: ScalarType
+) -> bool | float | int:
+    """The start value of a reduction, representable in `acc_type`."""
+    if ident is None:
+        raise NotImplementedError(
+            f"LLVM backend: reduction with {scalar_op} has no identity"
+        )
+    ident = np.asarray(ident).item()
+    dt = np.dtype(acc_type.dtype)
+    if dt.kind == "b":
+        # -inf (maximum): False, inf (minimum): True; else as a bool (and: -1, True)
+        return bool(ident) if np.isfinite(ident) else ident > 0
+    if dt.kind in "iu" and not np.isfinite(ident):
+        info = np.iinfo(dt)
+        ident = info.min if ident < 0 else info.max
+    return ident
+
+
 #: The number of elements in a chunk of `chunked_loop`.
 CHUNK = 256
 
-OUT_OF_BOUNDS = "FusedElemwise: index out of bounds ({})"
+OUT_OF_BOUNDS = "index out of bounds ({})"
 
 
 # ------------------------------------------------------------------ the spec
@@ -177,6 +200,10 @@ class FusedSpec:
     reads: tuple[Read | None, ...]
     #: For each output, a `Reduce` or a `Write`, or None if it is used as it is.
     outs: tuple[Reduce | Write | None, ...]
+    #: The Elemwise inputs that may have length 1 where the loop is longer without
+    #: their type saying so, and are broadcast then (as numpy does for the values of
+    #: an advanced increment). The others broadcast as their types say.
+    broadcast_at_run_time: frozenset[int] = frozenset()
 
     @property
     def ndim(self) -> int:
@@ -184,18 +211,20 @@ class FusedSpec:
         return int(self.elemwise.outputs[0].type.ndim)
 
 
-def _indices(node: Apply, first: int, entries: list[tuple[int, int]]) -> Indices:
+def indices_of(
+    variables: Sequence[Variable], first: int, entries: list[tuple[int, int]]
+) -> Indices:
     """The `Indices` of an indexed read or write: `entries` are (index, axis) pairs,
-    for the node's index inputs that start at `first`."""
+    for the index arrays among the loop's `variables` that start at `first`."""
     entries = sorted(entries, key=lambda entry: entry[1])
     axes = [axis for _, axis in entries]
     assert axes == list(range(axes[0], axes[0] + len(axes))), "non-consecutive indices"
     inputs = tuple(first + k for k, _ in entries)
     for position in inputs:
-        t = node.inputs[position].type
+        t = variables[position].type
         if not t.dtype.startswith(("int", "uint")):
-            raise NotImplementedError("FusedElemwise: index arrays must be integers")
-    ndim = max(node.inputs[position].type.ndim for position in inputs)
+            raise NotImplementedError("index arrays must be integers")
+    ndim = max(variables[position].type.ndim for position in inputs)
     return Indices(inputs, axes[0], ndim)
 
 
@@ -227,7 +256,7 @@ def fused_spec(op: FusedElemwise, node: Apply) -> FusedSpec:
         if j in read_entries:
             assert isinstance(e_in.owner_op, AdvancedSubtensor)
             assert e_in.owner.inputs[0] is src
-            reads[j] = Read(_indices(node, n_elem, read_entries[j]))
+            reads[j] = Read(indices_of(node.inputs, n_elem, read_entries[j]))
         else:
             assert e_in is src, "transformed Elemwise input"
     outs: list[Reduce | Write | None] = [None] * len(node.outputs)
@@ -252,7 +281,7 @@ def fused_spec(op: FusedElemwise, node: Apply) -> FusedSpec:
                 modes[int(s)] = mode
     loop_ndim = E.outputs[0].type.ndim
     for s, entries in write_entries.items():
-        indices = _indices(node, n_elem, entries)
+        indices = indices_of(node.inputs, n_elem, entries)
         target_input = n_elem + n_idx + written.index(s)
         covered = loop_ndim - indices.ndim + len(indices.inputs)
         extra = node.inputs[target_input].type.ndim - covered
@@ -375,6 +404,8 @@ def loop_shape(cg: Codegen, spec: FusedSpec, inputs: Sequence[Array]) -> list[ir
         if read is not None:
             indexed(x, read.indices, False, etype.shape)
             continue
+        if j in spec.broadcast_at_run_time:
+            continue  # (checked below: its length, or 1)
         for a in range(nd):
             if etype.shape[a] != 1:
                 candidates[a].append(x.shape[a])
@@ -392,8 +423,17 @@ def loop_shape(cg: Codegen, spec: FusedSpec, inputs: Sequence[Array]) -> list[ir
             n = b.i64(1)
         for c in candidates[a]:
             if not (c.const_int is not None and c.const_int == n.const_int):
-                cg.check(b.eq(c, n), f"FusedElemwise: shape mismatch on axis {a}")
+                cg.check(b.eq(c, n), f"shape mismatch on axis {a}")
         shape.append(n)
+    for j in spec.broadcast_at_run_time:
+        for a, c in enumerate(inputs[j].shape):
+            known = c.const_int is not None
+            if known and c.const_int in (1, shape[a].const_int):
+                continue
+            cg.check(
+                b.or_(b.eq(c, shape[a]), b.eq(c, 1)),
+                f"shape mismatch on axis {a}: input {j} can't be broadcast",
+            )
     return shape
 
 
@@ -451,13 +491,17 @@ class IndexArray:
 
     @classmethod
     def of(
-        cls, node: Apply, inputs: Sequence[Array], position: int, indices: Indices
+        cls,
+        variables: Sequence[Variable],
+        inputs: Sequence[Array],
+        position: int,
+        indices: Indices,
     ) -> Self:
-        """The index array that is the node's input number `position`, one of
+        """The index array that is the loop's input number `position`, one of
         `indices`."""
         array = inputs[position]
         axes = tuple(indices.loop_axes(array.ndim))
-        return cls(array, index_bounds(node.inputs[position]), axes)
+        return cls(array, index_bounds(variables[position]), axes)
 
     def lookup(self, loop: Loop, index: LoopIndex, n: ir.Value, what: str) -> ir.Value:
         """Generate the value of the index array at the loop index `index`, for use as
@@ -475,11 +519,12 @@ class IndexArray:
 
 
 def index_arrays(
-    node: Apply, inputs: Sequence[Array], indices: Indices
+    variables: Sequence[Variable], inputs: Sequence[Array], indices: Indices
 ) -> tuple[IndexArray, ...]:
     """The index arrays of `indices`, in the order of the axes they index."""
     return tuple(
-        IndexArray.of(node, inputs, position, indices) for position in indices.inputs
+        IndexArray.of(variables, inputs, position, indices)
+        for position in indices.inputs
     )
 
 
@@ -567,12 +612,28 @@ class PlainInput(Input):
     broadcasts: bool
 
     @classmethod
-    def make(cls, loop: Loop, x: Array, var: Variable, d: ScalarType) -> Self:
+    def make(
+        cls, loop: Loop, x: Array, var: Variable, d: ScalarType, anyway: bool = False
+    ) -> Self:
+        """`anyway`: it is broadcast along an axis where it has length 1 at run time
+        (and the loop doesn't), whatever its type says."""
         static = [n.const_int for n in loop.shape]
         broadcasts = any(
             s == 1 and static[a] != 1 for a, s in enumerate(var.type.shape)
         )
-        return cls(loop, x.loop_view(loop.b, loop.shape), d, broadcasts)
+        operand = x.loop_view(loop.b, loop.shape)
+        if anyway:
+            b = loop.b
+            strides = list(operand.strides)
+            for a, n in enumerate(x.shape):
+                if n.const_int is None and static[a] != 1:
+                    strides[a] = b.select(b.eq(n, 1), b.i64(0), strides[a])
+                    broadcasts = True
+            layout = operand.layout if not broadcasts else unknown_layout(loop.shape)
+            operand = Array(
+                operand.scalar_type, operand.data, loop.shape, strides, layout
+            )
+        return cls(loop, operand, d, broadcasts)
 
     def fits_flat_loop(self) -> bool:
         return not self.broadcasts
@@ -682,9 +743,16 @@ class PlainOutput(Output):
     scalar_type: ScalarType
 
     @classmethod
-    def make(cls, loop: Loop, out: TensorOutput, d: ScalarType) -> Self:
-        operand = out.allocate(loop.shape).loop_view(loop.b, loop.shape)
-        return cls(loop, operand, d)
+    def make(
+        cls, loop: Loop, out: TensorOutput, d: ScalarType, updated: Array | None = None
+    ) -> Self:
+        """`updated`: an input it may be written into (every element is read before
+        it is written), where it may overwrite it."""
+        if updated is not None and out.may_overwrite(updated):
+            result = out.overwrite(updated)
+        else:
+            result = out.allocate(loop.shape)
+        return cls(loop, result.loop_view(loop.b, loop.shape), d)
 
     def element(
         self,
@@ -801,8 +869,11 @@ class IndexedWrite(Output):
         out: TensorOutput,
         d: ScalarType,
     ) -> Self:
-        result = out.allocate(target.shape)
-        result.copy_from(loop.cg, target)
+        if out.may_overwrite(target):
+            result = out.overwrite(target)
+        else:
+            result = out.allocate(target.shape)
+            result.copy_from(loop.cg, target)
         block = None
         stepped = result
         if spec.extra:
@@ -935,7 +1006,7 @@ class Deferred(Output):
 
 
 def make_inputs(
-    loop: Loop, spec: FusedSpec, node: Apply, inputs: Sequence[Array]
+    loop: Loop, spec: FusedSpec, variables: Sequence[Variable], inputs: Sequence[Array]
 ) -> list[Input]:
     """Create the members for the Elemwise's inputs: an IndexedRead for an input read
     through an index, a LoopInvariant for an input with the same value at every
@@ -946,25 +1017,29 @@ def make_inputs(
         d = element_type(var.type)
         read = spec.reads[j]
         if read is not None:
-            arrays = index_arrays(node, inputs, read.indices)
+            arrays = index_arrays(variables, inputs, read.indices)
             members.append(IndexedRead.make(loop, x, read.indices, arrays, d))
         elif all(s == 1 for s in var.type.shape):
             members.append(LoopInvariant.make(loop, x, d))
         else:
-            members.append(PlainInput.make(loop, x, var, d))
+            anyway = j in spec.broadcast_at_run_time
+            members.append(PlainInput.make(loop, x, var, d, anyway))
     return members
 
 
 def make_outputs(
     loop: Loop,
     spec: FusedSpec,
-    node: Apply,
+    variables: Sequence[Variable],
     inputs: Sequence[Array],
     outputs: Sequence[TensorOutput],
+    updates: Mapping[int, int],
 ) -> list[Output]:
     """Create the members for the outputs: a Reduction, an IndexedWrite or a
     PlainOutput. This generates the allocation of the outputs, the copies of the write
-    targets, and the initialization of the accumulators with the identity."""
+    targets, and the initialization of the accumulators with the identity. A plain
+    output goes into the input `updates` names for it where it may overwrite it, a
+    write into its target where it may."""
     members: list[Output] = []
     for k, (out_spec, out) in enumerate(zip(spec.outs, outputs, strict=True)):
         d = element_type(spec.elemwise.outputs[k].type)
@@ -972,10 +1047,11 @@ def make_outputs(
             members.append(Reduction.make(loop, out_spec, out, d))
         elif isinstance(out_spec, Write):
             target = inputs[out_spec.target_input]
-            arrays = index_arrays(node, inputs, out_spec.indices)
+            arrays = index_arrays(variables, inputs, out_spec.indices)
             members.append(IndexedWrite.make(loop, out_spec, target, arrays, out, d))
         else:
-            members.append(PlainOutput.make(loop, out, d))
+            updated = inputs[updates[k]] if k in updates else None
+            members.append(PlainOutput.make(loop, out, d, updated))
     return members
 
 
@@ -1225,17 +1301,35 @@ def emit_fused(
     outputs: Sequence[EmitterOutput | None],
 ) -> None:
     """Generate the code of the FusedElemwise `node`."""
-    spec = fused_spec(op, node)
     # `fused_spec` rejects scalar inputs and outputs, so all inputs are arrays and
     # all outputs tensors.
-    arrays = typing.cast(Sequence[Array], inputs)
-    tensor_outputs = typing.cast(Sequence[TensorOutput], outputs)
-    loop = Loop(cg, loop_shape(cg, spec, arrays))
+    emit_loop(
+        cg,
+        fused_spec(op, node),
+        node.inputs,
+        typing.cast(Sequence[Array], inputs),
+        typing.cast(Sequence[TensorOutput], outputs),
+    )
+
+
+def emit_loop(
+    cg: Codegen,
+    spec: FusedSpec,
+    variables: Sequence[Variable],
+    inputs: Sequence[Array],
+    outputs: Sequence[TensorOutput],
+    updates: Mapping[int, int] | None = None,
+) -> None:
+    """Generate the loop `spec` describes, over `inputs`, the values of `variables`:
+    the Elemwise's inputs, then the index arrays, then the write targets. Elemwise,
+    CAReduce and advanced indexing are such loops too. `updates`: for an output, the
+    input it may be written into (an Elemwise's `inplace_pattern`)."""
+    loop = Loop(cg, loop_shape(cg, spec, inputs))
     body = Body(
         loop,
         spec.scalar_op,
-        tuple(make_inputs(loop, spec, node, arrays)),
-        tuple(make_outputs(loop, spec, node, arrays, tensor_outputs)),
+        tuple(make_inputs(loop, spec, variables, inputs)),
+        tuple(make_outputs(loop, spec, variables, inputs, outputs, updates or {})),
     )
     with read_checks(loop, body.inputs):
         run_loops(body)
@@ -1278,4 +1372,13 @@ def _sub_axes(a: Array, axes: Sequence[int]) -> AxesView:
 
 _register()
 
-__all__ = ["fused_supported"]
+__all__ = [
+    "FusedSpec",
+    "Indices",
+    "Read",
+    "Reduce",
+    "Write",
+    "emit_loop",
+    "fused_supported",
+    "indices_of",
+]

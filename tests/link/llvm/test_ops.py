@@ -638,9 +638,9 @@ def test_fused_elemwise_indexed_increments():
         return "".join(m.optimized_ir() for m in f.maker.linker.stats.modules)
 
     f = pytensor.function([x, y], outs(pt.as_tensor(const_idx)), mode=LLVM)
-    assert "FusedElemwise: index out of bounds" not in ir(f)
+    assert "index out of bounds (write)" not in ir(f)
     f = pytensor.function([x, y], outs(pt.as_tensor(const_idx + 5)), mode=LLVM)
-    with pytest.raises(Exception, match="FusedElemwise: index out of bounds"):
+    with pytest.raises(Exception, match=r"FusedElemwise\{.*\}: index out of bounds"):
         f(rng.random(5), rng.random(10))
 
 

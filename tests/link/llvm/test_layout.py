@@ -258,7 +258,9 @@ def test_known_layouts_decide_loops_at_compile_time():
     # a full reduction is one flat loop for any contiguous layout, transposed too
     assert _blocks(x.sum().owner, [T2]) == (1, 0)
     loops, branches = _blocks(x.sum().owner, [None])
-    assert branches == 1 and loops > 1  # unknown: flat or nest, chosen at run time
+    # unknown: flat or nest, chosen at run time; the nest's innermost loop also for
+    # unit strides
+    assert branches == 2 and loops > 1
     # an elementwise op with many inputs: only inputs of unknown layout are checked, so
     # the code has one variant more, not one per combination
     s = [ps.float64(f"s{i}") for i in range(6)]
