@@ -76,6 +76,41 @@ def test_small_static_graph_is_one_unit():
     assert i["steps"][0].startswith("unit[")
 
 
+def test_cheap_nodes_join_a_unit():
+    # The gradient's small in-place writes, its Alloc and the exp are cheap: they join
+    # the unit of the reduction over y, which is expensive. Each argsort is expensive
+    # too, and a step of its own.
+    x = pt.vector("x", shape=(3,))
+    y = pt.vector("y", shape=(5000,))
+    logp = x[0] * x[1] + pt.exp(x[2]) + pt.sort(y * x[0]).cumsum().sum()
+    f = compare([x, y], pytensor.grad(logp, x), [rng.random(3), rng.random(5000)])
+    assert info(f)["n_steps"] == 4
+
+
+def test_value_read_by_a_shared_copy_leaves_its_unit():
+    # The max joins the unit of one loop, with a copy of the view `m[None]` reading
+    # it. The other loop's unit has a copy of that view too, so the max is an output
+    # of the first unit, not computed again.
+    from pytensor.tensor.math import Max
+    from pytensor.tensor.rewriting.units import CompilationUnit
+
+    x = pt.vector("x", shape=(5,))
+    y = pt.vector("y", shape=(5000,))
+    z = pt.vector("z", shape=(6000,))
+    m = x.max()
+    outs = [pt.exp(y - m).sum(), pt.log1p(z + m).sum()]
+    values = [rng.random(5), rng.random(5000), rng.random(6000)]
+    f = compare([x, y, z], outs, values)
+
+    def nodes(fgraph):
+        for n in fgraph.apply_nodes:
+            yield n
+            if isinstance(n.op, CompilationUnit):
+                yield from nodes(n.op.fgraph)
+
+    assert sum(isinstance(n.op, Max) for n in nodes(f.maker.fgraph)) == 1
+
+
 def test_frame_reuses_temporaries():
     # large static intermediates aren't grouped: each is a step whose output lives in
     # the scratch frame, where values that are never needed together share memory
@@ -226,8 +261,8 @@ def test_units_declare_their_views():
 
 def test_units_include_copies():
     x = pt.tensor("x", shape=(4, 5))
-    # the copy, and the sum of 15 elements before it, are light: one unit; the sum of
-    # 20 elements is heavy, a module of its own
+    # The copy and the sum before it are cheap: one unit. The other sum reads only x,
+    # so it is next to no unit and stays a module of its own.
     out = [deep_copy_op(x[1:].sum(axis=0)), x.sum(axis=1)]
     f = compare([x], out, [rng.random((4, 5))])
     s = info(f)["stats"]

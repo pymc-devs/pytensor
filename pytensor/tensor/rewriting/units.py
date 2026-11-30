@@ -5,29 +5,30 @@ A late rewrite that wraps parts of the graph in
 program in a module of its own (in parallel with the others), and a unit's nodes in
 its module.
 
-Nodes are *heavy* or *light*. A light node does almost no work: it returns views of its
-inputs (DimShuffle, basic Subtensor, Reshape, ...), or all its inputs and outputs are
-tiny (scalars, 0-d arrays, shapes). Every other node is heavy, whatever its op.
+A few ops are *copied*: views and shapes (`COPIED_OPS`), which make no work and almost
+no code. A copied node is part of each unit that reads it, so data leaves a unit only
+through the nodes it owns. It is a node of its own where no unit can copy it: when it
+is a graph output, or the graph's orderings constrain it (it reads what a node
+overwrites).
 
-Each heavy node is the *root* of a unit, which also holds its *light cone*: the light
-nodes it depends on through light nodes only. A light node several units need is copied
-into each of them. Data then only leaves a unit through its root, so the units are
-convex (no path leaves a unit and comes back into it) without any check, and a profile
-has one entry per heavy node. A few light nodes are roots of units too: those whose
-value is needed where no unit can copy it (a graph output), those the graph's
-orderings constrain (they read what a node overwrites), and shared ones too big to
-copy.
-A unit whose nodes are all light is merged into a unit next to it, while that keeps at
-most one heavy node, a bounded size, and the graph of units acyclic.
+Every other node starts a unit of its own, with the copied nodes it reads through
+copied nodes only. Then units next to each other merge, small ones first, while the
+result has at most one *expensive* node (more work than `cheap`, by `llvm_work`, or
+work that isn't known before running: a Scan, a dynamic shape), its cheap nodes do at
+most `cheap` work together, its code (`weight`) stays below `max_weight`, and the graph
+of units stays acyclic. Each expensive node so has a unit and a profile entry of its
+own, and the cheap nodes around it run in its module.
+
+For example, the gradient of `x[0] * y` sets `x[0]`'s gradient into zeros:
+`IncSubtensor(zeros, g)`, a cheap node, merges with the cheap nodes computing `g`.
 
 A unit declares the inputs its nodes overwrite in its `destroy_map`, where a node
 overwrites one directly: the backend lets that node overwrite it, as it would outside
 the unit. A unit of one node isn't wrapped, the node itself is what the backend
 compiles.
 
-Scalar nodes are light, so they are copied into the units that read them; a ScalarType
-value may still go from one unit to another. Only the function's own boundary is the
-kernel ABI, which has no scalars: a scalar argument of the function enters as
+A ScalarType value may go from one unit to another. Only the function's own boundary
+is the kernel ABI, which has no scalars: a scalar argument of the function enters as
 ``TensorFromScalar`` of it, which the backend passes as the 0-d array the argument
 arrives in; a scalar output leaves as ``ScalarFromTensor`` of a 0-d array, which the
 backend returns.
@@ -35,23 +36,41 @@ backend returns.
 
 from __future__ import annotations
 
-import typing
-from math import prod
+import heapq
 
 from pytensor.compile import optdb
 from pytensor.compile.builders import Execution, OpFromGraph
-from pytensor.graph.basic import Constant
+from pytensor.compile.ops import TypeCastingOp
+from pytensor.graph.basic import Apply, Constant
 from pytensor.graph.fg import Output
 from pytensor.graph.rewriting.basic import GraphRewriter
 from pytensor.graph.traversal import toposort_with_orderings
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import (
     ScalarFromTensor,
+    Split,
     TensorFromScalar,
     scalar_from_tensor,
     tensor_from_scalar,
 )
-from pytensor.tensor.type import TensorType
+from pytensor.tensor.elemwise import DimShuffle
+from pytensor.tensor.shape import Shape, Shape_i, SpecifyShape
+from pytensor.tensor.subtensor import Subtensor
+
+
+#: The ops whose nodes are copied into each unit that reads them: views and shapes,
+#: never copies of data. Reshape isn't one of them: it copies a non-contiguous input.
+COPIED_OPS = (
+    DimShuffle,
+    Subtensor,
+    Split,
+    SpecifyShape,
+    TypeCastingOp,
+    Shape,
+    Shape_i,
+    TensorFromScalar,
+    ScalarFromTensor,
+)
 
 
 def _boxed_argument(node):
@@ -87,14 +106,10 @@ def weight(op) -> int:
     return 1 + sum(weight(n.op) for n in inner.apply_nodes)
 
 
-def _size(v) -> int | None:
-    """The number of elements of `v`, if its type says (1 for a scalar)."""
-    if isinstance(v.type, ScalarType):
-        return 1
-    if isinstance(v.type, TensorType):
-        shape = v.type.shape
-        return None if None in shape else prod(typing.cast(tuple[int, ...], shape))
-    return None
+def _copyable(node) -> bool:
+    """May `node` be copied into the units that read it? Its op is one of
+    `COPIED_OPS`, and it overwrites nothing (a copy would overwrite again)."""
+    return isinstance(node.op, COPIED_OPS) and not node.op.destroy_map
 
 
 def _unit_views(fgraph, group, inputs, outs):
@@ -194,67 +209,100 @@ class CompilationUnit(OpFromGraph):
 class Unit:
     """A unit being formed: its `members` (in no order), and those it `owns`, the
     nodes no other unit has a copy of (its root, and the roots merged into it). Only
-    the outputs of owned nodes leave a unit."""
+    the outputs of owned nodes leave a unit.
 
-    def __init__(self, root, cone):
-        self.members = {root, *cone}
-        self.owns = {root}
+    For example, once the units of `exp(x[0])` and of `IncSubtensor(z, exp(x[0]))` have
+    merged, the unit owns the exp and the IncSubtensor, and has a copy of `x[0]`. Any
+    other unit reading `x[0]` has its own copy."""
 
-    def heavy(self, heavy) -> int:
-        return sum(1 for n in self.owns if n in heavy)
+    members: set[Apply]
+    owns: set[Apply]
+    #: The position of its first owned node in the graph's order: ties and the order
+    #: of the units.
+    first: int
+    #: The code its members make (`weight`).
+    weight: int
+    #: How many of the nodes it owns are expensive.
+    expensive: int
+    #: The work of the cheap nodes it owns, together.
+    cost: float
 
-    def weight(self) -> int:
-        return sum(weight(n.op) for n in self.members)
+    def __init__(self, members, owns, first, weight, expensive, cost):
+        self.members = members
+        self.owns = owns
+        self.first = first
+        self.weight = weight
+        self.expensive = expensive
+        self.cost = cost
 
-    def shares_memory(self) -> bool:
-        """Would two of its outputs (those of the nodes it owns) be in the same memory,
-        made inside it (a value and a view of it)? A `view_map` can't say that, so no
-        unit may be made so."""
-        seen = set()
-        for n in self.owns:
-            for o in n.outputs:
-                root = o
-                while root.owner in self.members:
-                    node = root.owner
-                    viewed = node.op.view_map.get(node.outputs.index(root), ())
-                    if len(viewed) != 1:
-                        break
-                    root = node.inputs[viewed[0]]
-                if root.owner in self.members:
-                    if root in seen:
-                        return True
-                    seen.add(root)
-        return False
+
+def _leaves(o, owns, members, clients) -> bool:
+    """Is `o`, a value made in a unit, needed outside it, so an output of the unit?
+    It is when a node outside the unit reads it (or the graph returns it), and when a
+    copy in the unit reads it whose values are needed outside: a copy other units have
+    too stays in the graph for them, reading `o`."""
+    for c, _ in clients[o]:
+        if c not in members:
+            return True
+        if c not in owns and any(_leaves(x, owns, members, clients) for x in c.outputs):
+            return True
+    return False
+
+
+def _shares_memory(owns, members, clients) -> bool:
+    """Would two outputs of a unit (values of the nodes it `owns` that are needed
+    outside it) be in the same memory, made inside it (a value and a view of it)? A
+    `view_map` can't say that, so no unit may be made so."""
+    seen = set()
+    for n in owns:
+        for o in n.outputs:
+            if not _leaves(o, owns, members, clients):
+                continue
+            root = o
+            while root.owner in members:
+                node = root.owner
+                viewed = node.op.view_map.get(node.outputs.index(root), ())
+                if len(viewed) != 1:
+                    break
+                root = node.inputs[viewed[0]]
+            if root.owner in members:
+                if root in seen:
+                    return True
+                seen.add(root)
+    return False
+
+
+def _reaches(succ, a, b) -> bool:
+    """Is there a path from unit `a` to unit `b`, not through the direct edge a -> b?"""
+    stack = [s for s in succ[a] if s is not b]
+    seen = set(stack)
+    while stack:
+        s = stack.pop()
+        if s is b:
+            return True
+        for t in succ[s] - seen:
+            seen.add(t)
+            stack.append(t)
+    return False
 
 
 class GroupIntoUnits(GraphRewriter):
-    """See the module. `tiny`: the most elements the inputs and outputs of a light node
-    that isn't a view may have; `max_copy`: the largest light cone (by `weight`) copied
-    into several units; `max_weight`: the largest unit a merge may make."""
+    """See the module. `cheap`: the most work (`llvm_work`) a cheap node does;
+    `max_cost`: the most work of a unit's cheap nodes together; `max_weight`: the
+    largest unit (by `weight`) a merge may make."""
 
-    def __init__(self, tiny=16, max_copy=32, max_weight=512):
+    def __init__(self, cheap=1000.0, max_cost=10_000.0, max_weight=512):
         super().__init__()
-        self.tiny = tiny
-        self.max_copy = max_copy
+        self.cheap = cheap
+        self.max_cost = max_cost
         self.max_weight = max_weight
-
-    def light(self, node) -> bool:
-        """Does `node` do almost no work? It overwrites nothing, and it only returns
-        views of its inputs, or all its inputs and outputs are tiny and it has no inner
-        graph it could run any number of times (a Scan's)."""
-        op = node.op
-        if op.destroy_map:
-            return False
-        if all(k in op.view_map for k in range(len(node.outputs))):
-            return True
-        if hasattr(op, "fgraph"):
-            return False
-        sizes = [_size(v) for v in (*node.inputs, *node.outputs)]
-        return all(s is not None and s <= self.tiny for s in sizes)
 
     def units(self, fgraph) -> list[Unit]:
         """The units of the graph (see the module), in topological order of their
-        roots."""
+        first nodes."""
+        # Imported here: the LLVM backend imports pytensor.tensor, which imports this.
+        from pytensor.link.llvm.analysis.work import llvm_work
+
         orderings = fgraph.orderings()
         order = [
             n
@@ -263,142 +311,143 @@ class GroupIntoUnits(GraphRewriter):
         ]
         pos = {n: k for k, n in enumerate(order)}
         ordered = set(orderings) | {m for ms in orderings.values() for m in ms}
-        light = {n for n in order if self.light(n)}
-        heavy = set(order) - light
         clients = fgraph.clients
-
-        def readers(n):
-            return [c for o in n.outputs for c, _ in clients[o]]
-
-        # light nodes that must be roots: needed where no unit can copy them
-        roots = set(heavy)
-        for n in light:
-            if n in ordered or any(
-                isinstance(c.op, Output) or c not in pos for c in readers(n)
-            ):
-                roots.add(n)
+        copied = {
+            n
+            for n in order
+            if _copyable(n)
+            and n not in ordered
+            and all(
+                not isinstance(c.op, Output) and c in pos
+                for o in n.outputs
+                for c, _ in clients[o]
+            )
+        }
 
         def cone(root):
             found, stack = set(), [root]
             while stack:
                 for i in stack.pop().inputs:
                     m = i.owner
-                    if m in pos and m in light and m not in roots and m not in found:
+                    if m in copied and m not in found:
                         found.add(m)
                         stack.append(m)
             return found
 
-        # shared light nodes too big to copy are roots too
-        while True:
-            cones = {r: cone(r) for r in roots}
-            copies: dict = {}
-            for c in cones.values():
-                for m in c:
-                    copies[m] = copies.get(m, 0) + 1
-            big = {
-                m
-                for m, k in copies.items()
-                if k > 1
-                and weight(m.op) + sum(weight(a.op) for a in cone(m)) > self.max_copy
-            }
-            if not big:
-                break
-            roots |= big
-
-        unit_of = {}
+        weights = {n: weight(n.op) for n in order}
         units = []
-        for r in sorted(roots, key=pos.__getitem__):
-            u = Unit(r, cones[r])
+        unit_of = {}
+        for r in order:
+            if r in copied:
+                continue
+            work = 0.0 if _copyable(r) else llvm_work(r.op, r).total
+            expensive = work is None or work > self.cheap
+            members = {r, *cone(r)}
+            u = Unit(
+                members,
+                {r},
+                pos[r],
+                sum(weights[n] for n in members),
+                int(expensive),
+                0.0 if expensive else work,
+            )
             unit_of[r] = u
             units.append(u)
-        self._merge(units, unit_of, heavy, orderings)
-        return sorted(
-            {id(u): u for u in unit_of.values()}.values(),
-            key=lambda u: min(pos[n] for n in u.owns),
-        )
+        self._merge(units, unit_of, orderings, weights, clients)
+        return sorted(set(unit_of.values()), key=lambda u: u.first)
 
-    def _merge(self, units, unit_of, heavy, orderings):
-        """Merge each unit whose nodes are all light into a unit next to it (that it
-        reads or that reads it), while that keeps at most one heavy node, `max_weight`,
-        and the graph of units acyclic. Units an ordering connects stay apart: a unit
-        runs its nodes in the order of their data, not of the orderings."""
+    def _merge(self, units, unit_of, orderings, weights, clients):
+        """Merge units next to each other (one reads the other) while the result has at
+        most one expensive node, cheap nodes of at most `max_cost` work together, a
+        weight of at most `max_weight`, and the graph of units stays acyclic. Small units merge first.
+        Units an ordering connects stay apart: a unit runs its nodes in the order of
+        their data, not of the orderings."""
+        succ: dict[Unit, set[Unit]] = {u: set() for u in units}
+        pred: dict[Unit, set[Unit]] = {u: set() for u in units}
+        apart: dict[Unit, set[Unit]] = {u: set() for u in units}
+        for u in units:
+            for n in u.members:
+                for i in n.inputs:
+                    v = unit_of.get(i.owner)
+                    if v is not None and v is not u:
+                        succ[v].add(u)
+                        pred[u].add(v)
+        for n, befores in orderings.items():
+            for m in befores:
+                a, b = unit_of.get(m), unit_of.get(n)
+                if a is not None and b is not None and a is not b:
+                    succ[a].add(b)
+                    pred[b].add(a)
+                    apart[a].add(b)
+                    apart[b].add(a)
 
-        def owner(n):
-            return unit_of.get(n)
+        def key(u):
+            return (u.weight, u.first)
 
-        def edges():
-            succ = {id(u): set() for u in units}
-            pred = {id(u): set() for u in units}
-            ordered_pairs = set()
-            for u in units:
-                for n in u.members:
-                    for i in n.inputs:
-                        v = owner(i.owner)
-                        if v is not None and v is not u:
-                            succ[id(v)].add(id(u))
-                            pred[id(u)].add(id(v))
-            for n, befores in orderings.items():
-                for m in befores:
-                    u, v = owner(m), owner(n)
-                    if u is not None and v is not None and u is not v:
-                        succ[id(u)].add(id(v))
-                        pred[id(v)].add(id(u))
-                        ordered_pairs.add(frozenset((id(u), id(v))))
-            return succ, pred, ordered_pairs
+        def merged(u, v):
+            if (
+                v in apart[u]
+                or u.expensive + v.expensive > 1
+                or u.cost + v.cost > self.max_cost
+            ):
+                return None
+            members = u.members | v.members
+            w = sum(weights[n] for n in members)
+            if w > self.max_weight:
+                return None
+            a, b = (u, v) if v in succ[u] else (v, u)
+            # with no other edge out of a or into b, no other path joins them
+            if len(succ[a]) > 1 and len(pred[b]) > 1 and _reaches(succ, a, b):
+                return None
+            owns = u.owns | v.owns
+            if _shares_memory(owns, members, clients):
+                return None
+            return Unit(
+                members,
+                owns,
+                min(u.first, v.first),
+                w,
+                u.expensive + v.expensive,
+                u.cost + v.cost,
+            )
 
-        def reaches(succ, a, b):
-            """Is there a path from a to b, not through the direct edge a -> b?"""
-            stack = [s for s in succ[a] if s != b]
-            seen = set(stack)
-            while stack:
-                s = stack.pop()
-                if s == b:
-                    return True
-                for t in succ[s] - seen:
-                    seen.add(t)
-                    stack.append(t)
-            return False
+        def replace(old, new):
+            for edges, back in ((succ, pred), (pred, succ)):
+                for w in edges.pop(old):
+                    back[w].discard(old)
+                    if w is not new:
+                        back[w].add(new)
+                        edges[new].add(w)
+            for w in apart.pop(old):
+                apart[w].discard(old)
+                apart[w].add(new)
+                apart[new].add(w)
 
-        by_id = {id(u): u for u in units}
-        changed = True
-        while changed:
-            changed = False
-            succ, pred, ordered_pairs = edges()
-            for u in sorted(units, key=Unit.weight):
-                if u.heavy(heavy):
+        heap = [(*key(u), k, u) for k, u in enumerate(units)]
+        heapq.heapify(heap)
+        counter = len(heap)
+        while heap:
+            *_, u = heapq.heappop(heap)
+            if u not in succ:
+                continue  # merged into another
+            for v in sorted(succ[u] | pred[u], key=key):
+                m = merged(u, v)
+                if m is None:
                     continue
-                for vid in sorted(
-                    succ[id(u)] | pred[id(u)], key=lambda v: by_id[v].weight()
-                ):
-                    v = by_id[vid]
-                    if (
-                        frozenset((id(u), vid)) in ordered_pairs
-                        or v.heavy(heavy) > 1
-                        or u.weight() + v.weight() > self.max_weight
-                        or reaches(succ, id(u), vid)
-                        or reaches(succ, vid, id(u))
-                    ):
-                        continue
-                    merged = Unit.__new__(Unit)
-                    merged.members = v.members | u.members
-                    merged.owns = v.owns | u.owns
-                    if merged.shares_memory():
-                        continue
-                    v.members, v.owns = merged.members, merged.owns
-                    for n in u.owns:
-                        unit_of[n] = v
-                    units.remove(u)
-                    del by_id[id(u)]
-                    changed = True
-                    break
-                if changed:
-                    break
+                for e in (succ, pred, apart):
+                    e[m] = set()
+                replace(u, m)
+                replace(v, m)
+                for n in m.owns:
+                    unit_of[n] = m
+                heapq.heappush(heap, (*key(m), counter, m))
+                counter += 1
+                break
 
     def apply(self, fgraph):
         self.box_scalar_arguments(fgraph)
         self.box_scalar_outputs(fgraph)
         clients = fgraph.clients
-        graph_outputs = set(fgraph.outputs)
         order = fgraph.toposort()
         for unit in self.units(fgraph):
             members = unit.members
@@ -420,7 +469,7 @@ class GroupIntoUnits(GraphRewriter):
                 for n in group
                 if n in unit.owns
                 for o in n.outputs
-                if o in graph_outputs or any(c not in members for c, _ in clients[o])
+                if _leaves(o, unit.owns, members, clients)
             ]
             if not outs:
                 continue
