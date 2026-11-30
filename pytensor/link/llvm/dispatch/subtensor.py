@@ -163,33 +163,14 @@ def _(op, node, cg, inputs, outputs):
         result = out.allocate(x.shape)
         result.copy_from(cg, x)
     view = index(cg, result, _entries(op, node, inputs, 2))
-    # y broadcasts against the view, aligned on the right, by its static type
-    ytype = node.inputs[1].type
-    off = view.ndim - ytype.ndim
-    ystrides = [b.i64(0)] * off
-    for a, s in enumerate(ytype.shape):
-        va = off + a
-        if s == 1:
-            ystrides.append(b.i64(0))
-        else:
-            # like numpy, a length-1 axis of y broadcasts even if its type doesn't say so
-            ln, vn = y.shape[a], view.shape[va]
-            if ln.const_int is not None and ln.const_int == vn.const_int:
-                ystrides.append(y.strides[a])
-                continue
-            one = b.eq(ln, 1)
-            cg.check(
-                b.or_(b.eq(ln, vn), one),
-                "IncSubtensor: shape mismatch between the value and the indexed view",
-            )
-            ystrides.append(b.select(one, 0, y.strides[a]))
-    source = [None] * off + list(range(ytype.ndim))
-    ys = Array(
-        y.scalar_type,
-        y.data,
+    # y broadcasts against the view, aligned on the right; like numpy, a length-1
+    # axis of y broadcasts even if its type doesn't say so
+    ys = y.broadcast_to(
+        cg,
         view.shape,
-        ystrides,
-        y.view_layout(view.shape, ystrides, source),
+        node.inputs[1].type.shape,
+        at_run_time=True,
+        what="IncSubtensor: shape mismatch between the value and the indexed view",
     )
     dt = result.scalar_type
 

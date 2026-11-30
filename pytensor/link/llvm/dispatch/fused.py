@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, ClassVar, NamedTuple, Self
 
 import pytensor.scalar as ps
 from pytensor.graph.basic import Apply, Variable
+from pytensor.link.llvm.analysis.work import scalar_cost
 from pytensor.link.llvm.codegen.array import Array, advance, size
 from pytensor.link.llvm.codegen.context import (
     Codegen,
@@ -51,6 +52,7 @@ from pytensor.link.llvm.codegen.context import (
     IndexBounds,
     LoopIndex,
     index_bounds,
+    loop_order,
 )
 from pytensor.link.llvm.codegen.interface import (
     EmitterInput,
@@ -59,7 +61,7 @@ from pytensor.link.llvm.codegen.interface import (
 )
 from pytensor.link.llvm.codegen.num import cast, constant, load, store
 from pytensor.link.llvm.codegen.types import ir, memory_type
-from pytensor.link.llvm.dispatch.elemwise import identity_value
+from pytensor.link.llvm.dispatch.elemwise import NO_EMPTY_REDUCTION, identity_value
 from pytensor.link.llvm.dispatch.scalar import emit_scalar, scalar_supported
 from pytensor.link.llvm.layout import Layout, Stride
 from pytensor.link.llvm.registry import (
@@ -155,6 +157,10 @@ class Reduce:
     identity: bool | float | int | None
     #: The type the values are combined in. It can differ from the output's type.
     acc: ScalarType
+    #: Must every result combine at least one value (like numpy's maximum and minimum,
+    #: whose identities aren't values)? Then an empty reduction into a result that
+    #: isn't empty fails.
+    needs_values: bool = False
 
 
 @dataclass(frozen=True)
@@ -230,7 +236,11 @@ def fused_spec(op: FusedElemwise, node: Apply) -> FusedSpec:
             continue
         scalar_op, axes, identity, acc = reduced
         outs[i] = Reduce(
-            scalar_op, tuple(int(a) for a in axes), identity, element_type(acc)
+            scalar_op,
+            tuple(int(a) for a in axes),
+            identity,
+            element_type(acc),
+            needs_values=isinstance(scalar_op, NO_EMPTY_REDUCTION),
         )
     write_entries: dict[int, list[tuple[int, int]]] = {}
     modes: dict[int, str] = {}
@@ -705,6 +715,13 @@ class Reduction(Output):
     def make(cls, loop: Loop, spec: Reduce, out: TensorOutput, d: ScalarType) -> Self:
         b = loop.b
         shape = [n for a, n in enumerate(loop.shape) if a not in spec.axes]
+        if spec.needs_values:
+            reduced = [n for a, n in enumerate(loop.shape) if a in spec.axes]
+            empty = b.eq(size(b, reduced), 0)
+            loop.cg.check(
+                b.not_(b.and_(empty, b.ne(size(b, shape), 0))),
+                "zero-size array to reduction operation which has no identity",
+            )
         result = out.allocate(shape)
         acc = result
         if spec.acc != result.scalar_type:
@@ -1138,10 +1155,44 @@ def chunked_loop(
 def run_loops(body: Body) -> None:
     """Generate the loops over all elements. They run as one flat loop where every
     member allows it and the operands are laid out the same way, see
-    `Codegen.for_each`."""
+    `Codegen.for_each`.
+
+    * The loops follow the memory order of the operands, not counting accumulators:
+      a reduction over the axis that is innermost in its input's memory then runs
+      along it, in a register.
+    * The loop runs in parallel over the axes no output reduces, unless an output is
+      written through indices (two elements may write the same entry).
+    * The innermost loop of a nest that reduces is also generated for unit strides,
+      where the strides are only known at run time."""
     loop = body.loop
+    reductions = [m for m in body.outputs if isinstance(m, Reduction)]
     flat = all(m.fits_flat_loop() for m in body.members)
-    loop.cg.for_each(loop.shape, body.operands, inner=body.innermost, flat=flat)
+    voters = [
+        m.operand
+        for m in body.members
+        if m.operand is not None and not isinstance(m, Reduction)
+    ]
+    moving = [a for a in voters if not _still(a)]
+    reduced = {a for m in reductions for a in m.spec.axes}
+    writes = any(isinstance(m, IndexedWrite) for m in body.outputs)
+    cost = scalar_cost(body.scalar_op) + sum(
+        scalar_cost(m.spec.scalar_op) for m in reductions
+    )
+    loop.cg.for_each(
+        loop.shape,
+        body.operands,
+        inner=body.innermost,
+        flat=flat,
+        order=loop_order(loop.shape, moving) if moving else None,
+        parallel_cost=None if writes else cost,
+        parallel_axes=[a for a in range(loop.ndim) if a not in reduced],
+        unit_stride=bool(reductions),
+    )
+
+
+def _still(a: Array) -> bool:
+    """Does `a` not move in the loop (stride 0 along every axis)?"""
+    return all(st.const_int == 0 for st in a.strides)
 
 
 @contextmanager

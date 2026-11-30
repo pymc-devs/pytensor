@@ -70,26 +70,12 @@ def _(op, node, cg, inputs, outputs):
     shape = _shape_from(cg, node, inputs, 1)
     out = outputs[0].allocate(shape)
     # the value broadcasts against the output, aligned on the right
-    off = len(shape) - v.ndim
-    vt = node.inputs[0].type
-    strides = [b.i64(0)] * off
-    for a in range(v.ndim):
-        ln, on = v.shape[a], shape[off + a]
-        if vt.shape[a] == 1:
-            strides.append(b.i64(0))
-            continue
-        if not (ln.const_int is not None and ln.const_int == on.const_int):
-            one = b.eq(ln, 1)
-            cg.check(
-                b.or_(b.eq(ln, on), one),
-                "Alloc: the value can't be broadcast to the shape",
-            )
-            strides.append(b.select(one, 0, v.strides[a]))
-        else:
-            strides.append(v.strides[a])
-    source = [None] * off + list(range(v.ndim))
-    src = Array(
-        v.scalar_type, v.data, shape, strides, v.view_layout(shape, strides, source)
+    src = v.broadcast_to(
+        cg,
+        shape,
+        node.inputs[0].type.shape,
+        at_run_time=True,
+        what="Alloc: the value can't be broadcast to the shape",
     )
 
     def body(p):

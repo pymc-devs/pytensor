@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import (
     Callable,
+    Collection,
     Generator,
     Iterable,
     Mapping,
@@ -278,6 +279,9 @@ class Codegen:
         inner: InnerLoop | None = None,
         flat: bool = True,
         parallel_cost: float | None = None,
+        order: Sequence[int] | None = None,
+        parallel_axes: Collection[int] | None = None,
+        unit_stride: bool = False,
     ) -> None:
         """Loop over all elements of `shape`, moving a pointer through each of `arrays`.
 
@@ -314,29 +318,49 @@ class Codegen:
         flat one, or the outermost loop of the nest) runs in chunks that may run in
         parallel when there's enough work. Iterations must not depend on each other.
         If the parallel loop is also the innermost one, `inner` is called once per
-        chunk."""
+        chunk. `parallel_axes`: the axes along which iterations are independent
+        (default: all); the loop runs in parallel only if it is along one of them (the
+        flat loop: along all of them).
+
+        `order`: the loop order (outermost first) instead of the memory order of the
+        arrays. `unit_stride`: where an array's stride along the innermost loop of the
+        nest is only known at run time, generate that loop twice, once for unit strides
+        (contiguous loads the vectorizer handles without gathers)."""
         b = self.b
         if inner is None:
             inner = self._per_element(body)
         moving = [a for a in arrays if not _stationary(a)]
-        order = loop_order(shape, moving)
+        if order is None:
+            order = loop_order(shape, moving)
+        independent = (
+            frozenset(range(len(shape)))
+            if parallel_axes is None
+            else frozenset(parallel_axes)
+        )
         policy = self._policy(lambda: size(self.b, shape), parallel_cost)
+        flat_policy = policy if len(independent) == len(shape) else None
+        nest_policy = policy if order and order[0] in independent else None
         contig = b.const_bool(flat)
         for a in moving:
             if contig.const_int == 0:
                 break
             contig = b.and_(contig, a.is_contiguous(b, shape, order))
         c = contig.const_int
-        if c == 1:
-            self._flat_loop(shape, arrays, inner, policy)
-        elif c == 0:
-            self._loop_nest(shape, arrays, inner, order, policy=policy)
-        else:
-            b.if_else(
-                contig,
-                lambda: self._flat_loop(shape, arrays, inner, policy),
-                lambda: self._loop_nest(shape, arrays, inner, order, policy=policy),
+
+        def flat_loop() -> None:
+            self._flat_loop(shape, arrays, inner, flat_policy)
+
+        def nest() -> None:
+            self._loop_nest(
+                shape, arrays, inner, order, policy=nest_policy, unit_stride=unit_stride
             )
+
+        if c == 1:
+            flat_loop()
+        elif c == 0:
+            nest()
+        else:
+            b.if_else(contig, flat_loop, nest)
 
     def loop_nest(
         self,
@@ -509,6 +533,7 @@ class Codegen:
         base: list[ir.Value] | None = None,
         outer: LoopIndex | None = None,
         policy: _ParallelPolicy | None = None,
+        unit_stride: bool = False,
     ) -> None:
         b = self.b
         if base is None:
@@ -529,6 +554,33 @@ class Codegen:
             return ptrs, {**index, axis: i}
 
         if level == len(order) - 1:
+            # arrays moving along the axis by a stride only known at run time
+            unknown = [
+                k
+                for k, a in enumerate(arrays)
+                if unit_stride and a.strides[axis].const_int is None
+            ]
+            if unknown and policy is None:
+
+                def unit_at(i: ir.Value) -> Element:
+                    ptrs = [
+                        b.gep(memory_type(a.scalar_type), p, i)
+                        if k in unknown
+                        else advance(b, p, i, a.strides[axis], a.scalar_type)
+                        for k, (p, a) in enumerate(zip(pointers, arrays, strict=True))
+                    ]
+                    return ptrs, {**index, axis: i}
+
+                units = b.const_bool(True)
+                for k in unknown:
+                    a = arrays[k]
+                    units = b.and_(units, b.eq(a.strides[axis], a.itemsize))
+                b.if_else(
+                    units,
+                    lambda: inner(frozenset({axis}), shape[axis], unit_at),
+                    lambda: inner(frozenset({axis}), shape[axis], at),
+                )
+                return
             if policy is not None:
                 policy.chunks(
                     b,
@@ -544,7 +596,16 @@ class Codegen:
 
         def step(i: ir.Value) -> None:
             ptrs, deeper = at(i)
-            self._loop_nest(shape, arrays, inner, order, level + 1, ptrs, deeper)
+            self._loop_nest(
+                shape,
+                arrays,
+                inner,
+                order,
+                level + 1,
+                ptrs,
+                deeper,
+                unit_stride=unit_stride,
+            )
 
         if policy is not None:
             rest = size(b, [shape[a] for a in order[1:]])

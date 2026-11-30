@@ -865,3 +865,15 @@ def test_specify_shape_of_length_one():
     f = compare([x], pt.specify_shape(x, 1) * 2, [rng.random(1)])
     with pytest.raises(AssertionError, match="wrong length"):
         f(np.ones(2))
+
+
+def test_fused_max_of_nothing_fails_like_numpy():
+    x = pt.matrix("x")
+    for axis, fails in [(0, True), (1, False), (None, True)]:
+        f = pytensor.function([x], pt.max(pt.exp(x), axis=axis), mode="LLVM")
+        assert any(s.startswith("FusedElemwise") for s in steps(f))
+        if fails:
+            with pytest.raises(ValueError, match="zero-size array"):
+                f(np.zeros((0, 3)))
+        else:
+            assert f(np.zeros((0, 3))).shape == (0,)

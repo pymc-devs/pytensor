@@ -5,17 +5,27 @@ taken in full (`x[:, idx]`, `x[i, j]`, `x[idx_a, idx_b, :]`). The indexed axes a
 replaced by the broadcast shape of the indices, in place (as numpy does for adjacent
 advanced indices). Other patterns (boolean masks, slices with bounds, separated index
 arrays) aren't (`llvm_supports`).
+
+Both are loops of the kind a FusedElemwise is (dispatch/fused.py: `emit_loop`): a
+gather is an identity Elemwise reading `x` through the indices, a scatter an identity
+Elemwise over `y` writing into (a copy of) `x` through them.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import pytensor.scalar.basic as ps
-from pytensor.link.llvm.codegen.array import Array, advance, size
-from pytensor.link.llvm.codegen.context import index_bounds
-from pytensor.link.llvm.codegen.num import cast, load, store
-from pytensor.link.llvm.dispatch.scalar import emit_scalar
+from pytensor.graph.basic import Apply, Variable
+from pytensor.link.llvm.codegen.destination import TemporaryDestination
+from pytensor.link.llvm.codegen.interface import TensorOutput
+from pytensor.link.llvm.dispatch.fused import (
+    FusedSpec,
+    Indices,
+    Read,
+    Write,
+    emit_loop,
+    indices_of,
+)
+from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.signature import overwritten_layout
 from pytensor.link.llvm.registry import (
     llvm_emit,
@@ -23,20 +33,13 @@ from pytensor.link.llvm.registry import (
     llvm_supports,
     supported_types,
 )
+from pytensor.tensor.elemwise import Elemwise
+from pytensor.tensor.shape import shape_padleft
 from pytensor.tensor.subtensor import (
     AdvancedIncSubtensor,
     AdvancedSubtensor,
     unflatten_index_variables,
 )
-
-
-@dataclass
-class Pattern:
-    first: int  # first indexed axis of x
-    indices: list  # (Array, PyTensor variable) of the index arrays, in axis order
-    bshape: list  # broadcast shape of the indices (i64 values)
-    view_shape: list  # shape of x[indices]
-    bounds: list  # index_bounds of each index array
 
 
 def index_arrays(op, index_vars) -> tuple[int, list[int]] | None:
@@ -62,10 +65,17 @@ def index_arrays(op, index_vars) -> tuple[int, list[int]] | None:
     return None if first is None else (first, found)
 
 
-def _view_ndim(x_var, index_vars, found) -> int:
-    """The number of axes of x[indices]."""
-    index_ndim = max(int(index_vars[k].type.ndim) for k in found)
-    return int(x_var.type.ndim) - len(found) + index_ndim
+def _indices(op, index_vars, start: int) -> Indices:
+    """The `Indices` of the node's index arrays, which are the loop's inputs from
+    `start` on, in the order of `index_vars`."""
+    found = index_arrays(op, index_vars)
+    if found is None:
+        raise ValueError(f"{op}: an indexing pattern `llvm_supports` refuses")
+    first, positions = found
+    variables = [None] * start + list(index_vars)
+    return indices_of(
+        variables, start, [(k, first + j) for j, k in enumerate(positions)]
+    )
 
 
 @llvm_supports.register(AdvancedSubtensor)
@@ -79,106 +89,24 @@ def _(op, node) -> bool:
     if not supported_types(node) or found is None:
         return False
     # y broadcasts against the indexed view: it can't have more axes
-    view_ndim = _view_ndim(node.inputs[0], node.inputs[2:], found[1])
-    return int(node.inputs[1].type.ndim) <= view_ndim
+    return bool(node.inputs[1].type.ndim <= _view(op, node).type.ndim)
 
 
-def pattern(cg, x: Array, node, index_values, index_vars, op) -> Pattern:
-    b = cg.b
-    found = index_arrays(op, index_vars)
-    if found is None:
-        raise ValueError(f"{op}: an indexing pattern `llvm_supports` refuses")
-    first = found[0]
-    indices = [(index_values[k], index_vars[k]) for k in found[1]]
-    # broadcast the index shapes (right-aligned, as numpy)
-    nb = max(v.type.ndim for _, v in indices)
-    bshape = [None] * nb
-    for arr, var in indices:
-        off = nb - var.type.ndim
-        for d in range(var.type.ndim):
-            if var.type.shape[d] == 1:
-                continue
-            n = arr.shape[d]
-            if bshape[off + d] is None:
-                bshape[off + d] = n
-            elif not (
-                n.const_int is not None and n.const_int == bshape[off + d].const_int
-            ):
-                cg.check(
-                    b.eq(n, bshape[off + d]),
-                    "shape mismatch: indexing arrays could not be broadcast together",
-                )
-    bshape = [n if n is not None else b.i64(1) for n in bshape]
-    k = len(indices)
-    view_shape = list(x.shape[:first]) + bshape + list(x.shape[first + k :])
-    bounds = [index_bounds(var) for _, var in indices]
-    return Pattern(first, indices, bshape, view_shape, bounds)
-
-
-def operands(cg, base: Array, pat: Pattern):
-    """`base` with strides over the view's loop axes (0 on the index axes), and the index
-    arrays with strides over the same axes."""
-    b = cg.b
-    zero = b.i64(0)
-    k, nb = len(pat.indices), len(pat.bshape)
-    first = pat.first
-    bst = list(base.strides[:first]) + [zero] * nb + list(base.strides[first + k :])
-    source = [*range(first), *[None] * nb, *range(first + k, base.ndim)]
-    layout = base.view_layout(pat.view_shape, bst, source)
-    base_op = Array(base.scalar_type, base.data, pat.view_shape, bst, layout)
-    idx_ops = []
-    for arr, var in pat.indices:
-        off = nb - var.type.ndim
-        st = [zero] * len(pat.view_shape)
-        source_shape: list[int | None] = [None] * len(pat.view_shape)
-        for d in range(var.type.ndim):
-            if var.type.shape[d] != 1:
-                st[first + off + d] = arr.strides[d]
-                source_shape[first + off + d] = d
-        layout = arr.view_layout(pat.view_shape, st, source_shape)
-        idx_ops.append(Array(arr.scalar_type, arr.data, pat.view_shape, st, layout))
-    return base_op, idx_ops
-
-
-def element(cg, base: Array, pat: Pattern, base_ptr, idx_ptrs, what, defer=False):
-    """Pointer to the indexed element of `base`: base_ptr plus the index offsets
-    (negative indices wrap; out-of-range ones fail, when the loop is over with
-    `defer`: see `Codegen.checked_index`)."""
-    b = cg.b
-    p = base_ptr
-    for j, ((arr, var), ip) in enumerate(zip(pat.indices, idx_ptrs, strict=True)):
-        axis = pat.first + j
-        n = base.shape[axis]
-        i = cast(b, load(b, arr.scalar_type, ip), arr.scalar_type, ps.int64)
-        i = cg.checked_index(
-            i, n, f"index out of bounds for axis {axis} ({what})", pat.bounds[j], defer
-        )
-        p = advance(b, p, i, base.strides[axis], base.scalar_type)
-    return p
+def _view(op: AdvancedIncSubtensor, node: Apply) -> Variable:
+    """The variable `x[indices]` of an increment `node`: the shape it writes."""
+    x, _, *index_vars = node.inputs
+    view: Variable = AdvancedSubtensor(op.idx_list).make_node(x, *index_vars).outputs[0]
+    return view
 
 
 @llvm_emit.register(AdvancedSubtensor)
 def _(op, node, cg, inputs, outputs):
-    b = cg.b
-    x = inputs[0]
-    pat = pattern(cg, x, node, inputs[1:], node.inputs[1:], op)
-    out = outputs[0].allocate(pat.view_shape)
-    base_op, idx_ops = operands(cg, x, pat)
-    k = len(idx_ops)
-
-    def body(p):
-        src = element(cg, x, pat, p[0], p[1 : 1 + k], "read", defer=True)
-        store(b, out.scalar_type, load(b, x.scalar_type, src), p[-1])
-
-    # out-of-range indices fail after the loop, so that it can be vectorized; they are
-    # clamped meanwhile, so an indexed axis must not be empty if anything is read
-    reads = size(b, pat.view_shape)
-    axes = range(pat.first, pat.first + k)
-    messages = [f"index out of bounds for axis {axis} (read)" for axis in axes]
-    for axis, message in zip(axes, messages, strict=True):
-        cg.check(b.or_(b.ne(x.shape[axis], 0), b.eq(reads, 0)), message)
-    with cg.deferred_checks(messages):
-        cg.for_each(pat.view_shape, [base_op, *idx_ops, out], body)
+    index_vars = node.inputs[1:]
+    view = node.outputs[0]
+    elemwise = Apply(Elemwise(ps.identity), [view], [view.type()])
+    read = Read(_indices(op, index_vars, 1))
+    spec = FusedSpec(elemwise, ps.identity, 1, (read,), (None,))
+    emit_loop(cg, spec, node.inputs, inputs, outputs)
 
 
 @llvm_layout.register(AdvancedIncSubtensor)
@@ -189,67 +117,30 @@ def _(op, node, input_layouts, ctx):
 
 @llvm_emit.register(AdvancedIncSubtensor)
 def _(op, node, cg, inputs, outputs):
-    b = cg.b
-    x, y = inputs[0], inputs[1]
-    out = outputs[0]
-    if out.may_overwrite(x):
-        result = out.overwrite(x)
-    else:
-        result = out.allocate(x.shape)
-        result.copy_from(cg, x)
-    pat = pattern(cg, result, node, inputs[2:], node.inputs[2:], op)
-    base_op, idx_ops = operands(cg, result, pat)
-    # y broadcasts against the indexed view, aligned on the right; like numpy, a
-    # length-1 axis broadcasts even when its type doesn't say so
-    vs = pat.view_shape
-    yt = node.inputs[1].type
-    off = len(vs) - yt.ndim
-    zero = b.i64(0)
-    yst = [zero] * off
-    for a in range(yt.ndim):
-        if yt.shape[a] == 1:
-            yst.append(zero)
-            continue
-        ln, vn = y.shape[a], vs[off + a]
-        if ln.const_int is not None and ln.const_int == vn.const_int:
-            yst.append(y.strides[a])
-            continue
-        one = b.eq(ln, 1)
-        cg.check(
-            b.or_(b.eq(ln, vn), one),
-            "shape mismatch: value array could not be broadcast to the indexing result",
-        )
-        yst.append(b.select(one, 0, y.strides[a]))
-    source = [None] * off + list(range(yt.ndim))
-    ys = Array(y.scalar_type, y.data, vs, yst, y.view_layout(vs, yst, source))
-    k = len(idx_ops)
-    dt = result.scalar_type
-
+    x, y, *index_vars = node.inputs
+    xv, yv, *index_values = inputs
+    view = _view(op, node)
+    # y broadcasts against the view, aligned on the right
+    pad = view.type.ndim - y.type.ndim
+    yv = yv.broadcast_to(cg, [cg.b.i64(1)] * pad + yv.shape, y.type.shape)
+    y = shape_padleft(y, pad)
+    k = len(index_vars)
+    indices = _indices(op, index_vars, 1)
     if op.ignore_duplicates and not op.set_instead_of_inc:
         # as numpy's x[idx] += y: every x[idx] is read before any is written, so a
         # duplicate index gets one sum (the last), not all of them
-        sums = cg.temporary(dt, vs)
-
-        def gather(p):
-            src = element(cg, result, pat, p[0], p[1 : 1 + k], "read")
-            v = cast(b, load(b, y.scalar_type, p[-2]), y.scalar_type, dt)
-            v = emit_scalar(ps.add, b, [(load(b, dt, src), dt), (v, dt)], [dt])[0]
-            store(b, dt, v, p[-1])
-
-        def scatter(p):
-            dst = element(cg, result, pat, p[0], p[1 : 1 + k], "write")
-            store(b, dt, load(b, dt, p[-1]), dst)
-
-        cg.for_each(vs, [base_op, *idx_ops, ys, sums], gather)
-        cg.for_each(vs, [base_op, *idx_ops, sums], scatter)
-        return
-
-    def body(p):
-        dst = element(cg, result, pat, p[0], p[1 : 1 + k], "write")
-        v = cast(b, load(b, y.scalar_type, p[-1]), y.scalar_type, dt)
-        if not op.set_instead_of_inc:
-            v = emit_scalar(ps.add, b, [(load(b, dt, dst), dt), (v, dt)], [dt])[0]
-        store(b, dt, v, dst)
-
-    # sequential, so duplicate indices accumulate (inc) or the last one wins (set)
-    cg.for_each(vs, [base_op, *idx_ops, ys], body)
+        add = Apply(Elemwise(ps.add), [view, y], [view.type()])
+        summed = TensorOutput(
+            TemporaryDestination(cg, xv.scalar_type), Layout.c(view.ndim)
+        )
+        spec = FusedSpec(
+            add, ps.add, 2, (Read(_indices(op, index_vars, 2)), None), (None,)
+        )
+        emit_loop(cg, spec, [x, y, *index_vars], [xv, yv, *index_values], [summed])
+        y, yv = view, summed.destination.array
+        write = Write(indices, 1 + k, True, 0)
+    else:
+        write = Write(indices, 1 + k, op.set_instead_of_inc, 0)
+    elemwise = Apply(Elemwise(ps.identity), [y], [view.type()])
+    spec = FusedSpec(elemwise, ps.identity, 1, (None,), (write,))
+    emit_loop(cg, spec, [y, *index_vars, x], [yv, *index_values, xv], outputs)

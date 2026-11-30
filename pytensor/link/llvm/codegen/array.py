@@ -269,6 +269,46 @@ class Array:
         )
         return Layout.make([n.const_int for n in shape], order, kinds)
 
+    def broadcast_to(
+        self,
+        cg: Codegen,
+        shape: Sequence[ir.Value],
+        type_shape: Sequence[int | None],
+        at_run_time: bool = False,
+        what: str = "can't be broadcast to the shape",
+    ) -> Array:
+        """This array, whose type has the static shape `type_shape`, as an array of
+        `shape`, aligned on the right as numpy broadcasts: stride 0 along the axes it
+        doesn't have and where its type has length 1. `at_run_time`: like numpy, an
+        axis of length 1 at run time broadcasts too (else its length must be the
+        shape's: checked, failing with `what`). Without it, lengths are as the types
+        say."""
+        b = cg.b
+        off = len(shape) - self.ndim
+        if off == 0 and all(s != 1 for s in type_shape) and not at_run_time:
+            return self
+        zero = b.i64(0)
+        strides = [zero] * off
+        for a, (n, stride) in enumerate(zip(self.shape, self.strides, strict=True)):
+            m = shape[off + a]
+            if type_shape[a] == 1:
+                strides.append(zero)
+            elif not at_run_time or _same_length(n, m):
+                strides.append(stride)
+            else:
+                one = b.eq(n, 1)
+                cg.check(b.or_(b.eq(n, m), one), what)
+                strides.append(b.select(one, 0, stride))
+        source = [None] * off + list(range(self.ndim))
+        shape = list(shape)
+        return Array(
+            self.scalar_type,
+            self.data,
+            shape,
+            strides,
+            self.view_layout(shape, strides, source),
+        )
+
     def loop_view(
         self, b: ir.Builder, shape: Sequence[ir.Value], zero_axes: Sequence[int] = ()
     ) -> Array:

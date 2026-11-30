@@ -348,6 +348,20 @@ class SlotDestination(OutputDestination):
 
 
 @dataclass
+class TemporaryDestination(OutputDestination):
+    """A result in temporary memory of the code being generated (`cg.temporary`),
+    for an emitter that makes a value of its own with code that writes outputs."""
+
+    cg: Codegen
+    scalar_type: ScalarType
+    array: Array | None = None
+
+    def allocate(self, shape: list[ir.Value]) -> Array:
+        self.array = self.cg.temporary(self.scalar_type, shape)
+        return self.array
+
+
+@dataclass
 class ScalarDestination(OutputDestination):
     """A ScalarType result, stored through a pointer: `set` it, or compute it into the
     0-d array `allocate([])` returns."""
@@ -416,4 +430,4 @@ class Captured(OutputDestination):
         return self.value
 
 
-__all__ = ["Captured", "OutputDestination"]
+__all__ = ["Captured", "OutputDestination", "TemporaryDestination"]

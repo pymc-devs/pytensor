@@ -157,3 +157,17 @@ def test_linalg_parallel():
             strict=True,
         ):
             np.testing.assert_allclose(res, expected, rtol=1e-10, atol=1e-12)
+
+
+def test_fused_reductions_run_in_parallel_over_the_kept_axes():
+    x = pt.tensor("x", shape=(3000, 400))
+    f = pytensor.function([x], pt.exp(x).sum(axis=1), mode=MODE)
+    assert any(
+        type(n.op).__name__ == "FusedElemwise" for n in f.maker.fgraph.toposort()
+    )
+    assert "ptl_rt_parallel_for" in f.maker.linker.ir()
+    xv = big((3000, 400))
+    res = f(xv)
+    np.testing.assert_allclose(res, np.exp(xv).sum(axis=1))
+    f.maker.linker.program.set_parallel(False)
+    np.testing.assert_array_equal(f(xv), res)

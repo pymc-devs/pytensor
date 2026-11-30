@@ -293,31 +293,11 @@ def emit_random(op, node, cg, inputs, outputs, spec: Sampler):
         cg, node, None if is_absent(size_var.type) else size_arr, params
     )
 
-    # ---- the parameters over the loop (right-aligned, broadcast by their types)
-    views = []
-    for var, x in zip(params_vars, params, strict=True):
-        off = nd - var.type.ndim
-        strides = [
-            b.i64(0)
-            if a < off or var.type.broadcastable[a - off]
-            else x.strides[a - off]
-            for a in range(nd)
-        ]
-        same_ndim = var.type.ndim == nd and all(s != 1 for s in var.type.shape)
-        views.append(
-            Array(
-                x.scalar_type,
-                x.data,
-                list(shape),
-                strides,
-                x.layout
-                if same_ndim
-                else x.view_layout(
-                    shape, strides, [a - off if a >= off else None for a in range(nd)]
-                ),
-            )
-        )
-
+    # the parameters over the loop (right-aligned, broadcast by their types)
+    views = [
+        x.broadcast_to(cg, shape, var.type.shape)
+        for var, x in zip(params_vars, params, strict=True)
+    ]
     out = outputs[1].allocate(shape)
     arrays = [*views, out]
 
