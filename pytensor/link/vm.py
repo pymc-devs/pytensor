@@ -73,23 +73,15 @@ def calculate_reallocate_info(
 
     for idx in range(len(order)):
         node = order[idx]
-        dmap = node.op.destroy_map
-        vmap = node.op.view_map
+        aliases = node.op.output_aliases
 
         idx_o = 0
         for out in node.outputs:
             for var in node.outputs:
                 compute_map_re[var][0] = True
             ins = None
-            if dmap and idx_o in dmap:
-                idx_v = dmap[idx_o]
-                assert len(idx_v) == 1, (
-                    "Here we only support the possibility to destroy one input"
-                )
-                ins = node.inputs[idx_v[0]]
-            if vmap and idx_o in vmap:
-                assert ins is None
-                idx_v = vmap[idx_o]
+            if idx_o in aliases:
+                idx_v = aliases[idx_o]
                 assert len(idx_v) == 1, (
                     "Here we only support the possibility to view one input"
                 )

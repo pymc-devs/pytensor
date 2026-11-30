@@ -883,7 +883,9 @@ class NoOutputFromInplace(Feature):
             # it by modifying something else in-place.
             op = node.op
             out_idx = node.outputs.index(out)
-            if out_idx in op.destroy_map:
+            if any(
+                i in op.destroyed_inputs for i in op.output_aliases.get(out_idx, ())
+            ):
                 raise InconsistencyError(
                     "A function graph Feature has requested that outputs of the graph "
                     "be prevented from being the result of in-place "
@@ -934,19 +936,13 @@ class NoOutputInplaceOnInput(Feature):
         }
         if not destroyed:
             return True
-        # A protected input is an fgraph input (no owner), so it is the root of any alias
-        # chain it belongs to. Walk each output back along view_map *and* destroy_map edges
-        # to its memory root (as ``pytensor.compile.aliasing.alias_root`` does, which we
-        # can't import here without a graph<->compile cycle); the output carries a destroyed
-        # protected input -- as a view, or as the in-place result that destroyed it -- iff
-        # that root is one. (DestroyHandler's cached ``droot`` won't do: it tracks only
-        # view_map edges, so it omits the destroyer's own output.)
+        # Follow physical aliases across writes to the original input buffer.
         for out_idx, out in enumerate(fgraph.outputs):
             root = out
             while root.owner is not None:
                 pos = root.owner.outputs.index(root)
                 rop = root.owner.op
-                sources = (*rop.view_map.get(pos, ()), *rop.destroy_map.get(pos, ()))
+                sources = rop.output_aliases.get(pos, ())
                 if not sources:
                     break
                 root = root.owner.inputs[sources[0]]

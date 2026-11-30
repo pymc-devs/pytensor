@@ -820,6 +820,35 @@ def test_partial_inplace():
     assert fgraph.outputs[0].owner.op.destroy_map == {1: [1]}
 
 
+def test_inplace_scratch_inputs():
+    class ScratchOp(Op):
+        __props__ = ("destroy_map",)
+
+        def __init__(self, destroy_map=()):
+            self.destroy_map = destroy_map
+
+        def inplace_on_inputs(self, allowed_inplace_inputs):
+            return type(self)(tuple(allowed_inplace_inputs))
+
+        def make_node(self, x, y):
+            return Apply(self, [x, y], [x.type()])
+
+        def perform(self, node, inputs, outputs):
+            outputs[0][0] = inputs[0] + inputs[1]
+            for i in self.destroy_map:
+                inputs[i].fill(0)
+
+    x, y = matrices("xy")
+    out = Blockwise(ScratchOp(), signature="(m),(m)->(m)")(x, y)
+    fgraph = FunctionGraph([x, y], [out])
+    add_supervisor_to_fgraph(fgraph, [In(inp, mutable=True) for inp in fgraph.inputs])
+    rewrite_graph(fgraph, include=("inplace",))
+
+    op = fgraph.outputs[0].owner.op
+    assert op.destroy_map == (0, 1)
+    assert not op.output_aliases
+
+
 def test_eig_blockwise():
     x = tensor("x", shape=(2, 3, 3), dtype="float64")
     eigen_values, eigen_vectors = eig(x)

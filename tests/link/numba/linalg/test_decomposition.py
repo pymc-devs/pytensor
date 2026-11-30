@@ -450,7 +450,8 @@ class TestDecompositions:
         assert isinstance(op, LUFactor)
 
         if overwrite_a:
-            assert op.destroy_map == {1: [0]}
+            assert op.destroy_map == (0,)
+            assert op.view_map == {0: [0]}
 
         val_f_contig = np.copy(A_val, order="F")
         res_f_contig = fn(val_f_contig)

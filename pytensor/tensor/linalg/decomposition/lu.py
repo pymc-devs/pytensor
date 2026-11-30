@@ -244,7 +244,8 @@ class LUFactor(Op):
         self.overwrite_a = overwrite_a
 
         if self.overwrite_a:
-            self.destroy_map = {1: [0]}
+            self.destroy_map = (0,)
+            self.view_map = {0: [0]}
 
     def make_node(self, A):
         A = as_tensor_variable(A)
