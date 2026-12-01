@@ -17,7 +17,7 @@ from pytensor.graph.rewriting.basic import (
     node_rewriter,
 )
 from pytensor.raise_op import Assert
-from pytensor.scalar import Add, ScalarConstant, ScalarMinimum, Sub
+from pytensor.scalar import Add, ScalarConstant, ScalarMinimum, Sub, discrete_dtypes
 from pytensor.scalar import constant as scalar_constant
 from pytensor.tensor.basic import (
     Alloc,
@@ -2781,6 +2781,58 @@ def local_basic_read_of_write_constant_indices(fgraph, node):
         else:
             # The store rounds the promoted sum once: see local_read_of_write_same_indices
             out = cast(base_part + v, out_type.dtype)
+    copy_stack_trace(node.outputs[0], out)
+    return [out]
+
+
+@register_specialize("shape_unsafe")
+@node_rewriter([Sum])
+def local_sum_of_basic_write(fgraph, node):
+    """Sum of a basic write over axes the write takes whole.
+
+    .. code::
+
+        x[:, 1:3].set(v).sum(axis=0) -> x.sum(axis=0)[1:3].set(v.sum(axis=0))
+        x[:, 1:3].inc(v).sum(axis=0) -> x.sum(axis=0)[1:3].inc(v.sum(axis=0))
+
+    Every position of a summed axis is written or none is, so the write
+    commutes with the sum. The written array is never built, and ``sum(x)``
+    costs what the original sum did (nothing once ``local_careduce_of_alloc``
+    folds a constant ``x``). The result is a write the read-of-write rewrites
+    and ``local_add_of_sparse_write`` can take further.
+    """
+    match node.inputs[0].owner_op_and_inputs:
+        case (IncSubtensor() as write_op, x, v, *idx_vars):
+            pass
+        case _:
+            return None
+    if (axes := node.op.axis) is None:
+        return None
+    indices = indices_from_subtensor(idx_vars, write_op.idx_list)
+    whole = slice(None)
+    if any(indices[a] != whole for a in axes if a < len(indices)):
+        return None
+    kept_indices = [idx for a, idx in enumerate(indices) if a not in axes]
+    if all(idx == whole for idx in kept_indices):
+        return None
+    is_set = write_op.set_instead_of_inc
+    if (
+        not is_set
+        and x.type.dtype in discrete_dtypes
+        and node.outputs[0].type.dtype != x.type.dtype
+    ):
+        # An integer store wraps around before the sum widens it
+        return None
+
+    written = x[indices]
+    if v.type.broadcastable != written.type.broadcastable:
+        v = alloc(v, *get_simplified_shape(written, fgraph=fgraph))
+    v = cast(v, x.type.dtype)
+    # Scalar indices of the write are axes v doesn't have
+    v_axes = [a - sum(not isinstance(idx, slice) for idx in indices[:a]) for a in axes]
+    sum_v = node.op.clone(axis=v_axes)(v)
+    target = node.op(x)[tuple(kept_indices)]
+    out = target.set(sum_v) if is_set else target.inc(sum_v)
     copy_stack_trace(node.outputs[0], out)
     return [out]
 

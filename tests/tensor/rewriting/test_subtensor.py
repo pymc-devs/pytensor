@@ -29,6 +29,7 @@ from pytensor.tensor.rewriting.subtensor import (
     local_inc_subtensor_remove_broadcastable_index,
     local_join_subtensors,
     local_read_of_write_same_indices,
+    local_sum_of_basic_write,
     local_useless_slice,
     local_write_of_write_same_indices,
 )
@@ -2368,6 +2369,59 @@ class TestBasicReadOfWriteConstantIndices:
         expected = np.zeros((6, 3))
         expected[:, :2] = 2 * w_value[:, 5:7]
         np.testing.assert_allclose(f(w_value), expected)
+
+
+class TestSumOfBasicWrite:
+    @staticmethod
+    def rewrite(inputs, out):
+        return utt.RewriteTester(
+            list(inputs), [out], include=None, custom_rewrite=local_sum_of_basic_write
+        )
+
+    def test_matrix(self):
+        x, v = pt.matrix("x", shape=(6, 9)), pt.matrix("v", shape=(6, 3))
+        values = [np.arange(54.0).reshape(6, 9), np.arange(18.0).reshape(6, 3)]
+        result = self.rewrite([x, v], x[:, 4:7].inc(v).sum(axis=0))
+        result.assert_graph(x.sum(axis=0)[4:7].inc(v.sum(axis=0)))
+        result.assert_eval(*values)
+        result = self.rewrite([x, v], x[:, 4:7].set(v).sum(axis=0))
+        result.assert_graph(x.sum(axis=0)[4:7].set(v.sum(axis=0)))
+        result.assert_eval(*values)
+
+    def test_scalar_index_and_broadcast(self):
+        x = pt.tensor3("x", shape=(2, 7, 5))
+        v = pt.vector("v", shape=(5,))
+        i = pt.lscalar("i")
+        result = self.rewrite([x, v, i], x[:, i].set(v).sum(axis=(0, 2)))
+        result.assert_graph(
+            x.sum(axis=(0, 2))[i].set(pt.alloc(v, 2, 5).sum(axis=(0, 1)))
+        )
+        result.assert_eval(np.arange(70.0).reshape(2, 7, 5), np.arange(5.0), 3)
+
+    def test_dtype(self):
+        x = pt.matrix("x", shape=(3, 4), dtype="int8")
+        v = pt.matrix("v", shape=(3, 2), dtype="float64")
+        values = [np.full((3, 4), 100, dtype="int8"), np.full((3, 2), 2.7)]
+        result = self.rewrite([x, v], x[:, 1:3].set(v).sum(axis=0, dtype="float32"))
+        result.assert_graph(
+            x.sum(axis=0, dtype="float32")[1:3].set(
+                pt.cast(v, "int8").sum(axis=0, dtype="float32")
+            )
+        )
+        result.assert_eval(*values)
+        # An integer increment wraps around before a wider sum
+        w = pt.matrix("w", shape=(3, 2), dtype="int8")
+        out = x[:, 1:3].inc(w).sum(axis=0)
+        self.rewrite([x, w], out).assert_graph(out)
+
+    def test_not_applied(self):
+        x, v = pt.matrix("x", shape=(6, 9)), pt.matrix("v", shape=(6, 3))
+        for out in [
+            x[:, 4:7].inc(v).sum(axis=1),  # an axis the write takes part of
+            x[:, 4:7].inc(v).sum(),
+            x[:, :].inc(x).sum(axis=0),  # the write takes everything
+        ]:
+            self.rewrite([x, v], out).assert_graph(out)
 
 
 class TestWriteOfWriteSameIndices:
