@@ -1,6 +1,6 @@
 //! A runner for kernels (tests): `ir.call_kernel`.
 
-use crate::abi::{OwnedBuf, PtArray, PtBuffer};
+use crate::abi::{OwnedBuf, PT_OWNED, PtArray, PtBuffer};
 use crate::dtype::DType;
 use crate::runtime::PtCtx;
 use numpy::npyffi::{NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, npy_intp};
@@ -105,6 +105,7 @@ pub fn call_kernel<'py>(
             owner: std::ptr::null_mut(),
             ndim: nd as i32,
             dtype: dtype.code(),
+            flags: 0,
         });
         Ok(())
     };
@@ -130,6 +131,7 @@ pub fn call_kernel<'py>(
                 owner: std::ptr::null_mut(),
                 ndim: nd as i32,
                 dtype: dtype.code(),
+                flags: 0,
             });
             out_kind.push(Some(dt));
         }
@@ -152,7 +154,7 @@ pub fn call_kernel<'py>(
     let n_in = inputs.len();
     if rc != 0 {
         for a in &arrays[n_in..] {
-            if !a.owner.is_null() {
+            if a.flags & PT_OWNED != 0 {
                 // SAFETY: the callee handed this reference over in its output slot.
                 drop(unsafe { OwnedBuf::from_raw(a.owner) });
             }
@@ -177,7 +179,8 @@ pub fn call_kernel<'py>(
                 if a.data.is_null() && shape.iter().product::<i64>() != 0 {
                     return Err(PyValueError::new_err(format!("output {k} was not set")));
                 }
-                res.push(to_numpy(py, &dt, a.data, &shape, &strides, a.owner)?);
+                let owner = if a.flags & PT_OWNED != 0 { a.owner } else { std::ptr::null_mut() };
+                res.push(to_numpy(py, &dt, a.data, &shape, &strides, owner)?);
             }
         }
     }

@@ -33,7 +33,7 @@ between the modules here (or used by tests), and a leading underscore marks what
 its own module uses.
 """
 
-from pytensor.link.llvm.codegen.array import Array, advance, c_strides, size
+from pytensor.link.llvm.codegen.array import Array, advance, size
 from pytensor.link.llvm.codegen.context import (
     Codegen,
     ElementBody,
@@ -68,7 +68,6 @@ __all__ = [
     "ScalarOutput",
     "TensorOutput",
     "advance",
-    "c_strides",
     "cast",
     "compile_node",
     "constant",

@@ -149,11 +149,12 @@ class GraphFunction:
             if v is not None and value_id not in values:
                 values[value_id] = v
 
-        # Where results may be produced directly: memory a graph output provides
-        # (value id -> Array), or a graph output's slot (value id -> its destination).
-        # A value that is several outputs is produced directly into the first one's.
-        memory_targets: dict[ValueId, Array] = {}
-        slot_targets: dict[ValueId, OutputDestination] = {}
+        # Where the steps produce graph outputs directly: into memory the output
+        # provides, if it has the layout the step needs, or into the output's slot, if
+        # it takes new memory of the step's layout. A value that is several outputs
+        # is produced directly into the first one's. The others are copied or assigned
+        # to their outputs after the graph ran.
+        targets: dict[ValueId, Array | Slot] = {}
         target_of: dict[ValueId, int] = {}  # value id -> the output whose target it is
         given: dict[int, Array] = {}  # output -> the memory it provides
         for k, (value_id, out) in enumerate(
@@ -162,14 +163,18 @@ class GraphFunction:
             produced = self.produced_by.get(value_id)
             if out is None or produced is None or value_id in target_of:
                 continue
+            target: Array | Slot | None = None
             if produced.passing is Passing.CALLER_BUFFER:
                 shape = [b.i64(n) for n in produced.tensor.fixed_shape]
-                given[k] = memory_targets[value_id] = out.allocate(shape)
-                target_of[value_id] = k
+                given[k] = out.allocate(shape)
+                if _writes_into(given[k], produced):
+                    target = given[k]
             elif (
                 produced.passing is Passing.CALLEE_SLOT and not produced.aliased_inputs
             ):
-                slot_targets[value_id] = out
+                target = out.slot_for_new_memory(produced.tensor)
+            if target is not None:
+                targets[value_id] = target
                 target_of[value_id] = k
 
         frames = {
@@ -193,26 +198,23 @@ class GraphFunction:
 
         name = self.name if self._calls == 0 else f"{self.name}{self._calls}"
         self._calls += 1
-        written, held = _emit_steps(
+        _emit_steps(
             cg,
             name,
             planned.steps,
             values,
-            memory_targets,
-            slot_targets,
+            targets,
             memory=memory,
             release_after=release_after,
             profile=profile,
         )
-        for slot in held:
-            cg.release_later(slot.field(b, Slot.RELEASE))
 
         for k, (value_id, out) in enumerate(
             zip(planned.out_ids, destinations, strict=True)
         ):
             if out is None:
                 continue
-            if value_id in written and target_of[value_id] == k:
+            if target_of.get(value_id) == k:
                 continue  # produced directly in the output
             value = values[value_id]
             if not isinstance(value, Array):
@@ -292,13 +294,13 @@ def build_graph_function(
 # steps' results go:
 #
 # * a result the step writes into memory it is given goes into memory a graph output
-#   provides (`memory_targets`, e.g. a row of a Scan's buffer) if that memory has the
-#   layout the step needs, else into its buffer in one of the graph's frames
+#   provides (its target, e.g. a row of a Scan's buffer) if that memory has the layout
+#   the step needs, else into its buffer in one of the graph's frames
 #   (planning/memory.py), or, for a buffer of a graph output or of a size only known
 #   when running, into a temporary of its own;
 # * a result the step allocates itself goes straight into a graph output's slot if the
-#   output takes it (`slot_targets`, `OutputDestination.slot_for_new_memory`), else
-#   into memory that is released afterwards;
+#   output takes it (its target, `OutputDestination.slot_for_new_memory`), else into
+#   a slot of our own, whose memory the `ReleaseTable` frees;
 # * views and scalars are read back from the step's output slots;
 # * 0-d constants are written into the code.
 
@@ -322,6 +324,77 @@ class _SlotRead:
     value_id: ValueId
     slot: Slot
     output: Output
+
+
+class ReleaseTable:
+    """The memory that the steps of one run of a graph allocate, until it is freed.
+
+    `_emit_steps` makes one per run of a graph. A result that a step allocates into a
+    slot of our own (not a graph output's) gets an entry before the step runs: a pointer
+    to the slot (`hold`). The step writes the slot's owner and flags also when it fails,
+    so an entry always says what to free. The memory is freed after the last step that
+    may read it (`release`, at the plan's `Buffer.free_after`). If a step fails, one
+    loop over the table frees every entry (`release_all`); freeing them one by one there
+    would emit, at every step, the release of every entry held at that point. What is
+    still held after the last step, memory a graph output may be in, is freed when the
+    enclosing `scratch_scope` ends (`release_later`).
+
+    For example, if step 0 allocates `y` and step 2 is the last to read it: `hold(y,
+    slot)` before step 0, `release(y)` after step 2."""
+
+    cg: Codegen
+    #: the table: one slot pointer per entry, null once released; None without entries
+    table: ir.Value | None
+    #: the slot of each value held, and its entry in the table
+    held: dict[ValueId, tuple[int, Slot]]
+    #: entries given out so far
+    used: int
+
+    def __init__(self, cg: Codegen, capacity: int):
+        b = cg.b
+        self.cg, self.held, self.used = cg, {}, 0
+        self.table = None
+        if capacity:
+            t = ir.Type.array(ir.ptr, capacity)
+            self.table = b.alloca(t)
+            b.store(b.zero(t), self.table)
+
+    def hold(self, value_id: ValueId, slot: Slot) -> None:
+        """Free what `slot` holds when `value_id` is released, or the run fails."""
+        assert self.table is not None
+        b = self.cg.b
+        b.store(slot.pointer, b.gep(ir.ptr, self.table, self.used))
+        self.held[value_id] = (self.used, slot)
+        self.used += 1
+
+    def release(self, value_id: ValueId) -> None:
+        """Free what the slot of `value_id` holds, if it is held."""
+        entry = self.held.pop(value_id, None)
+        if entry is None:
+            return
+        assert self.table is not None
+        b = self.cg.b
+        k, slot = entry
+        slot.release(b, self.cg.ctx)
+        b.store(b.null(), b.gep(ir.ptr, self.table, k))
+
+    def release_all(self) -> None:
+        """Free every entry still held, for a run that fails here."""
+        if not self.used:
+            return
+        assert self.table is not None
+        b = self.cg.b
+        with b.loop(b.i64(self.used)) as i:
+            p = b.load(ir.ptr, b.gep(ir.ptr, self.table, i))
+            with b.if_(b.ne(p, b.null())):
+                # (owner and flags come first: any slot reads like a 0-d one)
+                Slot(p, 0).release(b, self.cg.ctx)
+
+    def release_later(self) -> None:
+        """Free what is still held when the innermost `scratch_scope` ends."""
+        for _, slot in self.held.values():
+            self.cg.release_later(slot)
+        self.held.clear()
 
 
 def _bind_constants(
@@ -369,61 +442,47 @@ def _emit_steps(
     name: str,
     steps: Sequence[Step],
     values: dict[ValueId, Array | ir.Value],
-    memory_targets: Mapping[ValueId, Array] | None = None,
-    slot_targets: Mapping[ValueId, OutputDestination] | None = None,
+    targets: Mapping[ValueId, Array | Slot],
     memory: Mapping[ValueId, ir.Value] | None = None,
     release_after: Mapping[int, Sequence[ValueId]] | None = None,
     profile: int | None = None,
-) -> tuple[set[ValueId], list[Slot]]:
+) -> None:
     """Emit the steps `steps` (`planner.Step`, in order) into the function
     being built in `cg`: each node's function is called (and inlined), or its kernel.
 
     * `values`: value id -> Array (tensors) or value (scalars); must hold every value
       the steps read but don't produce, with the layouts they were planned for; filled
       with what they produce;
-    * `memory_targets`: value id -> Array: memory a value written into given memory may
-      be produced in directly, if its layout implies the one the step needs
-      (`_writes_into`);
-    * `slot_targets`: value id -> `OutputDestination`: whose slot a value a step
-      allocates may be allocated into, if the destination takes it
-      (`slot_for_new_memory`);
+    * `targets`: value id -> where a step produces the value directly: memory (an
+      Array) for a value written into given memory, a slot for one the step allocates;
     * `memory`: {value id: pointer}: where the other values written into given memory
       go, their buffers in the graph's frames; others get temporary memory of their
       own;
-    * `release_after`: {step: value ids}: the values whose buffers kernels allocate,
-      to release right after that step, because no later step reads them;
+    * `release_after`: {step: value ids}: the values whose memory the steps allocate,
+      to free right after that step, because no later step reads them;
     * `profile`: the link entry of the profile cells (`PROFILE_*`): while profiling is
       on, each step's wall time is added to its cell.
 
-    Returns (written, held): the value ids produced directly in their targets, and the
-    slots of buffers kernels allocated that weren't released after a step, for the
-    caller to `release` when they are no longer used. If a step fails, the buffers
-    held at that point are released here."""
+    The memory steps allocate into slots of our own that isn't freed after a step is
+    freed when the enclosing `scratch_scope` ends, or here if a step fails
+    (`ReleaseTable`)."""
     from pytensor.link.llvm.codegen.call import linked
 
     b = cg.b
     ctx, config = cg.ctx, cg.config
-    memory_targets = memory_targets or {}
-    slot_targets = slot_targets or {}
-    written: set[ValueId] = set()
     release_after = release_after or {}
-    owned: dict[ValueId, Slot] = {}  # slots whose owner is a runtime buffer
     layouts: dict[ValueId, Layout] = {}  # of what the steps produced
-    # The owners of `owned`, in a table a failing step releases them from: one loop
-    # over the table, the same for every step. Releasing the slots one by one there
-    # would emit, at every step, a release of every buffer held at that point. Only
-    # results passed in a slot can own a buffer: without any, there is no table.
-    capacity = sum(
-        1
-        for step in steps
-        for output in step.signature.outputs
-        if output.passing is Passing.CALLEE_SLOT
+    releases = ReleaseTable(
+        cg,
+        sum(
+            1
+            for step in steps
+            for value_id, output in zip(
+                step.outputs, step.signature.outputs, strict=True
+            )
+            if output.passing is Passing.CALLEE_SLOT and value_id not in targets
+        ),
     )
-    held = None
-    if capacity:
-        held = b.alloca(ir.Type.array(ir.ptr, capacity))
-        b.store(b.zero(ir.Type.array(ir.ptr, capacity)), held)
-    held_at: dict[ValueId, int] = {}  # the entry of each slot of `owned`
     if profile is not None:
         cells = linked(cg, profile)
         profiling = b.ne(b.load(ir.i64, cells), b.i64(0))
@@ -436,27 +495,6 @@ def _emit_steps(
         for value_id, output in results:
             if output.layout is not None:
                 layouts[value_id] = output.layout
-
-        # Where each result goes, decided before the node's function is built (it
-        # allocates differently into scratch memory): given memory of a graph output,
-        # a graph output's slot, or neither.
-        into_memory: dict[int, Array] = {}
-        into_slot: dict[int, Slot] = {}
-        for j, (value_id, output) in enumerate(results):
-            if value_id in written:
-                continue
-            if output.passing is Passing.CALLER_BUFFER:
-                target = memory_targets.get(value_id)
-                if target is not None and _writes_into(target, output):
-                    into_memory[j] = target
-                    written.add(value_id)
-            elif output.passing is Passing.CALLEE_SLOT and not output.aliased_inputs:
-                destination = slot_targets.get(value_id)
-                if destination is not None:
-                    slot = destination.slot_for_new_memory(output.tensor)
-                    if slot is not None:
-                        into_slot[j] = slot
-                        written.add(value_id)
         function = node_function(
             cg.unit,
             f"{name}_n{n}",
@@ -490,13 +528,14 @@ def _emit_steps(
 
         scalar_reads: list[tuple[ValueId, ir.Value, ir.Type]] = []
         slot_reads: list[_SlotRead] = []
-        for j, (value_id, output) in enumerate(results):
+        for value_id, output in results:
             if output.is_absent:
                 continue
+            target = targets.get(value_id)
             if output.passing is Passing.CALLER_BUFFER:
                 tensor = output.tensor
-                if j in into_memory:
-                    array = into_memory[j]
+                if isinstance(target, Array):
+                    array = target
                 else:
                     # a temporary, packed in the declared layout (C implies any)
                     layout = (
@@ -521,16 +560,15 @@ def _emit_steps(
                 args.append(pointer)
                 scalar_reads.append((value_id, pointer, scalar_ir_type))
             else:
-                ndim = output.tensor.ndim
-                if j in into_slot:
-                    slot = into_slot[j]
+                if isinstance(target, Slot):
+                    slot = target
                 else:
-                    # a result that goes nowhere else is a temporary: if new memory,
-                    # it is scratch memory (released like a buffer: its handle)
-                    slot = Slot.alloca(b, ndim)
-                    slot.mark_temporary(b)
-                    owned[value_id] = slot
-                    held_at[value_id] = len(held_at)
+                    slot = Slot.alloca(b, output.tensor.ndim)
+                    if output.passing is Passing.CALLEE_SLOT:
+                        # a result that goes nowhere else is a temporary: if new
+                        # memory, it is scratch memory (a view holds nothing)
+                        slot.want_scratch(b)
+                        releases.hold(value_id, slot)
                 args.append(slot.pointer)
                 slot_reads.append(_SlotRead(value_id, slot, output))
 
@@ -545,19 +583,9 @@ def _emit_steps(
                     b.gep(ir.i64, cells, PROFILE_ITEMS + n),
                     b.sub(b.rt_clock_ns(), b.load(ir.i64, start)),
                 )
-        # the slots are written also when the call fails
-        for read in slot_reads:
-            if read.value_id in owned:
-                assert held is not None
-                entry = b.gep(ir.ptr, held, held_at[read.value_id])
-                b.store(read.slot.handle(b), entry)
-        failed = b.ne(rc, 0)
-        with b.if_(failed):
+        with b.if_(b.ne(rc, 0)):
             b.rt_error_context(ctx, " ".join(step.description.split())[:200])
-            if held_at:
-                assert held is not None
-                with b.loop(b.i64(len(held_at))) as i:
-                    b.rt_release(ctx, b.load(ir.ptr, b.gep(ir.ptr, held, i)))
+            releases.release_all()
             b.ret(rc)
 
         for value_id, pointer, scalar_ir_type in scalar_reads:
@@ -573,38 +601,32 @@ def _emit_steps(
                     values[step.arguments[a]]
                     for a in signature.alias_arguments(read.output)
                 ]
-                _maybe_view(b, array, sources, read.slot)
+                sure = read.output.passing is Passing.VIEW
+                _maybe_view(b, array, sources, None if sure else read.slot)
         for value_id in release_after.get(n, ()):
-            slot = owned.pop(value_id, None)
-            if slot is not None:
-                assert held is not None
-                slot.release(b, ctx)
-                b.store(b.null(), b.gep(ir.ptr, held, held_at[value_id]))
-    return written, list(owned.values())
+            releases.release(value_id)
+    releases.release_later()
 
 
 def _maybe_view(
-    b: ir.Builder, a: Array, sources: Sequence[Array | ir.Value], slot: Slot
+    b: ir.Builder, a: Array, sources: Sequence[Array | ir.Value], slot: Slot | None
 ) -> None:
     """Remember that `a` may be a view of an input of the graph.
 
     `a` was returned through `slot` by a node that may return a view of `sources`
     (some of its inputs). If all of `sources` lie in the memory of the same graph input,
-    `a` may too: `a.base` is set to that input. Whether it really is a view is only
-    known at run time: when the slot has nothing to release (a view has nothing, new
-    memory has its handle).
-    `a.base_if` is set to that condition.
-
-    view_map redesign: for an output `view_map` says is always a view, the condition
-    is true when generating: no handle to test and no copy branch where it leaves the
-    graph."""
+    `a` may too: `a.base` is set to that input. `a.base_if` is set to whether it really
+    is, which only the run time may know: when the slot holds nothing to free (a view
+    sets no out-bit in the slot's flags, new memory does). `slot` is None for a result
+    that is always a view (`Passing.VIEW`): then `a` is in that input's memory
+    wherever its sources are, and code that hands it on needs no copy."""
     bases = {s.base if isinstance(s, Array) else None for s in sources}
     if len(bases) != 1 or None in bases:
         return
-    really = b.eq(slot.handle(b), b.null())
+    really = None if slot is None else b.not_(slot.owns(b))
     for s in sources:
         if isinstance(s, Array) and s.base_if is not None:
-            really = b.and_(really, s.base_if)
+            really = s.base_if if really is None else b.and_(really, s.base_if)
     a.base, a.writable, a.base_if = bases.pop(), False, really
 
 

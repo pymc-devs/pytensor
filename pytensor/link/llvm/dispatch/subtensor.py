@@ -15,6 +15,7 @@ from pytensor.link.llvm.registry import (
     llvm_emit,
     llvm_layout,
     llvm_supports,
+    llvm_views,
     supported_types,
 )
 from pytensor.link.llvm.types import element_type
@@ -130,6 +131,11 @@ def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     renumber = {a: k for k, a in enumerate(keep)}
     order = [renumber[a] for a in x.order if a in renumber]
     return [Layout.make(out_shape, order, [strides[a] for a in keep])]
+
+
+@llvm_views.register(Subtensor)
+def _(op, node) -> list[int | None]:
+    return [0]
 
 
 @llvm_emit.register(Subtensor)

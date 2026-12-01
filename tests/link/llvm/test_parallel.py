@@ -28,7 +28,7 @@ def test_region_captures_and_results():
     b = f.builder()
     ctx, args = f.params[0], f.params[1]
     x = b.load(ir.ptr, b.gep_bytes(args, b.const_int(ir.i64, 0)))
-    out = b.load(ir.ptr, b.gep_bytes(args, b.const_int(ir.i64, 40)))
+    out = b.load(ir.ptr, b.gep_bytes(args, b.const_int(ir.i64, 48)))
     a = b.fmul(
         b.const_float(ir.f64, 1.5), b.const_float(ir.f64, 2.0)
     )  # 3.0 (a value of f)

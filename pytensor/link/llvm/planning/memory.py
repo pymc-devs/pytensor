@@ -12,10 +12,8 @@ at run time. So a value may be in several buffers: its own, and those of the val
 may be a view of. A buffer is free after the last step that reads any value that may
 be in it.
 
-view_map redesign: with `view_map` able to say "always a view", and in-place writes
-declared as such views of the destroyed input, a sure view would be in its base's
-buffer only: no buffer of its own, no allocation, and its base's lifetime extended as
-now.
+A value that is always a view of an input (`Passing.VIEW`) is in that input's buffers
+only: it has no buffer of its own, and extends the lifetime of its input's.
 
 For example, if step 0 writes `y = exp(x)` into memory it is given, step 1 returns
 `z = y.T`, which may be a view of `y`, and step 2 reads `z`:
@@ -166,18 +164,22 @@ def plan_memory(
         for value_id, output in zip(step.outputs, step.signature.outputs, strict=True):
             if not output.is_tensor:
                 continue
-            kind = (
-                BufferKind.GIVEN
-                if output.passing is Passing.CALLER_BUFFER
-                else BufferKind.ALLOCATED
-            )
-            own = new(kind, i, _fixed_bytes(output))
-            created_for[value_id] = own
             sources = [
                 buffer_id
                 for a in step.signature.alias_arguments(output)
                 for buffer_id in buffers_of_source(step.arguments[a])
             ]
+            if output.passing is Passing.VIEW:
+                # always in its input's buffers: no memory of its own
+                buffer_of[value_id] = tuple(dict.fromkeys(sources))
+                continue
+            kind = (
+                BufferKind.GIVEN
+                if output.passing is Passing.CALLER_BUFFER
+                else BufferKind.ALLOCATED
+            )
+            own = new(kind, i, fixed_bytes(output))
+            created_for[value_id] = own
             buffer_of[value_id] = tuple(dict.fromkeys([own, *sources]))
 
     values: list[list[ValueId]] = [[] for _ in kinds]
@@ -227,7 +229,7 @@ def plan_memory(
     return Memory(tuple(buffers), buffer_of, created_for, frame_bytes)
 
 
-def _fixed_bytes(output: Output) -> int | None:
+def fixed_bytes(output: Output) -> int | None:
     """The size in bytes of the memory a step is given for `output`, if it is fixed."""
     if output.passing is not Passing.CALLER_BUFFER or not output.tensor.static:
         return None

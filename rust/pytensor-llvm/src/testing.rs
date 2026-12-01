@@ -7,7 +7,7 @@
 //! a provided output was written, and every buffer the kernel handed over is released
 //! (so that miri sees no leaks). The tests also run under miri: keep the arrays small.
 
-use crate::abi::{OutputMode, OwnedBuf, PtArray};
+use crate::abi::{OutputMode, OwnedBuf, PT_OWNED, PtArray};
 use crate::dtype::DType;
 use crate::kernels::{Config, Element, Kernel, entry};
 use crate::runtime::PtCtx;
@@ -239,6 +239,7 @@ pub fn call_in<K: Kernel>(
             owner: std::ptr::null_mut(),
             ndim: shape.len() as i32,
             dtype: input.dtype.code(),
+            flags: 0,
         });
     }
     for out in &mut outputs {
@@ -253,6 +254,7 @@ pub fn call_in<K: Kernel>(
             owner: std::ptr::null_mut(),
             ndim: out.shape.len() as i32,
             dtype: out.dtype.code(),
+            flags: 0,
         });
     }
     let mark = ctx.scratch_mark();
@@ -285,7 +287,7 @@ pub fn call_in<K: Kernel>(
     let mut results = Vec::with_capacity(outputs.len());
     for (k, (out, raw)) in outputs.iter().zip(&args[inputs.len()..]).enumerate() {
         // a buffer the kernel allocated is ours now, also when the call failed after
-        let buf = (!raw.owner.is_null()).then(|| {
+        let buf = (raw.flags & PT_OWNED != 0).then(|| {
             // SAFETY: the kernel handed over one reference to this buffer.
             unsafe { OwnedBuf::from_raw(raw.owner) }
         });

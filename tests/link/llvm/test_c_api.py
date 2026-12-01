@@ -31,6 +31,7 @@ class PtArray(ctypes.Structure):
         ("owner", ctypes.c_void_p),
         ("ndim", ctypes.c_int32),
         ("dtype", ctypes.c_int32),
+        ("flags", ctypes.c_int32),
     ]
 
 
@@ -204,14 +205,14 @@ def test_call_from_c(harness, provided):
     for k, r in enumerate(ref):
         if provided:
             got = outs_np[k]
-            assert outs[k].owner is None
+            assert outs[k].owner is None and outs[k].flags == 0
         else:
             o = outs[k]
             shape = tuple(o.shape[d] for d in range(o.ndim))
             strides = tuple(o.strides[d] for d in range(o.ndim))
             buf = (ctypes.c_char * (int(np.prod(shape)) * 8 or 8)).from_address(o.data)
             got = np.ndarray(shape, dtype=r.dtype, buffer=buf, strides=strides).copy()
-            assert o.owner is not None
+            assert o.owner is not None and o.flags == pytensor_llvm.runtime.PT_OWNED
             decref(o.owner)
         np.testing.assert_allclose(got, r, rtol=1e-13)
     ctypes.CFUNCTYPE(None, ctypes.c_void_p)(a.function_decref)(fn)

@@ -7,11 +7,23 @@ from pytensor.compile.ops import DeepCopyOp, TypeCastingOp
 from pytensor.link.llvm.codegen.array import Array
 from pytensor.link.llvm.codegen.num import cast
 from pytensor.link.llvm.layout import PACKED, Layout, Stride
-from pytensor.link.llvm.registry import default_layouts, llvm_emit, llvm_layout
+from pytensor.link.llvm.registry import (
+    default_layouts,
+    llvm_emit,
+    llvm_layout,
+    llvm_views,
+)
 from pytensor.link.llvm.types import element_type
 from pytensor.tensor.basic import ScalarFromTensor, TensorFromScalar
 from pytensor.tensor.elemwise import DimShuffle
 from pytensor.tensor.shape import SpecifyShape
+
+
+@llvm_views.register(DimShuffle)
+@llvm_views.register(TypeCastingOp)
+@llvm_views.register(SpecifyShape)
+def _(op, node) -> list[int | None]:
+    return [0]
 
 
 @llvm_layout.register(DimShuffle)

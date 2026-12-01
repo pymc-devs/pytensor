@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from pytensor.graph.basic import Constant, Variable
-from pytensor.link.llvm.codegen.array import Array, advance, release, size
+from pytensor.link.llvm.codegen.array import Array, Slot, advance, size
 from pytensor.link.llvm.codegen.types import ir, memory_type
 from pytensor.link.llvm.layout import Layout
 from pytensor.scalar.basic import ScalarType
@@ -60,10 +60,9 @@ type InnerLoop = Callable[
 type IndexBounds = tuple[int | None, int | None]
 
 
-class _ScratchScope(list[tuple[ir.Value, ir.Value, bool]]):
-    """The memory to give back when a `scratch_scope` ends: (ctx, pointer, False) for
-    scratch memory to free, (ctx, pointer, True) for a buffer reference (allocated by a
-    kernel, or by `rt_alloc`) to release, stored at `pointer`."""
+class _ScratchScope(list[tuple[ir.Value, ir.Value | Slot]]):
+    """The memory to give back when a `scratch_scope` ends: (ctx, pointer) for scratch
+    memory to free, (ctx, slot) for what an output slot holds (`Slot.release`)."""
 
     def __init__(self, function: bool):
         super().__init__()
@@ -228,15 +227,15 @@ class Codegen:
         scopes = [sc for sc in self.scratch_scopes if sc.function or not function]
         if not scopes:
             raise ValueError("scratch memory outside of a scratch_scope")
-        scopes[-1].append((self.ctx, p, False))
+        scopes[-1].append((self.ctx, p))
 
-    def release_later(self, handle: ir.Value) -> None:
-        """Release the release handle stored at `handle` (a slot's field, ...) when the
-        innermost `scratch_scope` ends. What is stored there then counts: null is
-        fine."""
+    def release_later(self, slot: Slot) -> None:
+        """Free what `slot` holds when the innermost `scratch_scope` ends
+        (`Slot.release`). What is in the slot then counts: a view or an empty slot holds
+        nothing."""
         if not self.scratch_scopes:
             raise ValueError("a buffer to release outside of a scratch_scope")
-        self.scratch_scopes[-1].append((self.ctx, handle, True))
+        self.scratch_scopes[-1].append((self.ctx, slot))
 
     @contextmanager
     def scratch_scope(self, function: bool = False) -> Generator[None]:
@@ -252,9 +251,9 @@ class Codegen:
             self.scratch_scopes.pop()
         if not self.b.terminated:
             b = self.b
-            for ctx, p, is_owner in reversed(taken):
-                if is_owner:
-                    release(b, ctx, b.load(ir.ptr, p))
+            for ctx, p in reversed(taken):
+                if isinstance(p, Slot):
+                    p.release(b, ctx)
                     continue
                 # (folds away for checked scratch, and where a view left null)
                 with b.if_(b.ne(p, b.null())):

@@ -8,7 +8,9 @@ An op registers:
   each output given the inputs' layouts. That is the only thing about its outputs that
   the op doesn't already say;
 * optionally `llvm_supports(op, node)`, for an emitter that handles only some nodes of
-  its op.
+  its op;
+* optionally `llvm_views(op, node)`, for outputs the emitter always makes a view of an
+  input, which their callers then know while generating code (`Passing.VIEW`).
 
 For example, `dispatch/elemwise.py` registers `llvm_emit` and `llvm_layout` for
 Elemwise. A node runs its op's emitter if that supports it (`can_generate`), else the
@@ -107,6 +109,23 @@ def llvm_emit(
     raise NotImplementedError(f"No LLVM backend implementation for {op}")
 
 
+@singledispatch
+def llvm_views(op: Op, node: Apply) -> list[int | None]:
+    """Return, per output of `node`, the input the emitter always makes it a view of,
+    or None. Such an output is passed as a view (`Passing.VIEW`): it never holds memory
+    of its own, so nothing allocates or frees memory for it, and the code reading it
+    knows it is in the input's memory. The input must be in the output's `view_map`,
+    and the emitter must produce it with `set_view` (anything else fails while
+    generating code).
+
+    For example, DimShuffle's emitter returns `[0]`: its output is always a view of its
+    input. Reshape's doesn't declare one, since it copies an input that isn't
+    contiguous.
+
+    Default: no output is always a view."""
+    return [None] * len(node.outputs)
+
+
 def has_emitter(op: Op) -> bool:
     """Is an emitter registered for the type of `op`?"""
     return llvm_emit.dispatch(type(op)) is not llvm_emit.dispatch(object)
@@ -157,6 +176,14 @@ def node_layouts(
     return fallback.layout(node.op, node, list(input_layouts), ctx)
 
 
+def node_views(node: Apply) -> list[int | None]:
+    """Per output of `node`, the input it is always a view of, or None: what the
+    emitter running it declares (`llvm_views`). The fallback declares none."""
+    if can_generate(node):
+        return llvm_views(node.op, node)
+    return [None] * len(node.outputs)
+
+
 def node_emit(
     node: Apply,
     cg: Codegen,
@@ -181,8 +208,10 @@ __all__ = [
     "llvm_emit",
     "llvm_layout",
     "llvm_supports",
+    "llvm_views",
     "node_emit",
     "node_layouts",
+    "node_views",
     "supported_types",
 ]
 

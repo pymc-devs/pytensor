@@ -36,7 +36,7 @@ pub mod math;
 pub mod parallel;
 pub mod random;
 
-use crate::abi::{ABI_VERSION, OwnedBuf, PtBuffer};
+use crate::abi::{ABI_VERSION, OwnedBuf, PT_OWNED, PT_SCRATCH, PT_WANT_SCRATCH, PtBuffer};
 use std::alloc::{Layout, alloc, dealloc};
 use std::ffi::{CStr, c_char};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -111,24 +111,16 @@ runtime_functions! {
     /// 32 random bits (with `rng_u64` and `rng_uniform`, numpy's `bitgen_t`
     /// interface: numba kernels draw through it).
     rng_u32: fn(*mut PtCtx) -> u32 = crate::runtime::random::rng_u32;
-    /// The memory of a result of `bytes` (aligned to `align`, at most 64), of the kind
-    /// the caller asks for in `*handle` (a release handle, see `release`): scratch
-    /// memory for `TEMPORARY`, else a new buffer. `*handle` gets what releases it.
-    /// NULL with the error set if it can't be allocated.
-    alloc_result: fn(*mut PtCtx, usize, usize, *mut *mut u8) -> *mut u8 = rt_alloc_result;
-    /// Give up what a release handle holds: nothing (null), a buffer reference, or a
-    /// piece of scratch memory (tagged: its address + 1).
-    release: fn(*mut PtCtx, *mut u8) = rt_release;
-}
-
-/// The release handle a caller presets to ask for scratch memory (`alloc_result`):
-/// a result that can't outlive the call. Anything else asks for a buffer.
-pub const TEMPORARY: *mut u8 = std::ptr::without_provenance_mut(1);
-
-/// Release handles of scratch memory are its address + 1 (buffer references are
-/// aligned, so their low bit is 0).
-fn scratch_handle(p: *mut u8) -> *mut u8 {
-    p.wrapping_add(1)
+    /// The memory of an output of `bytes` (aligned to `align`, at most 64), of the
+    /// kind the output's `*flags` ask for (`crate::abi`): scratch memory for
+    /// `PT_WANT_SCRATCH`, else a new buffer, whose reference goes to `*owner`. The
+    /// flags then say which (`PT_SCRATCH` or `PT_OWNED`). NULL with the error set if
+    /// it can't be allocated.
+    alloc_result: fn(*mut PtCtx, usize, usize, *mut i32, *mut *mut PtBuffer) -> *mut u8 = rt_alloc_result;
+    /// Free what an output holds, by its `data`, `owner` and `flags` (`crate::abi`): the
+    /// reference to `owner` for `PT_OWNED`, the scratch memory at `data` for
+    /// `PT_SCRATCH`, nothing else.
+    release: fn(*mut PtCtx, *mut u8, *mut PtBuffer, i32) = rt_release;
 }
 
 /// The process-wide runtime: the function table every context points to, and the
@@ -494,41 +486,48 @@ unsafe extern "C" fn rt_alloc_result(
     ctx: *mut PtCtx,
     bytes: usize,
     align: usize,
-    handle: *mut *mut u8,
+    flags: *mut i32,
+    owner: *mut *mut PtBuffer,
 ) -> *mut u8 {
-    // SAFETY: `handle` points to the result's slot (a PtArray or slot field).
-    if unsafe { *handle } != TEMPORARY {
-        // SAFETY: as above; a buffer reference is a release handle.
-        return unsafe { rt_alloc(ctx, bytes, align, handle as *mut *mut PtBuffer) };
-    }
-    // SAFETY: the contract of the runtime functions.
-    let ctx = unsafe { context(ctx) };
-    if bytes > isize::MAX as usize || align > SCRATCH_ALIGN {
-        ctx.fail(1, &format!("could not allocate {bytes} bytes of scratch"));
-        // SAFETY: as above.
-        unsafe { *handle = std::ptr::null_mut() };
-        return std::ptr::null_mut();
-    }
-    let p = ctx.scratch.get(bytes);
-    if let Some(piece) = ctx.scratch.live.last_mut() {
-        piece.result = true;
-    }
+    // SAFETY: `flags` and `owner` are fields of the output's slot (a PtArray or a slot
+    // of generated code).
+    let wanted = unsafe { *flags } & PT_WANT_SCRATCH;
     // SAFETY: as above.
-    unsafe { *handle = scratch_handle(p) };
+    unsafe {
+        *flags = wanted;
+        *owner = std::ptr::null_mut();
+    }
+    let (p, kind) = if wanted == 0 {
+        // SAFETY: as above.
+        (unsafe { rt_alloc(ctx, bytes, align, owner) }, PT_OWNED)
+    } else {
+        // SAFETY: the contract of the runtime functions.
+        let ctx = unsafe { context(ctx) };
+        if bytes > isize::MAX as usize || align > SCRATCH_ALIGN {
+            ctx.fail(1, &format!("could not allocate {bytes} bytes of scratch"));
+            return std::ptr::null_mut();
+        }
+        let p = ctx.scratch.get(bytes);
+        if let Some(piece) = ctx.scratch.live.last_mut() {
+            piece.result = true;
+        }
+        (p, PT_SCRATCH)
+    };
+    if !p.is_null() {
+        // SAFETY: as above.
+        unsafe { *flags |= kind };
+    }
     p
 }
 
-unsafe extern "C" fn rt_release(ctx: *mut PtCtx, handle: *mut u8) {
-    if handle.is_null() {
-        return;
+unsafe extern "C" fn rt_release(ctx: *mut PtCtx, data: *mut u8, owner: *mut PtBuffer, flags: i32) {
+    if flags & PT_OWNED != 0 {
+        // SAFETY: the caller holds this reference (the contract of `PT_OWNED`).
+        unsafe { rt_decref(ctx, owner) }
     }
-    if handle as usize & 1 == 1 {
+    if flags & PT_SCRATCH != 0 {
         // SAFETY: the contract of the runtime functions.
-        unsafe { context(ctx) }.scratch_free(handle.wrapping_sub(1));
-    } else {
-        // SAFETY: a release handle with the low bit clear is a buffer reference the
-        // caller holds.
-        unsafe { rt_decref(ctx, handle as *mut PtBuffer) }
+        unsafe { context(ctx) }.scratch_free(data);
     }
 }
 
@@ -695,12 +694,17 @@ impl PtCtx {
         code
     }
 
-    /// The memory of a result of `bytes` (not initialized), of the kind `*handle` asks
-    /// for (`rt->alloc_result`), which gets its release handle. None if that is more
-    /// than can be allocated.
-    pub fn alloc_result(&mut self, bytes: usize, handle: &mut *mut u8) -> Option<*mut u8> {
-        // SAFETY: `self` is a valid context and `handle` a valid handle to fill.
-        let p = unsafe { rt_alloc_result(self, bytes, SCRATCH_ALIGN, handle) };
+    /// The memory of an output of `bytes` (not initialized), of the kind its `flags`
+    /// ask for (`rt->alloc_result`), which then say what it is; a buffer's reference
+    /// goes to `owner`. None if that is more than can be allocated.
+    pub fn alloc_result(
+        &mut self,
+        bytes: usize,
+        flags: &mut i32,
+        owner: &mut *mut PtBuffer,
+    ) -> Option<*mut u8> {
+        // SAFETY: `self` is a valid context, `flags` and `owner` valid fields to fill.
+        let p = unsafe { rt_alloc_result(self, bytes, SCRATCH_ALIGN, flags, owner) };
         if p.is_null() {
             self.error = None;
             return None;

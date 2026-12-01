@@ -8,6 +8,7 @@ length and C-contiguous strides is `{ptr, [1 x i64], [0 x i64]}`.
 
 from __future__ import annotations
 
+import importlib
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -24,23 +25,29 @@ from pytensor.link.llvm.types import (
 from pytensor.scalar.basic import ScalarType
 
 
-class _IR:
-    """`pytensor_llvm.ir`, imported when first used (the extension is optional, and
-    PyTensor must import without it)."""
+class _Lazy:
+    """A module of `pytensor_llvm`, imported when first used (the extension is
+    optional, and PyTensor must import without it)."""
+
+    def __init__(self, module: str):
+        self._module = module
 
     def __getattr__(self, name: str) -> Any:
-        from pytensor_llvm import ir as module
-
-        value = getattr(module, name)
+        value = getattr(importlib.import_module(self._module), name)
         setattr(self, name, value)
         return value
 
 
 if TYPE_CHECKING:
-    from pytensor_llvm import ir
+    from pytensor_llvm import ir, runtime
 else:
     #: the IR builder's module: `ir.i64`, `ir.Module(...)`, `ir.Libm.Erf`
-    ir = _IR()
+    ir = _Lazy("pytensor_llvm.ir")
+    #: the runtime's module, which also describes the kernel ABI as the runtime lays it
+    #: out: the size of its array (`runtime.PTARRAY_SIZE`), the offsets of the array's
+    #: fields (`runtime.PTARRAY_OFFSETS`, see `ptarray_field`) and the bits of its
+    #: flags (`runtime.PT_OWNED`, ...)
+    runtime = _Lazy("pytensor_llvm.runtime")
 
 
 def dtype_code(t: ScalarType) -> int:
@@ -106,26 +113,21 @@ def _tensor_ir_type(ndim: int, n_lengths: int, n_strides: int) -> ir.Type:
     )
 
 
-class PtArray:
-    """Fields of the kernel ABI array (`ptarray_type`)."""
+def ptarray_field(b: ir.Builder, pointer: ir.Value, name: str) -> ir.Value:
+    """A pointer to the field `name` of the kernel ABI array at `pointer`.
 
-    DATA, SHAPE, STRIDES, OWNER, NDIM, DTYPE = range(6)
-
-
-#: The kernel ABI array: `{data, shape*, strides*, owner, i32 ndim, i32 dtype}` (40
-#: bytes). The caller of a kernel sets `ndim` and `dtype` (`dtype_code`) of every
-#: argument; kernels don't write them.
-def ptarray_type() -> ir.Type:
-    return ir.Type.struct_([ir.ptr, ir.ptr, ir.ptr, ir.ptr, ir.i32, ir.i32])
+    The array is `PtArray` of the runtime's `abi.rs`, and its layout is the runtime's
+    (`runtime.PTARRAY_OFFSETS`), so nothing here repeats it. Its fields: `data`,
+    `shape` and `strides` (pointers), `owner`, and the i32s `ndim`, `dtype` (the
+    caller sets both for every argument: `dtype_code`) and `flags`. For example,
+    `b.load(ir.i32, ptarray_field(b, p, "ndim"))` reads the number of axes."""
+    return b.gep_bytes(pointer, runtime.PTARRAY_OFFSETS[name])
 
 
 #: The arguments of a kernel: `(PtCtx* ctx, PtArray* args, i32 n_inputs, i32 n_outputs,
 #: const void* config)`.
 def kernel_params() -> list[ir.Type]:
     return [ir.ptr, ir.ptr, ir.i32, ir.i32, ir.ptr]
-
-
-PTARRAY_SIZE = 40
 
 
 __all__ = [

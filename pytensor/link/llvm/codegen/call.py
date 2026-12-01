@@ -23,12 +23,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 
 from pytensor.link.llvm.codegen.types import (
-    PTARRAY_SIZE,
-    PtArray,
     dtype_code,
     ir,
     memory_type,
-    ptarray_type,
+    ptarray_field,
+    runtime,
 )
 from pytensor.scalar.basic import ScalarType
 
@@ -202,12 +201,12 @@ def call_kernel(
     with `inputs` ((Array, scalar value or None for absent ones, `ScalarType`) pairs) and
     `outputs` (`ProvidedDestination`, `SlotDestination`, `ScalarDestination`, or None).
     A ScalarType output is a 0-d array the kernel allocates (as numba kernels do): its
-    value is loaded into the destination, and the array given up.
+    value is loaded into the destination, and the array freed.
 
-    Allocated and view outputs land in their output slots, owner included, also when the
-    call fails (the caller releases them); a failure returns its code (the kernel set
-    the message). The kernel's scratch is released after the call."""
-    from pytensor.link.llvm.codegen.array import Array, Slot
+    Allocated and view outputs land in their output slots, owner and flags included,
+    also when the call fails (the caller frees them); a failure returns its code (the
+    kernel set the message). The kernel's scratch is released after the call."""
+    from pytensor.link.llvm.codegen.array import Array, Slot, release
     from pytensor.link.llvm.codegen.destination import (
         ProvidedDestination,
         ScalarDestination,
@@ -216,7 +215,6 @@ def call_kernel(
     from pytensor.link.llvm.codegen.num import load, store
 
     b = cg.b
-    ptarray = ptarray_type()
     i64 = ir.i64
     args_of: list[_Argument] = []
     n_inputs = 0
@@ -300,23 +298,28 @@ def call_kernel(
                 f"{kernel.description}: a {type(destination).__name__} output"
             )
 
-    args = b.alloca(ir.Type.array(ptarray, max(len(args_of), 1)))
+    # (as i64s: the arrays hold pointers, so they are 8-byte aligned)
+    size = runtime.PTARRAY_SIZE
+    args = b.alloca(ir.Type.array(i64, size // 8 * max(len(args_of), 1)))
     ptrs: list[ir.Value] = []
     for k, argument in enumerate(args_of):
         data, shape, strides, nd, scalar_type, *_ = argument
-        p = b.gep_bytes(args, k * PTARRAY_SIZE)
-        b.store(data, b.field_ptr(ptarray, p, PtArray.DATA))
-        b.store(shape, b.field_ptr(ptarray, p, PtArray.SHAPE))
-        b.store(strides, b.field_ptr(ptarray, p, PtArray.STRIDES))
+        p = b.gep_bytes(args, k * size)
+        b.store(data, ptarray_field(b, p, "data"))
+        b.store(shape, ptarray_field(b, p, "shape"))
+        b.store(strides, ptarray_field(b, p, "strides"))
+        b.store(b.null(), ptarray_field(b, p, "owner"))
+        b.store(b.i32(nd), ptarray_field(b, p, "ndim"))
+        b.store(b.i32(dtype_code(scalar_type)), ptarray_field(b, p, "dtype"))
         # an output the kernel allocates gets the kind of memory its slot asks for
-        # (the slot's release handle: `rt_alloc_result`); inputs have no owner
+        # (`rt_alloc_result`); inputs pass no flags
         slot_destination = argument.slot_destination
-        owner = (
-            b.null() if slot_destination is None else slot_destination.slot.handle(b)
+        flags = (
+            b.i32(0)
+            if slot_destination is None
+            else b.and_(slot_destination.slot.flags(b), runtime.PT_WANT_SCRATCH)
         )
-        b.store(owner, b.field_ptr(ptarray, p, PtArray.OWNER))
-        b.store(b.i32(nd), b.field_ptr(ptarray, p, PtArray.NDIM))
-        b.store(b.i32(dtype_code(scalar_type)), b.field_ptr(ptarray, p, PtArray.DTYPE))
+        b.store(flags, ptarray_field(b, p, "flags"))
         ptrs.append(p)
 
     index = cg.links.link_kernel(kernel)
@@ -330,35 +333,29 @@ def call_kernel(
     assert rc is not None  # (it returns an i32)
     b.rt_scratch_release(cg.ctx, mark)
 
-    scalars = []  # (destination, data, owner) of the ScalarType outputs
+    # (destination, data, owner, flags) of the ScalarType outputs
+    scalars = []
     for p, argument in zip(ptrs, args_of, strict=True):
+        data = b.load(ir.ptr, ptarray_field(b, p, "data"))
+        owner = b.load(ir.ptr, ptarray_field(b, p, "owner"))
+        flags = b.load(ir.i32, ptarray_field(b, p, "flags"))
         if argument.scalar_destination is not None:
-            scalars.append(
-                (
-                    argument.scalar_destination,
-                    b.load(ir.ptr, b.field_ptr(ptarray, p, PtArray.DATA)),
-                    b.load(ir.ptr, b.field_ptr(ptarray, p, PtArray.OWNER)),
-                )
-            )
+            scalars.append((argument.scalar_destination, data, owner, flags))
         destination = argument.slot_destination
         if destination is None:
             continue
-        b.store(
-            b.load(ir.ptr, b.field_ptr(ptarray, p, PtArray.DATA)),
-            destination.slot.field(b, Slot.DATA),
-        )
-        b.store(
-            b.load(ir.ptr, b.field_ptr(ptarray, p, PtArray.OWNER)),
-            destination.slot.field(b, Slot.RELEASE),
-        )
+        slot = destination.slot
+        b.store(data, slot.field(b, Slot.DATA))
+        b.store(owner, slot.field(b, Slot.OWNER))
+        b.store(flags, slot.field(b, Slot.FLAGS))
         destination.done = True
     with b.if_(b.ne(rc, 0)):
-        for _, _, owner in scalars:
-            b.rt_release(cg.ctx, owner)
+        for _, data, owner, flags in scalars:
+            release(b, cg.ctx, data, owner, flags)
         b.ret(rc)
-    for destination, data, owner in scalars:
+    for destination, data, owner, flags in scalars:
         destination.set(load(b, destination.scalar_type, data))
-        b.rt_release(cg.ctx, owner)
+        release(b, cg.ctx, data, owner, flags)
 
 
 def call_node_kernel(

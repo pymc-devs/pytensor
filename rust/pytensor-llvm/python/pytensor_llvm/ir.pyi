@@ -384,15 +384,19 @@ class Builder:
         """
     def rt_decref(self, ctx: Value, buffer: Value) -> None:
         """Give up a buffer reference (`buffer`: a PtBuffer pointer, may be null)."""
-    def rt_alloc_result(self, ctx: Value, nbytes: Operand, handle: Value) -> Value:
-        """The memory of a result of `nbytes` (i64), 64-byte aligned, of the kind the
-        release handle at `handle` asks for (`TEMPORARY`: scratch memory; else a new
-        buffer). Writes what releases it to `handle` and returns the data pointer (null
-        on failure, with the error set).
+    def rt_alloc_result(
+        self, ctx: Value, nbytes: Operand, flags: Value, owner: Value
+    ) -> Value:
+        """The memory of an output of `nbytes` (i64), 64-byte aligned, of the kind the
+        output's flags at `flags` (an i32) ask for: scratch memory for
+        `PT_WANT_SCRATCH`, else a new buffer, whose reference goes to `owner`. The
+        flags then say which (`PT_SCRATCH` or `PT_OWNED`). Returns the data pointer
+        (null on failure, with the error set).
         """
-    def rt_release(self, ctx: Value, handle: Value) -> None:
-        """Give up what the release handle `handle` holds (null: nothing; a buffer
-        reference; scratch memory)."""
+    def rt_release(self, ctx: Value, data: Value, owner: Value, flags: Value) -> None:
+        """Free what an output holds, by its `data`, `owner` and `flags` (an i32): the
+        reference to `owner` for `PT_OWNED`, the scratch memory at `data` for
+        `PT_SCRATCH`."""
     def rt_error_context(self, ctx: Value, context: str) -> None:
         """Prefix the error reported on `ctx` with `context` ("context: message")."""
     def rt_clock_ns(self) -> Value:

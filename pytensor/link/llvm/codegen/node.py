@@ -410,6 +410,7 @@ def _destinations(
                     output,
                     aliased_inputs=output.aliased_inputs,
                     alias_scopes=(f"o{j}", scopes.others(f"o{j}")),
+                    always_view=output.passing is Passing.VIEW,
                 )
             )
     return destinations

@@ -992,6 +992,7 @@ mod tests {
                 owner: std::ptr::null_mut(),
                 ndim: 1,
                 dtype: DType::Float64.code(),
+                flags: 0,
             };
             let input = values.as_mut_ptr() as *mut u8;
             let mut args = [
@@ -1070,6 +1071,7 @@ mod tests {
                 owner: std::ptr::null_mut(),
                 ndim: 1,
                 dtype: DType::Float64.code(),
+                flags: 0,
             };
             let provided = match mode {
                 OutputMode::Provided => self.result.as_mut_ptr(),

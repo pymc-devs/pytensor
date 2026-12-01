@@ -27,7 +27,7 @@ import numpy as np
 
 import pytensor.scalar as ps
 from pytensor.graph.basic import Apply
-from pytensor.link.llvm.codegen.array import Array, c_strides, size
+from pytensor.link.llvm.codegen.array import Array, size
 from pytensor.link.llvm.codegen.num import cast, load, store
 from pytensor.link.llvm.codegen.types import ir
 from pytensor.link.llvm.dispatch.blockwise import (
@@ -40,7 +40,6 @@ from pytensor.link.llvm.dispatch.blockwise import (
     unwrapped,
     wrapped_positions,
 )
-from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.registry import llvm_emit, llvm_supports, supported_types
 from pytensor.link.llvm.types import is_absent
 
@@ -283,7 +282,6 @@ def emit_random(op, node, cg, inputs, outputs, spec: Sampler):
     b = cg.b
     size_var, params_vars = node.inputs[1], node.inputs[2:]
     size_arr, params = inputs[1], inputs[2:]
-    nd = node.outputs[1].type.ndim
     shape, _ = draw_batch(
         cg, node, None if is_absent(size_var.type) else size_arr, params
     )
@@ -306,9 +304,7 @@ def emit_random(op, node, cg, inputs, outputs, spec: Sampler):
             cg.ctx,
             [buf, n],
         )
-        base = Array(
-            ps.float64, buf, list(shape), c_strides(b, ps.float64, shape), Layout.c(nd)
-        )
+        base = Array.packed(b, ps.float64, buf, shape)
         arrays.append(base)
 
     def body(ptrs):

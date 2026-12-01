@@ -1948,11 +1948,17 @@ impl Cx<'_> {
         Ok(self.call_raw(fnty, f, &mut raw, &Ty::Ptr).unwrap())
     }
 
-    fn rt_alloc_result(&self, ctx: Value, nbytes: Operand, handle: Value) -> PyResult<Value> {
+    fn rt_alloc_result(
+        &self,
+        ctx: Value,
+        nbytes: Operand,
+        flags: Value,
+        owner: Value,
+    ) -> PyResult<Value> {
         self.open()?;
         let nbytes = self.i64_of("rt_alloc_result nbytes", nbytes)?;
-        if ctx.ty != Ty::Ptr || nbytes.ty != Ty::Int(64) || handle.ty != Ty::Ptr {
-            return err("rt_alloc_result(ctx: ptr, nbytes: i64, handle: ptr)");
+        if ctx.ty != Ty::Ptr || nbytes.ty != Ty::Int(64) || flags.ty != Ty::Ptr || owner.ty != Ty::Ptr {
+            return err("rt_alloc_result(ctx: ptr, nbytes: i64, flags: ptr, owner: ptr)");
         }
         // SAFETY: an integer constant of this module's context.
         let align = self.mk(
@@ -1961,7 +1967,7 @@ impl Cx<'_> {
         );
         let (f, fnty) = self.declare(
             "ptl_rt_alloc_result",
-            &[Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Ptr],
+            &[Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Ptr, Ty::Ptr],
             &Ty::Ptr,
             false,
         );
@@ -1978,18 +1984,24 @@ impl Cx<'_> {
             self.v(&ctx)?,
             self.v(&nbytes)?,
             self.v(&align)?,
-            self.v(&handle)?,
+            self.v(&flags)?,
+            self.v(&owner)?,
         ];
         Ok(self.call_raw(fnty, f, &mut raw, &Ty::Ptr).unwrap())
     }
 
-    fn rt_release(&self, ctx: Value, handle: Value) -> PyResult<()> {
+    fn rt_release(&self, ctx: Value, data: Value, owner: Value, flags: Value) -> PyResult<()> {
         self.open()?;
-        if ctx.ty != Ty::Ptr || handle.ty != Ty::Ptr {
-            return err("rt_release(ctx: ptr, handle: ptr)");
+        if ctx.ty != Ty::Ptr || data.ty != Ty::Ptr || owner.ty != Ty::Ptr || flags.ty != Ty::Int(32) {
+            return err("rt_release(ctx: ptr, data: ptr, owner: ptr, flags: i32)");
         }
-        let (f, fnty) = self.declare("ptl_rt_release", &[Ty::Ptr, Ty::Ptr], &Ty::Void, false);
-        let mut raw = [self.v(&ctx)?, self.v(&handle)?];
+        let (f, fnty) = self.declare(
+            "ptl_rt_release",
+            &[Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Int(32)],
+            &Ty::Void,
+            false,
+        );
+        let mut raw = [self.v(&ctx)?, self.v(&data)?, self.v(&owner)?, self.v(&flags)?];
         self.call_raw(fnty, f, &mut raw, &Ty::Void);
         Ok(())
     }
@@ -2628,24 +2640,34 @@ impl Builder {
         self.with(py, |cx| cx.rt_alloc(ctx, nbytes, owner_slot))
     }
 
-    /// The memory of a result of `nbytes` (i64), 64-byte aligned, of the kind the
-    /// release handle at `handle` asks for (`TEMPORARY`: scratch memory; else a new
-    /// buffer). Writes what releases it to `handle` and returns the data pointer (null
-    /// on failure, with the error set).
+    /// The memory of an output of `nbytes` (i64), 64-byte aligned, of the kind the
+    /// output's flags at `flags` (an i32) ask for: scratch memory for
+    /// `PT_WANT_SCRATCH`, else a new buffer, whose reference goes to `owner`. The flags
+    /// then say which (`crate::abi`). Returns the data pointer (null on failure, with
+    /// the error set).
     fn rt_alloc_result(
         &self,
         py: Python<'_>,
         ctx: Value,
         nbytes: Operand,
-        handle: Value,
+        flags: Value,
+        owner: Value,
     ) -> PyResult<Value> {
-        self.with(py, |cx| cx.rt_alloc_result(ctx, nbytes, handle))
+        self.with(py, |cx| cx.rt_alloc_result(ctx, nbytes, flags, owner))
     }
 
-    /// Give up what the release handle `handle` holds (null: nothing; a buffer
-    /// reference; scratch memory).
-    fn rt_release(&self, py: Python<'_>, ctx: Value, handle: Value) -> PyResult<()> {
-        self.with(py, |cx| cx.rt_release(ctx, handle))
+    /// Free what an output holds, by its `data`, `owner` and `flags` (an i32): the
+    /// reference to `owner` for `PT_OWNED`, the scratch memory at `data` for
+    /// `PT_SCRATCH`.
+    fn rt_release(
+        &self,
+        py: Python<'_>,
+        ctx: Value,
+        data: Value,
+        owner: Value,
+        flags: Value,
+    ) -> PyResult<()> {
+        self.with(py, |cx| cx.rt_release(ctx, data, owner, flags))
     }
 
     /// Scratch memory: `nbytes` (i64), 64-byte aligned, valid until `rt_scratch_free`

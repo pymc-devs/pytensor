@@ -63,10 +63,16 @@ typedef struct {
     char *data;
     int64_t *shape;
     int64_t *strides;
-    PtBuffer *owner; /* NULL for memory owned by the caller */
+    PtBuffer *owner; /* the buffer data is in, or NULL */
     int32_t ndim;
     int32_t dtype; /* a dtype code (PT_FLOAT64, ...) */
+    int32_t flags; /* 0 when passed; PT_OWNED: the caller holds a reference to owner */
 } PtArray;
+
+/* PtArray.flags. The C API only sets PT_OWNED; the others are for kernels. */
+#define PT_WANT_SCRATCH 1 /* in: the caller asks for scratch memory for an output */
+#define PT_OWNED 2        /* out: the caller holds one reference to owner */
+#define PT_SCRATCH 4      /* out: data is scratch memory the caller frees */
 
 typedef struct {
     int32_t dtype;
@@ -110,8 +116,9 @@ typedef struct {
      *     C-contiguous), otherwise via one copy. owner is left untouched. Provided
      *     outputs must not overlap any input or each other (checked).
      *   - runtime-allocated (data == NULL): shape and strides must point to caller
-     *     arrays of length ndim; the runtime fills them, sets data, and sets owner to a
-     *     new reference the caller releases with buffer_decref.
+     *     arrays of length ndim; the runtime fills them, sets data, sets owner to a
+     *     new reference the caller releases with buffer_decref, and sets flags to
+     *     PT_OWNED.
      */
     int32_t (*call)(PtSession *s, const PtArray *inputs, PtArray *outputs);
 

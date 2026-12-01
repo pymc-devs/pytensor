@@ -37,6 +37,11 @@ class Passing(enum.Enum):
     #: The function fills an output slot: with memory it allocated (handing over one
     #: reference), or with a view of an input the output may alias.
     CALLEE_SLOT = "callee slot"
+    #: The function fills an output slot with a view of the one input the output
+    #: aliases, always: the slot never holds memory to free, and the caller knows
+    #: while generating code that the result is in that input's memory. Emitters
+    #: declare such outputs (`registry.llvm_views`).
+    VIEW = "view"
 
 
 @dataclass(frozen=True)
@@ -237,13 +242,15 @@ def node_outputs(
       so that the layout is the same whether it is overwritten or not (an op whose
       emitter writes in place declares `overwritten_layout`).
     * It is passed in a slot if it may alias an input or its size is only known at run
-      time; else in a buffer the caller provides.
+      time; else in a buffer the caller provides. An output the emitter declares to be
+      always a view of an input (`registry.node_views`) is passed as a `VIEW`.
 
     `input_layouts`: the layout of each input (None where unknown)."""
-    from pytensor.link.llvm.registry import node_layouts
+    from pytensor.link.llvm.registry import node_layouts, node_views
 
     input_layouts = known_layouts(node, input_layouts)
     declared = node_layouts(node, input_layouts, ctx)
+    sure_views = node_views(node)
     outputs: list[Output] = []
     for position, (var, layout) in enumerate(zip(node.outputs, declared, strict=True)):
         representation = repr_of(var.type)
@@ -253,6 +260,15 @@ def node_outputs(
         viewed = view_inputs(node, position)
         if layout is None:
             raise ValueError(f"{node.op}: no layout for output {position}")
+        sure = sure_views[position]
+        if sure is not None:
+            if sure not in viewed:
+                raise ValueError(
+                    f"{node.op}: output {position} is declared always a view of input "
+                    f"{sure}, which its view_map doesn't list"
+                )
+            outputs.append(Output(repr_of(var.type, layout), Passing.VIEW, (sure,)))
+            continue
         shape, itemsize = var.type.shape, var.type.numpy_dtype.itemsize
         aliased = viewed + tuple(
             k
@@ -273,11 +289,10 @@ def node_outputs(
                     f"has its declared layout {layout.describe(shape)}"
                 )
             layout = allocated
-        # view_map redesign: every output that may alias an input goes through a slot,
-        # since the caller can't know whether it gets a view or new memory. A sure view
-        # needs no slot (the caller could even compute it itself), and a static output
-        # written in place surely into a destroyed input could be passed that input's
-        # memory as a caller buffer. Static graphs would then have no slots at all.
+        # An output that may alias an input goes through a slot, since the caller
+        # can't know whether it gets a view or new memory. A static output written in
+        # place surely into a destroyed input could be passed that input's memory as a
+        # caller buffer instead.
         if aliased or not representation.static:
             passing = Passing.CALLEE_SLOT
         else:

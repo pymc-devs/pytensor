@@ -9,11 +9,42 @@ as its graph: its graph is how it is implemented, by its own emitter, or else th
 fallback emitter, which calls an existing implementation (dispatch/fallback.py).
 """
 
-from pytensor.compile.builders import OpFromGraph
+from pytensor.compile.builders import FinalizedOpFromGraph, OpFromGraph
 from pytensor.link.llvm.codegen.array import Array
 from pytensor.link.llvm.layout import Layout, new_memory_layout
 from pytensor.link.llvm.planning.signature import known_layouts
-from pytensor.link.llvm.registry import default_layouts, llvm_emit, llvm_layout
+from pytensor.link.llvm.registry import (
+    default_layouts,
+    llvm_emit,
+    llvm_layout,
+    llvm_views,
+    node_views,
+)
+
+
+@llvm_views.register(OpFromGraph)
+def _(op, node) -> list[int | None]:
+    """An output is always a view of input k if the inner graph makes it from its input
+    k through outputs that are always views (`node_views` of the inner nodes), and the
+    op's `view_map` lists it. For example, a unit whose output is a row of its input
+    (`Subtensor`) or a piece of it (`Split`). Anything else may be new memory."""
+    fgraph = op.fgraph
+    source = {var: k for k, var in enumerate(fgraph.inputs)}
+    for inner in fgraph.toposort():
+        for var, viewed in zip(inner.outputs, node_views(inner), strict=True):
+            if viewed is not None and inner.inputs[viewed] in source:
+                source[var] = source[inner.inputs[viewed]]
+    views: list[int | None] = []
+    for position, var in enumerate(fgraph.outputs):
+        k = source.get(var)
+        views.append(k if k in op.view_map.get(position, ()) else None)
+    return views
+
+
+@llvm_views.register(FinalizedOpFromGraph)
+def _(op, node) -> list[int | None]:
+    # Its graph is how it is implemented, not what runs (dispatch/fallback.py).
+    return [None] * len(node.outputs)
 
 
 @llvm_layout.register(OpFromGraph)

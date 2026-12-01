@@ -54,6 +54,27 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         offsets.set_item(name, offset)?;
     }
     m.add("RUNTIME_OFFSETS", offsets)?;
+    // The kernel ABI's array, for code that builds or reads one (generated code, the
+    // numba wrapper): its size, the byte offset of each field, and the bits of `flags`.
+    use crate::abi::{PT_OWNED, PT_SCRATCH, PT_WANT_SCRATCH, PtArray};
+    use std::mem::offset_of;
+    let fields = pyo3::types::PyDict::new(m.py());
+    for (name, offset) in [
+        ("data", offset_of!(PtArray, data)),
+        ("shape", offset_of!(PtArray, shape)),
+        ("strides", offset_of!(PtArray, strides)),
+        ("owner", offset_of!(PtArray, owner)),
+        ("ndim", offset_of!(PtArray, ndim)),
+        ("dtype", offset_of!(PtArray, dtype)),
+        ("flags", offset_of!(PtArray, flags)),
+    ] {
+        fields.set_item(name, offset)?;
+    }
+    m.add("PTARRAY_OFFSETS", fields)?;
+    m.add("PTARRAY_SIZE", size_of::<PtArray>())?;
+    m.add("PT_WANT_SCRATCH", PT_WANT_SCRATCH)?;
+    m.add("PT_OWNED", PT_OWNED)?;
+    m.add("PT_SCRATCH", PT_SCRATCH)?;
     m.add_class::<OutputMode>()?;
     m.add_class::<RustKernel>()?;
     m.add_class::<Dot>()?;

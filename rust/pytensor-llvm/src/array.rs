@@ -19,7 +19,7 @@
 //! hold anything, also nothing yet (a fresh output): kernels write before they read.
 
 use crate::abi::{
-    MAX_NDIM, OwnedBuf, PtArray, PtBuffer, bad_size, c_strides, checked_nbytes, is_c_contiguous,
+    MAX_NDIM, OwnedBuf, PT_OWNED, PtArray, PtBuffer, bad_size, c_strides, checked_nbytes, is_c_contiguous,
     validate_array,
 };
 use crate::dtype::DType;
@@ -226,6 +226,7 @@ impl<'a> PtArrayRef<'a> {
             owner: std::ptr::null_mut(),
             ndim: self.shape.len() as i32,
             dtype: self.dtype.code(),
+            flags: 0,
         }
     }
 
@@ -392,6 +393,7 @@ impl<'a> PtArrayMut<'a> {
             owner: std::ptr::null_mut(),
             ndim: self.shape.len() as i32,
             dtype: self.dtype.code(),
+            flags: 0,
         }
     }
 
@@ -695,10 +697,10 @@ impl<'a> OutSlot<'a> {
         }
         let itemsize = self.dtype.itemsize();
         let n = checked_nbytes(shape, itemsize).ok_or_else(|| bad_size("output", shape))?;
-        // (memory of the kind the caller asked for in the owner field: `alloc_result`)
-        let mut handle = self.raw.owner as *mut u8;
+        // (memory of the kind the caller asked for in the flags: `alloc_result`)
+        let (mut flags, mut owner) = (self.raw.flags, std::ptr::null_mut());
         let data = ctx
-            .alloc_result(n, &mut handle)
+            .alloc_result(n, &mut flags, &mut owner)
             .ok_or_else(|| format!("could not allocate {n} bytes"))?;
         let (out_shape, out_strides) = self.storage();
         out_shape.copy_from_slice(shape);
@@ -709,7 +711,8 @@ impl<'a> OutSlot<'a> {
         }
         let dtype = self.dtype;
         self.raw.data = data;
-        self.raw.owner = handle as *mut PtBuffer;
+        self.raw.owner = owner;
+        self.raw.flags = flags;
         let (shape, strides) = self.into_storage();
         // SAFETY: new memory of this shape, packed in `order` (each axis's stride is
         // the size of the axes inside it), 64-byte aligned. What releases it is in the
@@ -735,6 +738,7 @@ impl<'a> OutSlot<'a> {
         let data = input.as_ptr() as *mut u8;
         self.raw.data = data;
         self.raw.owner = input.owner;
+        self.raw.flags = 0;
         let dtype = self.dtype;
         let (shape, strides) = self.into_storage();
         // SAFETY: the input's array, ours to write (the function's contract), with
@@ -752,6 +756,7 @@ impl<'a> OutSlot<'a> {
         strides.copy_from_slice(&array.strides);
         self.raw.data = array.data;
         self.raw.owner = array.buf.into_raw();
+        self.raw.flags = PT_OWNED;
         Ok(())
     }
 }
@@ -951,6 +956,7 @@ mod tests {
             owner: std::ptr::null_mut(),
             ndim: shape.len() as i32,
             dtype: DType::Float64.code(),
+            flags: 0,
         }
     }
 
@@ -1022,6 +1028,7 @@ mod tests {
             owner: std::ptr::null_mut(),
             ndim: 2,
             dtype: DType::Float32.code(),
+            flags: 0,
         };
         fn slot(header: &mut PtArray) -> OutSlot<'_> {
             // SAFETY: the header of this test: shape and strides storage of two axes,
@@ -1047,7 +1054,7 @@ mod tests {
             (array.shape(), array.strides()),
             (&[2i64, 3][..], &[12i64, 4][..])
         );
-        assert!(!header.owner.is_null());
+        assert!(!header.owner.is_null() && header.flags == PT_OWNED);
         // now the memory is there: the slot can't be produced again
         assert!(
             slot(&mut header)

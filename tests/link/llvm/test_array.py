@@ -9,7 +9,7 @@ import pytest
 ir = pytest.importorskip("pytensor_llvm.ir")
 
 import pytensor.scalar as ps  # noqa: E402
-from pytensor.link.llvm.codegen.array import Array, unknown_layout  # noqa: E402
+from pytensor.link.llvm.codegen.array import Array  # noqa: E402
 from pytensor.link.llvm.codegen.num import Num  # noqa: E402
 from pytensor.link.llvm.layout import DYNAMIC, PACKED, Layout  # noqa: E402
 
@@ -30,7 +30,7 @@ def run(build, *arrays):
                 p,
                 shape,
                 strides,
-                unknown_layout(shape),
+                Layout.unknown(list(a.shape)),
             )
         )
     b.ret(build(b, *wrapped))
@@ -101,7 +101,7 @@ def test_at_keeps_what_the_layout_says():
     assert c.at(b, i).layout.is_c((4,))  # a row of a C-contiguous matrix is contiguous
     column = c.at(b, i, axis=1)  # a column is strided
     assert str(column.layout) == "[32]" and column.strides[0].const_int == 32
-    unknown = Array(ps.float64, p, [n, n], [n, n], unknown_layout([n, n]))
+    unknown = Array(ps.float64, p, [n, n], [n, n], Layout.unknown([None, None]))
     assert unknown.at(b, 0).layout == Layout.make((None,), (0,), (DYNAMIC,))
     fortran = Array(
         ps.float64,
@@ -145,7 +145,7 @@ def test_mistakes_raise():
     f = m.function("f", [ir.ptr, ir.i64], ir.f64)
     b = f.builder()
     p, n = f.params
-    a = Array(ps.float64, p, [n, n], [n, n], unknown_layout([n, n]))
+    a = Array(ps.float64, p, [n, n], [n, n], Layout.unknown([None, None]))
     with pytest.raises(ValueError, match="1 indices for an array with 2 axes"):
         a.load(b, 0)
     with pytest.raises(TypeError, match="convert with astype"):

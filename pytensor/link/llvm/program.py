@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from pytensor.graph.basic import Constant
+from pytensor.link.llvm.codegen.context import STACK_TEMPORARY_BYTES
 from pytensor.link.llvm.codegen.errors import ExceptionTable
 from pytensor.link.llvm.codegen.graph import (
     PROFILE_CALLS,
@@ -41,7 +42,7 @@ from pytensor.link.llvm.codegen.kernel_module import (
     link,
 )
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.memory import Frame, plan_memory
+from pytensor.link.llvm.planning.memory import Frame, fixed_bytes, plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, ValueId
 from pytensor.link.llvm.planning.planner import Planner
 from pytensor.link.llvm.planning.signature import Output, Passing
@@ -396,6 +397,8 @@ class Program:
 
     def set_profiling(self, on: bool):
         """Turn per-step timing on or off (two clock reads per step)."""
+        # TODO: Should profiling be disabled in codegen if not required?
+        # TODO: Maybe a sampling profiler would be better anyway?
         self.profile_cells[PROFILE_ON] = int(on)
 
     def reset_profile(self):
@@ -442,6 +445,22 @@ def _dump(
     for step in steps:
         for k, output in zip(step.outputs, step.signature.outputs, strict=True):
             produced[k] = (step, output)
+    # The values whose memory is a function output, as `GraphFunction.emit_call`
+    # decides: written into the memory the caller provides (C-contiguous) if that has
+    # the layout the step needs, or allocated straight into the output's slot if it is
+    # new memory. A value that is several outputs is in the first one's.
+    direct: dict[ValueId, int] = {}  # value id -> the output its memory is
+    for position, (k, mode) in enumerate(zip(out_ids, modes, strict=True)):
+        if k not in produced or k in direct:
+            continue
+        output = produced[k][1]
+        if output.passing is Passing.CALLER_BUFFER:
+            tensor = output.tensor
+            itemsize = np.dtype(tensor.scalar_type.dtype).itemsize
+            if Layout.c(tensor.ndim).implies(tensor.layout, tensor.shape, itemsize):
+                direct[k] = position
+        elif output.passing is Passing.CALLEE_SLOT and not output.aliased_inputs:
+            direct[k] = position
 
     def ty(k):
         shape = ", ".join("?" if n is None else str(n) for n in types[k].shape)
@@ -468,12 +487,22 @@ def _dump(
             if place is not None:
                 frame, offset = place
                 where = f"{frame.value} +{offset}"
-            elif output.passing is Passing.CALLER_BUFFER and k in out_ids:
-                where = f"output {out_ids.index(k)}"
+            elif k in direct:
+                where = f"output {direct[k]}"
+            elif output.passing is Passing.VIEW:
+                where = "view"
             elif output.passing is Passing.CALLER_BUFFER:
-                where = "temporary"
+                # a temporary of its own (`Codegen.temporary`), like a frame: on the
+                # stack if small
+                nbytes = fixed_bytes(output)
+                small = nbytes is not None and nbytes <= STACK_TEMPORARY_BYTES
+                where = "stack" if small else "scratch"
+            elif output.aliased_inputs:
+                # a slot of our own that may get a view: scratch if it is new memory
+                where = "scratch/view"
             else:
-                where = "allocated"
+                # new memory a step allocates into a slot of our own
+                where = "scratch"
             if output.aliased_inputs:
                 may_view = ", ".join(
                     f"%{ids[step.arguments[a]]}"

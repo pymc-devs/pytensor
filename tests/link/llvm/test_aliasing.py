@@ -8,15 +8,17 @@ import pytest
 
 import pytensor
 import pytensor.tensor as pt
+from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.mode import get_mode
 from pytensor.graph.basic import Apply
+from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.op import Op
 
 
 ir = pytest.importorskip("pytensor_llvm.ir")
 
 import pytensor.scalar as ps  # noqa: E402
-from pytensor.link.llvm.codegen.array import Array, unknown_layout  # noqa: E402
+from pytensor.link.llvm.codegen.array import Array  # noqa: E402
 from pytensor.link.llvm.codegen.num import load  # noqa: E402
 from pytensor.link.llvm.layout import Layout  # noqa: E402
 from pytensor.link.llvm.planning.memory import (  # noqa: E402
@@ -31,13 +33,13 @@ from pytensor.link.llvm.planning.signature import (  # noqa: E402
     Signature,
     node_outputs,
 )
-from pytensor.link.llvm.program import Options, Stats  # noqa: E402
+from pytensor.link.llvm.program import Options, Stats, compile_program  # noqa: E402
 from pytensor.link.llvm.registry import llvm_emit, llvm_layout  # noqa: E402
 from pytensor.link.llvm.types import TensorRepr  # noqa: E402
 
 
 STRICT = get_mode("LLVM").clone(link_kwargs={"numba_fallback": False})
-P, R = Passing.CALLER_BUFFER, Passing.CALLEE_SLOT
+P, R, V = Passing.CALLER_BUFFER, Passing.CALLEE_SLOT, Passing.VIEW
 S = Frame.STACK
 
 
@@ -63,10 +65,31 @@ def test_how_an_output_comes_to_be_follows_from_the_op_and_the_type():
     assert o.passing is R and o.aliased_inputs == ()  # new memory: the node allocates
     (o,) = node_outputs(x.T.owner, [Layout.c(2)], ctx=layout_ctx())
     assert (
-        o.passing is R and o.aliased_inputs == (0,) and str(o.layout) == "[P0, P1]"
-    )  # a view
+        o.passing is V and o.aliased_inputs == (0,) and str(o.layout) == "[P0, P1]"
+    )  # always a view (`llvm_views`)
     (o,) = node_outputs(static.T.owner, ctx=layout_ctx())
-    assert o.passing is R and o.aliased_inputs == (0,)  # ... also with a static shape
+    assert o.passing is V and o.aliased_inputs == (0,)  # ... also with a static shape
+    (o,) = node_outputs(x.reshape((-1,)).owner, [None, None], ctx=layout_ctx())
+    assert o.passing is R and o.aliased_inputs == (0,)  # a view or a copy
+
+
+def test_a_unit_output_made_by_views_of_an_input_is_a_view():
+    x = pt.vector("x")
+    unit = OpFromGraph([x], [x[1:][::-1], pt.exp(x)], view_map={0: [0]})
+    view, new = unit(x)
+    o = node_outputs(view.owner, [Layout.c(1)], ctx=layout_ctx())
+    assert [out.passing for out in o] == [V, R]
+    assert o[0].aliased_inputs == (0,)
+    # The graph is compiled as it is. `pytensor.function` would put a copy of the view
+    # into the unit's graph, which the units rewrite doesn't.
+    program, fn, _ = compile_program(
+        FunctionGraph([x], [view * 2, new], clone=False), Options(numba_fallback=False)
+    )
+    assert re.search(r"%1 .+ view +\S+ +%0$", program.dump(), re.M)
+    v = np.arange(5.0)
+    r = fn(v)
+    np.testing.assert_allclose(r[0], v[1:][::-1] * 2)
+    np.testing.assert_allclose(r[1], np.exp(v))
 
 
 # ------------------------------------------------------------------ memory planning
@@ -108,6 +131,19 @@ def test_a_value_lives_as_long_as_what_may_alias_it():
     assert created(memory, 1).free_after == 4
     # so 4 can't take 1's place
     assert memory.place_in_frame(1) != memory.place_in_frame(4)
+
+
+def test_a_sure_view_has_no_buffer_of_its_own():
+    steps = [
+        step([0], [1], [P]),
+        step([1], [2], [V], [(0,)]),  # 2 is always a view of 1
+        step([0], [3], [P]),
+        step([2, 3], [4], [P]),
+    ]
+    memory = plan_memory(steps, [0], [4], ())
+    assert 2 not in memory.created_for
+    assert memory.buffer_of[2] == (memory.created_for[1],)
+    assert created(memory, 1).free_after == 3
 
 
 def test_several_candidates_are_all_kept_alive():
@@ -220,7 +256,7 @@ def test_an_output_may_alias_several_inputs():
         np.testing.assert_allclose(r2, want[::-1] + 1)
     dump = program.dump()
     # Pick's result may be in the memory of either of its arguments
-    assert re.search(r"allocated +\S+ +%\d+, %\d+$", dump, re.M), dump
+    assert re.search(r"scratch/view +\S+ +%\d+, %\d+$", dump, re.M), dump
     assert dump.count("Pick") == 1
 
 
@@ -261,7 +297,7 @@ def test_inputs_are_read_only():
     f = m.function("f", [ir.ptr], ir.i32)
     b = f.builder()
     shape, strides = [b.i64(4)], [b.i64(8)]
-    layout = unknown_layout(shape)
+    layout = Layout.unknown([4])
     x = Array(ps.float64, f.params[0], shape, strides, layout, base=0, writable=False)
     with pytest.raises(ValueError, match="storing into an input"):
         x.store(b, 1.0, 0)

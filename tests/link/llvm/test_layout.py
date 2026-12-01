@@ -327,7 +327,7 @@ def test_declared_outputs():
     (o,) = node_outputs((pt.exp(x.T)).owner, [None], ctx=layout_ctx())
     assert o.layout == C(2)
     (o,) = node_outputs(x.T.owner, [C(2)], ctx=layout_ctx())
-    assert o.passing is Passing.CALLEE_SLOT
+    assert o.passing is Passing.VIEW
     assert o.aliased_inputs == (0,) and o.layout == T2
 
 
@@ -345,7 +345,7 @@ def test_provided_layouts_are_binding():
     dump = p.dump()
     # a graph output must be C-contiguous: the node writes a temporary in its declared
     # order, which is copied into the output
-    assert re.search(r"output 0 +\[P0, P1\]$", dump, re.M), dump
+    assert re.search(r"%4 .+ stack +\[P0, P1\]$", dump, re.M), dump
     sv, tv = rng.normal(size=(4, 6)), rng.normal(size=(4, 6))
     for fn in (f, g):
         r = fn(sv, tv)

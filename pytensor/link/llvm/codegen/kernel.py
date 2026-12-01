@@ -25,13 +25,12 @@ from pytensor.link.llvm.codegen.node import (
     node_function,
 )
 from pytensor.link.llvm.codegen.types import (
-    PTARRAY_SIZE,
-    PtArray,
     dtype_code,
     ir,
     ir_type,
     kernel_params,
-    ptarray_type,
+    ptarray_field,
+    runtime,
 )
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.signature import Output, Passing, Signature
@@ -72,24 +71,23 @@ def build_kernel_wrapper(
         for representation in signature.inputs
         if isinstance(representation, TensorRepr)
     ]
-    ptarray = ptarray_type()
     fn = unit.module.function(name, kernel_params(), ir.i32, exported=True)
     check_layouts = unit.options.check_layouts
     b = fn.builder()
     ctx, args, n_inputs, n_outputs, config = fn.params
 
     def arg(k: int) -> ir.Value:
-        return b.gep_bytes(args, k * PTARRAY_SIZE)
+        return b.gep_bytes(args, k * runtime.PTARRAY_SIZE)
 
-    def field(p: ir.Value, f: int) -> ir.Value:
-        return b.load(ir.ptr, b.field_ptr(ptarray, p, f))
+    def field(p: ir.Value, name: str) -> ir.Value:
+        return b.load(ir.ptr, ptarray_field(b, p, name))
 
     def read(k: int, representation: TensorRepr) -> ir.Value:
         p = arg(k)
-        data = field(p, PtArray.DATA)
+        data = field(p, "data")
         if representation.ndim == 0:
             return data
-        shape_p, strides_p = field(p, PtArray.SHAPE), field(p, PtArray.STRIDES)
+        shape_p, strides_p = field(p, "shape"), field(p, "strides")
         lengths = [
             b.load(ir.i64, b.gep(ir.i64, shape_p, a))
             for a in representation.dynamic_axes
@@ -123,11 +121,11 @@ def build_kernel_wrapper(
             p = arg(k)
             ok = b.and_(
                 b.eq(
-                    b.load(ir.i32, b.field_ptr(ptarray, p, PtArray.NDIM)),
+                    b.load(ir.i32, ptarray_field(b, p, "ndim")),
                     b.i32(representation.ndim),
                 ),
                 b.eq(
-                    b.load(ir.i32, b.field_ptr(ptarray, p, PtArray.DTYPE)),
+                    b.load(ir.i32, ptarray_field(b, p, "dtype")),
                     b.i32(dtype_code(representation.scalar_type)),
                 ),
             )
@@ -167,36 +165,37 @@ def build_kernel_wrapper(
             call_args.append(read(n_in + k, output.tensor))
         else:
             slot = Slot.alloca(b, output.tensor.ndim)
-            # the kind of memory the caller asks for (its owner field: a release
-            # handle, `rt_alloc_result`)
-            asked = field(arg(n_in + k), PtArray.OWNER)
-            b.store(asked, slot.field(b, Slot.RELEASE))
+            if output.passing is Passing.CALLEE_SLOT:
+                # the kind of memory the caller asks for (`rt_alloc_result`)
+                p = ptarray_field(b, arg(n_in + k), "flags")
+                asked = b.and_(b.load(ir.i32, p), runtime.PT_WANT_SCRATCH)
+                b.store(asked, slot.field(b, Slot.FLAGS))
             call_args.append(slot.pointer)
             slots.append((k, output, slot))
     rc = b.call(node_function.function, call_args)
-    # copy the slots back, also on failure (the caller releases what they hold)
+    # copy the slots back, also on failure (the caller frees what they hold)
     for k, output, slot in slots:
         p = arg(n_in + k)
         b.store(
             slot.data(b),
-            b.field_ptr(ptarray, p, PtArray.DATA),
+            ptarray_field(b, p, "data"),
         )
-        shape_p, strides_p = field(p, PtArray.SHAPE), field(p, PtArray.STRIDES)
+        shape_p, strides_p = field(p, "shape"), field(p, "strides")
         lp, sp = slot.field(b, Slot.LENGTHS), slot.field(b, Slot.STRIDES)
         for a in range(output.tensor.ndim):
             b.store(b.load(ir.i64, b.gep(ir.i64, lp, a)), b.gep(ir.i64, shape_p, a))
             b.store(b.load(ir.i64, b.gep(ir.i64, sp, a)), b.gep(ir.i64, strides_p, a))
-        # the owner of the kernel ABI: what keeps the data alive. For new memory, its
-        # release handle; a view lies in the input's buffer, unless it is new memory.
-        # (With several inputs it may alias, a view's owner stays null: the caller
-        # keeps all of them alive.)
-        owner = slot.handle(b)
+        # the owner of the kernel ABI: the buffer the data is in. New memory has its
+        # own (or none, for scratch). A view lies in the input's buffer and borrows its
+        # owner. (With several inputs it may alias, a view's owner stays null: the
+        # caller keeps all of them alive.)
+        owner = slot.owner(b)
         alias_arguments = signature.alias_arguments(output)
         if len(alias_arguments) == 1:
-            mine = b.ne(owner, b.null())
-            input_owner = field(arg(alias_arguments[0]), PtArray.OWNER)
-            owner = b.select(mine, owner, input_owner)
-        b.store(owner, b.field_ptr(ptarray, p, PtArray.OWNER))
+            input_owner = field(arg(alias_arguments[0]), "owner")
+            owner = b.select(slot.owns(b), owner, input_owner)
+        b.store(owner, ptarray_field(b, p, "owner"))
+        b.store(slot.flags(b), ptarray_field(b, p, "flags"))
     assert rc is not None  # (it returns an i32)
     b.ret(rc)
     return fn
@@ -207,13 +206,12 @@ def _check_layout(
 ) -> None:
     """Fail unless the PtArray at `pointer` has layout `representation.layout`."""
     b = cg.b
-    ptarray = ptarray_type()
-    shape_pointer = b.load(ir.ptr, b.field_ptr(ptarray, pointer, PtArray.SHAPE))
-    strides_pointer = b.load(ir.ptr, b.field_ptr(ptarray, pointer, PtArray.STRIDES))
+    shape_pointer = b.load(ir.ptr, ptarray_field(b, pointer, "shape"))
+    strides_pointer = b.load(ir.ptr, ptarray_field(b, pointer, "strides"))
     axes = range(representation.ndim)
     shape = [b.load(ir.i64, b.gep(ir.i64, shape_pointer, a)) for a in axes]
     strides = [b.load(ir.i64, b.gep(ir.i64, strides_pointer, a)) for a in axes]
-    data = b.load(ir.ptr, b.field_ptr(ptarray, pointer, PtArray.DATA))
+    data = b.load(ir.ptr, ptarray_field(b, pointer, "data"))
     array = Array(
         representation.scalar_type, data, shape, strides, representation.layout
     )

@@ -47,7 +47,7 @@ import numpy as np
 import pytensor.scalar as ps
 from pytensor.graph.basic import Apply, Variable
 from pytensor.link.llvm.analysis.work import scalar_cost
-from pytensor.link.llvm.codegen.array import Array, advance, size, unknown_layout
+from pytensor.link.llvm.codegen.array import Array, advance, size
 from pytensor.link.llvm.codegen.context import (
     Codegen,
     Element,
@@ -633,7 +633,11 @@ class PlainInput(Input):
                 if n.const_int is None and static[a] != 1:
                     strides[a] = b.select(b.eq(n, 1), b.i64(0), strides[a])
                     broadcasts = True
-            layout = operand.layout if not broadcasts else unknown_layout(loop.shape)
+            layout = (
+                Layout.unknown([n.const_int for n in loop.shape])
+                if broadcasts
+                else operand.layout
+            )
             operand = Array(
                 operand.scalar_type, operand.data, loop.shape, strides, layout
             )

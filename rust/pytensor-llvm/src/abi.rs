@@ -8,10 +8,11 @@
 //!     char     *data;
 //!     int64_t  *shape;     // `ndim` entries; written by the kernel for allocated
 //!     int64_t  *strides;   //   outputs and views. Strides are in bytes.
-//!     PtBuffer *owner;     // owner of `data`; NULL = borrowed (inputs, arena memory)
+//!     PtBuffer *owner;     // the buffer `data` is in, or NULL
 //!     int32_t   ndim;
 //!     int32_t   dtype;     // a dtype code (`DType::code`, `PT_FLOAT64`, ...)
-//! } PtArray;               // 40 bytes
+//!     int32_t   flags;     // PT_WANT_SCRATCH (in), PT_OWNED, PT_SCRATCH (out)
+//! } PtArray;               // 48 bytes
 //!
 //! // args = inputs ++ outputs; 0 = ok
 //! int32_t kernel(PtCtx *ctx, PtArray *args, int32_t n_inputs, int32_t n_outputs,
@@ -26,12 +27,23 @@
 //! Each output of a kernel has a mode (`OutputMode`), fixed in the kernel's config:
 //! * provided: the caller passes memory (`data` is not NULL), shape and strides; the
 //!   kernel writes elements.
-//! * allocated: `data` is NULL. The kernel calls `ctx->rt->alloc` and fills data, shape,
-//!   strides and owner (one reference, the caller's from then on). Used when the output
-//!   shape is only known while running.
+//! * allocated: `data` is NULL. The kernel calls `ctx->rt->alloc_result` and fills
+//!   data, shape, strides, owner and flags. Used when the output shape is only known
+//!   while running.
 //! * view of input i: `data` is NULL. The kernel fills data, shape and strides pointing
 //!   into input i's memory, and copies input i's `owner` (no new reference: the caller
 //!   keeps the input alive as long as the view).
+//!
+//! `flags` says who frees an output's memory. The caller sets `PT_WANT_SCRATCH` to ask
+//! for scratch memory for an allocated output, memory that can't outlive the call
+//! (`crate::runtime`); otherwise it gets a buffer. The kernel's side (`alloc_result`)
+//! sets one of:
+//! * `PT_OWNED`: the caller holds one reference to `owner`;
+//! * `PT_SCRATCH`: `data` is the start of a piece of scratch memory the caller frees.
+//!
+//! Without either, the caller frees nothing: the output is a view, and `owner` is
+//! borrowed if it is set. `ctx->rt->release(ctx, data, owner, flags)` frees what an
+//! output holds. Inputs are passed with flags 0.
 //!
 //! An allocated output may also become a view of an input the call lets the kernel
 //! overwrite (the config says which: `crate::kernels::Config`): a kernel whose op
@@ -49,6 +61,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const ABI_VERSION: u32 = 1;
 
+/// `PtArray::flags` (in): the caller asks for scratch memory for an allocated output.
+pub const PT_WANT_SCRATCH: i32 = 1;
+/// `PtArray::flags` (out): the caller holds one reference to `owner`.
+pub const PT_OWNED: i32 = 2;
+/// `PtArray::flags` (out): `data` is the start of scratch memory the caller frees.
+pub const PT_SCRATCH: i32 = 4;
+
 /// An argument of a kernel, as it is passed. See `crate::array` for using one.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,9 +78,10 @@ pub struct PtArray {
     pub owner: *mut PtBuffer,
     pub ndim: i32,
     pub dtype: i32,
+    pub flags: i32,
 }
 
-const _: () = assert!(size_of::<PtArray>() == 40);
+const _: () = assert!(size_of::<PtArray>() == 48);
 
 /// Byte size of an array of `shape`, with numpy's limits: no negative lengths, and the
 /// size must fit in `isize`. Every allocation sized from a shape goes through this, so

@@ -10,7 +10,7 @@ kernel (its config is the cfunc's address):
 * numba's result is copied into each output's memory: the memory the caller provides
   (an output of a static shape), else memory the wrapper allocates through
   ``ctx->rt->alloc_result`` (the runtime table), of the kind the caller asks for in the
-  output's owner field (scratch for a temporary, else a buffer),
+  output's flags (scratch for a temporary, else a buffer),
 * it returns 1 on success. numba's cfunc wrapper prints an exception as "unraisable"
   and returns 0, which ``numba_entry`` reports as an error.
 
@@ -43,6 +43,7 @@ from numba.core.compiler_lock import global_compiler_lock
 from numba.extending import intrinsic
 from numba.np.arrayobj import populate_array
 
+from pytensor.link.llvm.codegen.types import runtime
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.random.type import RandomType
@@ -50,31 +51,28 @@ from pytensor.tensor.type import TensorType
 from pytensor.tensor.type_other import NoneTypeT
 
 
-PTARRAY_SIZE = 40  # sizeof(PtArray): data, shape, strides, owner, (ndim, dtype)
-
 _i8p = ir.IntType(8).as_pointer()
 _i64 = ir.IntType(64)
 _i64p = _i64.as_pointer()
 
 
-def _runtime_offsets() -> dict[str, int]:
-    """The offset of each function in the runtime table (`ctx->rt`)."""
-    from pytensor_llvm import runtime
-
-    return runtime.RUNTIME_OFFSETS
-
-
 def _runtime_function(b, ctx_p, name, ty):
     """Load the runtime function `name` from the table `ctx->rt`, as a `ty`."""
     rt = b.load(b.bitcast(ctx_p, _i8p.as_pointer()))
-    p = b.gep(rt, [ir.Constant(_i64, _runtime_offsets()[name])])
+    p = b.gep(rt, [ir.Constant(_i64, runtime.RUNTIME_OFFSETS[name])])
     return b.load(b.bitcast(p, ty.as_pointer()))
 
 
-def _field(b, base, arg_index, field, ty):
-    off = arg_index * PTARRAY_SIZE + 8 * field
+def _field_pointer(b, base, arg_index, name, ty):
+    """A pointer (as a `ty*`) to the field `name` of the PtArray `args[arg_index]`, at
+    the runtime's offsets (`runtime.PTARRAY_OFFSETS`)."""
+    off = arg_index * runtime.PTARRAY_SIZE + runtime.PTARRAY_OFFSETS[name]
     p = b.gep(b.bitcast(base, _i8p), [ir.Constant(_i64, off)])
-    return b.load(b.bitcast(p, ty.as_pointer()))
+    return b.bitcast(p, ty.as_pointer())
+
+
+def _field(b, base, arg_index, name, ty):
+    return b.load(_field_pointer(b, base, arg_index, name, ty))
 
 
 def _make_array(context, b, arrty, data, shape, strides):
@@ -100,9 +98,9 @@ def array_input(index: int, ndim: int, dtype: np.dtype):
     def view(typingctx, args):
         def codegen(context, b, sig, llargs):
             (base,) = llargs
-            data = _field(b, base, index, 0, _i8p)
-            shp = _field(b, base, index, 1, _i64)
-            strd = _field(b, base, index, 2, _i64)
+            data = _field(b, base, index, "data", _i8p)
+            shp = _field(b, base, index, "shape", _i64)
+            strd = _field(b, base, index, "strides", _i64)
             shp, strd = b.inttoptr(shp, _i64p), b.inttoptr(strd, _i64p)
             shape = [b.load(b.gep(shp, [ir.Constant(_i64, d)])) for d in range(ndim)]
             strides = [b.load(b.gep(strd, [ir.Constant(_i64, d)])) for d in range(ndim)]
@@ -121,7 +119,7 @@ def scalar_input(index: int, dtype: np.dtype):
     def load(typingctx, args):
         def codegen(context, b, sig, llargs):
             (base,) = llargs
-            data = _field(b, base, index, 0, _i8p)
+            data = _field(b, base, index, "data", _i8p)
             llty = context.get_data_type(nbty)
             v = b.load(b.bitcast(data, llty.as_pointer()))
             return context.data_model_manager[nbty].from_data(b, v)
@@ -135,7 +133,7 @@ def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
     """Intrinsic: a numba view of the memory of args[index], the output of the given
     shape: the memory the caller provides (its data isn't null), else allocated
     through ctx->rt->alloc, packed in axis `order` (outermost first; default C), which
-    fills the PtArray (data, owner, shape, strides)."""
+    fills the PtArray (data, owner, flags, shape, strides)."""
     nbdt = numba.from_dtype(dtype)
     order = tuple(range(ndim)) if order is None else tuple(order)
     arrty = types.Array(nbdt, ndim, "A")
@@ -157,32 +155,36 @@ def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
                 )
                 for d in range(ndim)
             ]
-            entry = b.gep(
-                b.bitcast(base, _i8p), [ir.Constant(_i64, index * PTARRAY_SIZE)]
-            )
 
-            def slot(k, ty):
-                return b.bitcast(
-                    b.gep(entry, [ir.Constant(_i64, 8 * k)]), ty.as_pointer()
-                )
+            def slot(name, ty):
+                return _field_pointer(b, base, index, name, ty)
 
-            shp = b.inttoptr(b.load(slot(1, _i64)), _i64p)
-            strd = b.inttoptr(b.load(slot(2, _i64)), _i64p)
-            provided = b.load(slot(0, _i8p))
+            shp = b.inttoptr(b.load(slot("shape", _i64)), _i64p)
+            strd = b.inttoptr(b.load(slot("strides", _i64)), _i64p)
+            provided = b.load(slot("data", _i8p))
             with b.if_then(cgutils.is_null(b, provided)):
                 n = ir.Constant(_i64, itemsize)
                 for length in lengths:
                     n = b.mul(n, length)
-                # data = ctx->rt->alloc_result(ctx, n, 64, &owner): the kind of
-                # memory the caller asks for in the owner field (a release handle)
-                fnty = ir.FunctionType(_i8p, [_i8p, _i64, _i64, _i8p.as_pointer()])
+                # data = ctx->rt->alloc_result(ctx, n, 64, &flags, &owner): the kind
+                # of memory the caller asks for in the flags
+                _i32p = ir.IntType(32).as_pointer()
+                fnty = ir.FunctionType(
+                    _i8p, [_i8p, _i64, _i64, _i32p, _i8p.as_pointer()]
+                )
                 fptr = _runtime_function(b, ctx_p, "alloc_result", fnty.as_pointer())
                 data = b.call(
                     fptr,
-                    [b.bitcast(ctx_p, _i8p), n, ir.Constant(_i64, 64), slot(3, _i8p)],
+                    [
+                        b.bitcast(ctx_p, _i8p),
+                        n,
+                        ir.Constant(_i64, 64),
+                        slot("flags", ir.IntType(32)),
+                        slot("owner", _i8p),
+                    ],
                 )
-                # fill the PtArray: data (the owner field has its handle), shape, strides
-                b.store(data, slot(0, _i8p))
+                # fill the PtArray: data (owner and flags are set), shape, strides
+                b.store(data, slot("data", _i8p))
                 packed = [None] * ndim
                 acc = ir.Constant(_i64, itemsize)
                 for d in reversed(order):
@@ -191,7 +193,7 @@ def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
                 for d in range(ndim):
                     b.store(lengths[d], b.gep(shp, [ir.Constant(_i64, d)]))
                     b.store(packed[d], b.gep(strd, [ir.Constant(_i64, d)]))
-            data = b.load(slot(0, _i8p))
+            data = b.load(slot("data", _i8p))
             strides = [b.load(b.gep(strd, [ir.Constant(_i64, d)])) for d in range(ndim)]
             return _make_array(context, b, arrty, data, lengths, strides)
 
@@ -454,7 +456,14 @@ def numba_kernel(node, orders=None):
     cache_key = None
     if op_key is not None and config.numba__cache:
         types_sig = ",".join(str(v.type) for v in (*node.inputs, *node.outputs))
-        types_sig += f"|orders{orders}|runtime{sorted(_runtime_offsets().items())}"
+        # (the wrapper reads and writes the runtime's table and arrays at their
+        # offsets: a cached one is only good for the same layout)
+        layout = (
+            sorted(runtime.RUNTIME_OFFSETS.items()),
+            runtime.PTARRAY_SIZE,
+            sorted(runtime.PTARRAY_OFFSETS.items()),
+        )
+        types_sig += f"|orders{orders}|runtime{layout}"
         # hashed: the key ends up in a file name
         fastmath = int(config.numba__fastmath)
         key = f"{__name__}|{op_key}|{types_sig}|fastmath{fastmath}"

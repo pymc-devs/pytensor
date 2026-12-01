@@ -15,7 +15,7 @@
 
 pub mod capi;
 
-use crate::abi::{KernelFn, OwnedBuf, PtArray, c_strides, checked_nbytes, overlaps};
+use crate::abi::{KernelFn, OwnedBuf, PT_OWNED, PtArray, c_strides, checked_nbytes, overlaps};
 use crate::array::{OwnedArray, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
 use crate::runtime::parallel::CallerWaits;
@@ -306,6 +306,7 @@ impl Function {
                     owner: std::ptr::null_mut(),
                     ndim: t.ndim() as i32,
                     dtype: t.dtype.code(),
+                    flags: 0,
                 },
                 direct: false,
             });
@@ -359,6 +360,7 @@ impl Function {
                 owner: std::ptr::null_mut(),
                 ndim: nd as i32,
                 dtype: t.dtype.code(),
+                flags: 0,
             };
             let mut staged = None;
             if self.provided[o] {
@@ -417,7 +419,7 @@ impl Function {
             // what the kernel took and didn't give up: scratch pieces, and buffer
             // references but those of the outputs it returns
             let returned = (0..n_out)
-                .filter(|&o| !self.provided[o] && !s.args[n_in + o].owner.is_null())
+                .filter(|&o| !self.provided[o] && s.args[n_in + o].flags & PT_OWNED != 0)
                 .count() as i64;
             let scratch = s.ctx.scratch_taken_since(mark);
             let held = s.ctx.buffers - buffers - returned;
@@ -457,7 +459,7 @@ impl Function {
                 s.staged[o].take()
             } else {
                 // SAFETY: a returned output's owner is one reference handed to us.
-                (!raw.owner.is_null()).then(|| unsafe { OwnedBuf::from_raw(raw.owner) })
+                (raw.flags & PT_OWNED != 0).then(|| unsafe { OwnedBuf::from_raw(raw.owner) })
             };
             if result.is_err() || target.direct {
                 continue;

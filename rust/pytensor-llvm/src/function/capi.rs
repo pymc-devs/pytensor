@@ -270,6 +270,7 @@ fn run(s: &mut PtSession, inputs: *const PtArray, outputs: *mut PtArray) -> Resu
             drop(unsafe { OwnedBuf::from_raw(outputs[o].owner) });
             outputs[o].data = std::ptr::null_mut();
             outputs[o].owner = std::ptr::null_mut();
+            outputs[o].flags = 0;
         }
     }
     r

@@ -14,6 +14,7 @@ from pytensor.link.llvm.registry import (
     llvm_emit,
     llvm_layout,
     llvm_supports,
+    llvm_views,
     supported_types,
 )
 from pytensor.tensor.basic import ExtractDiag, Nonzero, Split
@@ -76,6 +77,11 @@ def _diagonal(cg: Codegen, op: ExtractDiag, source: Array) -> Array:
     return source.view(b.gep_bytes(source.data, start), shape, strides)
 
 
+@llvm_views.register(ExtractDiag)
+def _(op, node) -> list[int | None]:
+    return [0 if op.view else None]
+
+
 @llvm_emit.register(ExtractDiag)
 def _(op, node, cg, inputs, outputs):
     (output,) = outputs
@@ -105,6 +111,11 @@ def _(op, node, input_layouts, ctx) -> list[Layout | None]:
             strides = x.demoted_strides(outer, shape, itemsize)
             layouts.append(Layout.make(out_shape, x.order, strides))
     return layouts
+
+
+@llvm_views.register(Split)
+def _(op, node) -> list[int | None]:
+    return [0] * len(node.outputs)
 
 
 @llvm_emit.register(Split)

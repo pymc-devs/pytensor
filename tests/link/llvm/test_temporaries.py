@@ -116,8 +116,7 @@ def test_temporaries_inside_parallel_loops_belong_to_their_chunk():
 
 def test_units_free_their_temporaries_of_dynamic_shape():
     """Intermediate values of a unit with lengths known only when running are scratch
-    memory (asked for through their slots' release handles); the unit releases every
-    one."""
+    memory (asked for through their slots' flags); the unit frees every one."""
     x = pt.vector("x")
     y = pt.cumsum(pt.exp(x))
     out = pt.cumsum(y[::-1] * 2.0).sum()

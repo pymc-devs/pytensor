@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pytensor.link.llvm.codegen.array import Array, Slot, size, temporary_handle
+from pytensor.link.llvm.codegen.array import Array, Slot, size
 from pytensor.link.llvm.codegen.context import Codegen
 from pytensor.link.llvm.codegen.num import load
 from pytensor.link.llvm.codegen.types import ir
@@ -199,6 +199,9 @@ class SlotDestination(OutputDestination):
     #: The alias scope of the memory `allocate` returns, and the scopes it doesn't
     #: alias (`Builder.mark_array`).
     alias_scopes: tuple[str, list[str]] | None = None
+    #: Is the result always a view of its one aliased input (`Passing.VIEW`)? Then it
+    #: is never new memory: `allocate` fails, and `assign` takes only that view.
+    always_view: bool = False
     done: bool = False
 
     @classmethod
@@ -209,9 +212,10 @@ class SlotDestination(OutputDestination):
         output: Output,
         aliased_inputs: tuple[int, ...] = (),
         alias_scopes: tuple[str, list[str]] | None = None,
+        always_view: bool = False,
     ) -> SlotDestination:
         """Create the destination of `output`, a signature `Output` passed in the slot
-        at `pointer`.
+        at `pointer`. `always_view`: the output is passed as a `Passing.VIEW`.
 
         New memory is allocated in the output's layout, which is packed for new memory;
         a copy of what may be a view in a packed layout that implies it."""
@@ -226,6 +230,7 @@ class SlotDestination(OutputDestination):
             allocation_layout=layout.allocation(list(representation.shape), itemsize),
             required_layout=layout,
             alias_scopes=alias_scopes,
+            always_view=always_view,
         )
 
     def slot_for_new_memory(self, representation: TensorRepr) -> Slot | None:
@@ -243,11 +248,16 @@ class SlotDestination(OutputDestination):
 
     def allocate(self, shape: list[ir.Value]) -> Array:
         """Allocate memory of `shape` in `allocation_layout`, of the kind the slot's
-        release handle asks for (`rt_alloc_result`: scratch memory for a temporary of
-        the caller, else a buffer), which then releases it.
+        flags ask for (`rt_alloc_result`: scratch memory for a temporary of the caller,
+        else a buffer). The caller frees it.
 
         A result that may be a view can still be new memory (a reshape of a
-        non-contiguous array): the release handle tells the caller which it is."""
+        non-contiguous array): the slot's flags tell the caller which it is."""
+        if self.always_view:
+            raise ValueError(
+                "this result is always a view of an input (`llvm_views`): it can't be "
+                "new memory; produce it with set_view"
+            )
         if self.allocation_layout is None:
             raise ValueError(
                 f"no new memory has the layout {self.required_layout} of this result"
@@ -256,7 +266,12 @@ class SlotDestination(OutputDestination):
         nbytes = b.mul(
             size(b, shape), np.dtype(self.scalar_type.dtype).itemsize, nsw=True
         )
-        data = b.rt_alloc_result(cg.ctx, nbytes, self.slot.field(b, Slot.RELEASE))
+        data = b.rt_alloc_result(
+            cg.ctx,
+            nbytes,
+            self.slot.field(b, Slot.FLAGS),
+            self.slot.field(b, Slot.OWNER),
+        )
         cg.check(b.ne(data, b.null()), None)
         array = Array.packed(b, self.scalar_type, data, shape, self.allocation_layout)
         self._write(data, shape, array.strides)
@@ -280,7 +295,7 @@ class SlotDestination(OutputDestination):
                     f"the view has layout {array.layout.describe(shape)}, but the "
                     f"output is declared {self.required_layout.describe(shape)}"
                 )
-        if array.base_if is None:
+        if array.base_if is None or self.always_view:
             self.set_view(array)
             return array
 
@@ -297,10 +312,9 @@ class SlotDestination(OutputDestination):
     def set_view(self, array: Array) -> None:
         """Put `array` into the slot as it is, for a caller that knows the result may
         be this view (a compiled unit, which checks at run time). A view has nothing
-        to release."""
+        to free."""
         self._write(array.data, array.shape, array.strides)
-        b = self.cg.b
-        b.store(b.null(), self.slot.field(b, Slot.RELEASE))
+        self.slot.set_view(self.cg.b)
         self.done = True
 
     def finish(self) -> None:
@@ -321,15 +335,13 @@ class SlotDestination(OutputDestination):
             differs = b.or_(differs, b.ne(wanted, length))
         if differs.const_int == 0:
             return current
-        old = b.alloca(ir.ptr)
-        b.store(b.null(), old)
+        # the old memory, freed when the scope ends (the new memory is of the same
+        # kind: the slot's flags keep asking for it)
+        old = Slot.alloca(b, 0)
         with b.if_(differs):
-            b.store(self.slot.handle(b), old)
-            # ask for new memory of the old one's kind: scratch if its handle is
-            # tagged as scratch (the low bit), else a buffer
-            field = self.slot.field(b, Slot.RELEASE)
-            tagged = b.ne(b.and_(b.load(ir.i64, field), b.i64(1)), b.i64(0))
-            b.store(b.select(tagged, temporary_handle(b), b.null()), field)
+            for field in (Slot.DATA, Slot.OWNER, Slot.FLAGS):
+                t = ir.i32 if field == Slot.FLAGS else ir.ptr
+                b.store(b.load(t, self.slot.field(b, field)), old.field(b, field))
             self.allocate(shape)
         cg.release_later(old)
         return self.current()

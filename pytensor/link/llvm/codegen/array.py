@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, ClassVar
 import numpy as np
 
 from pytensor.link.llvm.codegen.num import Num, cast, constant, load, store
-from pytensor.link.llvm.codegen.types import ir, ir_type, memory_type
+from pytensor.link.llvm.codegen.types import ir, ir_type, memory_type, runtime
 from pytensor.link.llvm.layout import DYNAMIC, PACKED, Layout, StrideKind
 from pytensor.link.llvm.types import TensorRepr
 from pytensor.scalar.basic import ScalarType
@@ -81,7 +81,7 @@ class Array:
             data,
             list(shape),
             list(strides),
-            unknown_layout(shape) if layout is None else layout,
+            Layout.unknown([n.const_int for n in shape]) if layout is None else layout,
             self.base,
             self.writable,
             self.base_if,
@@ -144,7 +144,7 @@ class Array:
         shape: Sequence[ir.Value],
         strides: Sequence[ir.Value],
     ) -> Array:
-        """A C-contiguous array (strides from `c_strides`)."""
+        """A C-contiguous array with `strides`, which must be C-contiguous ones."""
         return cls(scalar_type, data, list(shape), list(strides), Layout.c(len(shape)))
 
     @classmethod
@@ -168,9 +168,22 @@ class Array:
             scalar_type,
             data,
             list(shape),
-            stride_values(b, layout, np.dtype(scalar_type.dtype).itemsize, shape, {}),
+            _stride_values(b, layout, np.dtype(scalar_type.dtype).itemsize, shape, {}),
             layout,
         )
+
+    def packed_view(
+        self,
+        b: ir.Builder,
+        data: ir.Value,
+        shape: Sequence[ir.Value],
+        layout: Layout | None = None,
+    ) -> Array:
+        """A view in this array's memory at `data`, packed in `layout` (all axes packed;
+        default C-contiguous), e.g. a reshape of a contiguous array. Like `view`, it
+        belongs to the same input and is as writable as this array."""
+        packed = Array.packed(b, self.scalar_type, data, shape, layout)
+        return self.view(data, packed.shape, packed.strides, packed.layout)
 
     @classmethod
     def unpack(
@@ -195,7 +208,7 @@ class Array:
             passed = {
                 a: b.extract(st, k) for k, a in enumerate(representation.stride_axes)
             }
-        strides = stride_values(
+        strides = _stride_values(
             b,
             representation.layout,
             np.dtype(representation.scalar_type.dtype).itemsize,
@@ -376,7 +389,7 @@ class Array:
         Length-1 axes and empty arrays don't count, as in numpy's contiguity rules. `what`
         names this array in the error message."""
         b = cg.b
-        expected = stride_values(
+        expected = _stride_values(
             b,
             layout,
             self.itemsize,
@@ -416,16 +429,12 @@ class Array:
         cg.for_each(self.shape, [src, self], body, parallel_cost=1.0)
 
 
-def unknown_layout(shape: Sequence[ir.Value]) -> Layout:
-    """`Layout.unknown` for the lengths `shape` (i64 values)."""
-    return Layout.unknown([n.const_int for n in shape])
-
-
 def _same_length(m: ir.Value, n: ir.Value) -> bool:
+    """Are the lengths `m` and `n` (i64 values) known to be equal while generating?"""
     return m is n or (m.const_int is not None and m.const_int == n.const_int)
 
 
-def stride_values(
+def _stride_values(
     b: ir.Builder,
     layout: Layout,
     itemsize: int,
@@ -450,18 +459,6 @@ def stride_values(
         else:
             out[a] = passed[a]
     return [out[a] for a in range(layout.ndim)]
-
-
-def c_strides(
-    b: ir.Builder, scalar_type: ScalarType, shape: Sequence[ir.Value]
-) -> list[ir.Value]:
-    """C-contiguous byte strides for `shape` (i64 values)."""
-    strides: list[ir.Value] = []
-    acc = b.i64(np.dtype(scalar_type.dtype).itemsize)
-    for length in reversed(shape):
-        strides.append(acc)
-        acc = b.mul(acc, length, nsw=True)
-    return strides[::-1]
 
 
 def size(b: ir.Builder, shape: Sequence[ir.Value]) -> ir.Value:
@@ -507,29 +504,37 @@ def advance(
 @cache
 def _slot_ir_type(ndim: int) -> ir.Type:
     return ir.Type.struct_(
-        [ir.ptr, ir.Type.array(ir.i64, ndim), ir.Type.array(ir.i64, ndim), ir.ptr]
+        [
+            ir.ptr,
+            ir.ptr,
+            ir.i32,
+            ir.Type.array(ir.i64, ndim),
+            ir.Type.array(ir.i64, ndim),
+        ]
     )
 
 
 @dataclass(frozen=True)
 class Slot:
     """An output slot, which a node fills with its result:
-    `{ptr data, [ndim x i64] lengths, [ndim x i64] strides, ptr release}`.
+    `{ptr data, ptr owner, i32 flags, [ndim x i64] lengths, [ndim x i64] strides}`.
 
-    `release` is the slot's release handle: what whoever reads the slot gives up once
-    the result is no longer needed (`rt_release`). Null for a view (nothing to give
-    up), else a buffer reference or scratch memory. Before the call, the slot's creator
-    presets it to the kind of memory it wants for a result that is new memory: null for
-    a buffer that may outlive the call, `TEMPORARY` (`mark_temporary`) for scratch
-    memory (`rt_alloc_result`)."""
+    `owner` and `flags` say who frees the result, as in a kernel ABI array
+    (`PT_OWNED`, `PT_SCRATCH`: the runtime's `abi.rs`): whoever reads the slot frees it
+    with `release` once the result is no longer needed. A view has no out-bit set:
+    there is nothing to free. Before the call, the slot's creator asks for scratch
+    memory for a result that is new memory (`want_scratch`), memory that can't outlive
+    the call; otherwise new memory is a buffer. Owner and flags come first, so they are
+    at the same place in the slots of any `ndim` (`ReleaseTable`)."""
 
     pointer: ir.Value
     ndim: int
 
     DATA: ClassVar[int] = 0
-    LENGTHS: ClassVar[int] = 1
-    STRIDES: ClassVar[int] = 2
-    RELEASE: ClassVar[int] = 3
+    OWNER: ClassVar[int] = 1
+    FLAGS: ClassVar[int] = 2
+    LENGTHS: ClassVar[int] = 3
+    STRIDES: ClassVar[int] = 4
 
     @staticmethod
     def ir_type(ndim: int) -> ir.Type:
@@ -550,14 +555,29 @@ class Slot:
     def data(self, b: ir.Builder) -> ir.Value:
         return b.load(ir.ptr, self.field(b, Slot.DATA))
 
-    def handle(self, b: ir.Builder) -> ir.Value:
-        """The release handle (null: nothing to release, a view)."""
-        return b.load(ir.ptr, self.field(b, Slot.RELEASE))
+    def owner(self, b: ir.Builder) -> ir.Value:
+        return b.load(ir.ptr, self.field(b, Slot.OWNER))
 
-    def mark_temporary(self, b: ir.Builder) -> None:
+    def flags(self, b: ir.Builder) -> ir.Value:
+        return b.load(ir.i32, self.field(b, Slot.FLAGS))
+
+    def want_scratch(self, b: ir.Builder) -> None:
         """Ask for scratch memory for the result, if it is new memory: it can't
         outlive the call."""
-        b.store(temporary_handle(b), self.field(b, Slot.RELEASE))
+        b.store(b.i32(runtime.PT_WANT_SCRATCH), self.field(b, Slot.FLAGS))
+
+    def owns(self, b: ir.Builder) -> ir.Value:
+        """i1: is the result new memory, which the slot's reader frees? False for a
+        view."""
+        owned = runtime.PT_OWNED | runtime.PT_SCRATCH
+        return b.ne(b.and_(self.flags(b), owned), 0)
+
+    def set_view(self, b: ir.Builder) -> None:
+        """Mark the result as a view: nothing to free. The request for scratch memory
+        stays."""
+        b.store(b.null(), self.field(b, Slot.OWNER))
+        flags = self.field(b, Slot.FLAGS)
+        b.store(b.and_(b.load(ir.i32, flags), runtime.PT_WANT_SCRATCH), flags)
 
     def write(
         self,
@@ -566,7 +586,7 @@ class Slot:
         shape: Sequence[ir.Value],
         strides: Sequence[ir.Value],
     ) -> None:
-        """Store an array's data, lengths and strides (not its release handle)."""
+        """Store an array's data, lengths and strides (not who frees it)."""
         b.store(data, self.field(b, Slot.DATA))
         lengths, stride_fields = (
             self.field(b, Slot.LENGTHS),
@@ -596,31 +616,29 @@ class Slot:
         else:
             layout = layout.for_shape(static_shape)
         passed = {a: b.load(ir.i64, b.gep(ir.i64, sp, a)) for a in layout.dynamic_axes}
-        strides = stride_values(
+        strides = _stride_values(
             b, layout, np.dtype(scalar_type.dtype).itemsize, shape, passed
         )
         return Array(scalar_type, data, shape, strides, layout)
 
     def release(self, b: ir.Builder, ctx: ir.Value) -> None:
-        """Give up what the release handle holds (nothing for a view: null, which
-        folds away where the view is known)."""
-        release(b, ctx, self.handle(b))
+        """Free what the slot holds, if anything (`rt_release`). For a view this is
+        nothing, and the check folds away where the flags are known."""
+        release(b, ctx, self.data(b), self.owner(b), self.flags(b))
 
 
-def release(b: ir.Builder, ctx: ir.Value, handle: ir.Value) -> None:
-    """Give up what the release handle `handle` holds, if anything (`rt_release`)."""
-    with b.if_(b.ne(handle, b.null())):
-        b.rt_release(ctx, handle)
-
-
-def temporary_handle(b: ir.Builder) -> ir.Value:
-    """The release handle that asks for scratch memory (the runtime's `TEMPORARY`)."""
-    return b.gep_bytes(b.null(), 1)
+def release(
+    b: ir.Builder, ctx: ir.Value, data: ir.Value, owner: ir.Value, flags: ir.Value
+) -> None:
+    """Free what an output with `data`, `owner` and `flags` (i32) holds, if anything: a
+    buffer reference (`PT_OWNED`) or scratch memory (`PT_SCRATCH`). Used for output
+    slots and for kernel ABI arrays."""
+    with b.if_(b.ne(b.and_(flags, runtime.PT_OWNED | runtime.PT_SCRATCH), 0)):
+        b.rt_release(ctx, data, owner, flags)
 
 
 __all__ = [
     "Array",
     "advance",
-    "c_strides",
     "size",
 ]

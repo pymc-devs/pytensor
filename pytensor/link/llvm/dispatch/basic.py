@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import pytensor.scalar as ps
-from pytensor.link.llvm.codegen.array import Array, c_strides, size
+from pytensor.link.llvm.codegen.array import Array, size
 from pytensor.link.llvm.codegen.interface import ScalarOutput
 from pytensor.link.llvm.codegen.num import cast, load, store
 from pytensor.link.llvm.codegen.types import ir
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.registry import llvm_emit, llvm_layout
+from pytensor.link.llvm.registry import llvm_emit, llvm_layout, llvm_views
 from pytensor.link.llvm.types import element_type
 from pytensor.raise_op import CheckAndRaise
 from pytensor.tensor.basic import Alloc, AllocEmpty, ARange, Join, MakeVector
@@ -173,8 +173,7 @@ def _(op, node, cg, inputs, outputs):
     contig = x.is_contiguous(b, x.shape)
 
     def view():
-        strides = c_strides(b, x.scalar_type, shape)
-        out.set_view(x.view(x.data, shape, strides, Layout.c(len(shape))))
+        out.set_view(x.packed_view(b, x.data, shape))
         return []
 
     def copied():
@@ -193,9 +192,7 @@ def _(op, node, cg, inputs, outputs):
 def _copy_reshaped(cg, src: Array, dst: Array):
     """Copy `src` into C-contiguous `dst` (same size, other shape), in C order: into
     `dst`'s memory seen with `src`'s shape."""
-    shape = src.shape
-    strides = c_strides(cg.b, dst.scalar_type, shape)
-    Array.c(dst.scalar_type, dst.data, shape, strides).copy_from(cg, src)
+    Array.packed(cg.b, dst.scalar_type, dst.data, src.shape).copy_from(cg, src)
 
 
 @llvm_emit.register(Join)
@@ -244,6 +241,11 @@ def _(op, node, cg, inputs, outputs):
 def _(op, node, input_layouts, ctx) -> list[Layout | None]:
     """A view that is its input, for the output's possibly more static shape."""
     return [input_layouts[0].for_shape(node.outputs[0].type.shape)]
+
+
+@llvm_views.register(CheckAndRaise)
+def _(op, node) -> list[int | None]:
+    return [0]
 
 
 @llvm_emit.register(CheckAndRaise)

@@ -19,6 +19,17 @@ ERR_CUSTOM: int
 #: The offset of each function in the runtime table (`ctx->rt`), by name.
 RUNTIME_OFFSETS: dict[str, int]
 
+#: The kernel ABI's array (`PtArray`): its size in bytes, and the byte offset of each
+#: field by name (`data`, `shape`, `strides`, `owner`, `ndim`, `dtype`, `flags`).
+PTARRAY_SIZE: int
+PTARRAY_OFFSETS: dict[str, int]
+#: Bits of `PtArray.flags`. In: the caller asks for scratch memory for an allocated
+#: output. Out: the caller holds one reference to `owner`, or `data` is the start of
+#: scratch memory the caller frees.
+PT_WANT_SCRATCH: int
+PT_OWNED: int
+PT_SCRATCH: int
+
 class Function:
     """A compiled program's function, callable from Python and (`c_function`) from C."""
 

@@ -74,6 +74,7 @@ EXPORT double pt_bench(const PtFunctionApi *api, const PtFunction *fn, const PtA
     for (size_t k = 0; k < nout; k++) {
         api->buffer_decref(outs[k].owner);
         outs[k].owner = NULL;
+        outs[k].flags = 0;
         outs[k].data = NULL;
         if (provided) {
             PtTypeInfo t;
@@ -99,6 +100,7 @@ EXPORT double pt_bench(const PtFunctionApi *api, const PtFunction *fn, const PtA
                 for (size_t k = 0; k < nout; k++) {
                     api->buffer_decref(outs[k].owner);
                     outs[k].owner = NULL;
+                    outs[k].flags = 0;
                     outs[k].data = NULL;
                 }
             }

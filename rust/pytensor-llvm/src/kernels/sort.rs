@@ -99,6 +99,7 @@ mod tests {
             owner: std::ptr::null_mut(),
             ndim: shape.len() as i32,
             dtype: crate::dtype::DType::Float64.code(),
+            flags: 0,
         }
     }
 
