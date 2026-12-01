@@ -15,7 +15,7 @@ from pytensor.tensor.type import (
     tensor3,
     vector,
 )
-from pytensor.tensor.type_other import SliceType
+from pytensor.tensor.type_other import SliceConstant, SliceType
 from pytensor.tensor.variable import TensorVariable
 from pytensor.typed_list.basic import (
     Append,
@@ -64,6 +64,12 @@ def test_constant_signature():
     assert a == b
     assert a != c
     assert len({a, b, c}) == 2
+
+
+def test_getitem_slice_index_is_slice_constant():
+    x = TypedListType(vector(dtype="float64").type)("x")
+    node = pytensor.typed_list.basic.GetItem().make_node(x, slice(0, 1))
+    assert isinstance(node.inputs[1], SliceConstant)
 
 
 class TestGetItem:

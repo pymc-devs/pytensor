@@ -5,7 +5,13 @@ from pytensor.basic import as_symbolic
 from pytensor.graph.basic import Constant
 from pytensor.tensor.math import argmax
 from pytensor.tensor.type import vector
-from pytensor.tensor.type_other import NoneConst, NoneTypeT
+from pytensor.tensor.type_other import (
+    NoneConst,
+    NoneSliceConst,
+    NoneTypeT,
+    SliceConstant,
+    slicetype,
+)
 
 
 def test_none_Constant():
@@ -33,6 +39,13 @@ def test_none_Constant():
         kwargs = {"mode": "FAST_RUN"}
     f = pytensor.function([x], [y], **kwargs)
     pickle.loads(pickle.dumps(f))
+
+
+def test_none_slice_constant():
+    assert isinstance(NoneSliceConst, SliceConstant)
+    assert (
+        NoneSliceConst.signature() == SliceConstant(slicetype, slice(None)).signature()
+    )
 
 
 def test_as_symbolic():
