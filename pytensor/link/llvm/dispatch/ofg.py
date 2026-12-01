@@ -1,5 +1,5 @@
 """OpFromGraph: it runs its inner graph, planned for the node like any graph
-(`ctx.plan_graph`, `Planner.graph`), in the module of the code around it. Its outputs
+(`ctx.planner`, `Planner.graph`), in the module of the code around it. Its outputs
 have the layouts that plan makes them in, where new memory can have them (it copies an
 output that isn't in its inputs' memory).
 
@@ -18,12 +18,7 @@ from pytensor.link.llvm.registry import default_layouts, llvm_emit, llvm_layout
 
 @llvm_layout.register(OpFromGraph)
 def _(op, node, input_layouts, ctx):
-    if ctx.plan_graph is None:
-        raise NotImplementedError("an OpFromGraph's outputs are known by planning it")
-    inner = op.fgraph
-    body = ctx.plan_graph(
-        inner.inputs, inner.outputs, known_layouts(node, input_layouts)
-    )
+    body = ctx.planner.graph(op.fgraph, known_layouts(node, input_layouts))
     layouts = default_layouts(node)
     for position, (k, var) in enumerate(zip(body.out_ids, node.outputs, strict=True)):
         if layouts[position] is None:
@@ -50,7 +45,7 @@ def _(op, node, input_layouts, ctx):
 @llvm_emit.register(OpFromGraph)
 def _(op, node, cg, inputs, outputs):
     layouts = [a.layout if isinstance(a, Array) else None for a in inputs]
-    graph = cg.graph_function(op.fgraph.inputs, op.fgraph.outputs, layouts, "unit")
+    graph = cg.graph_function(op.fgraph, layouts, "unit")
     stats = cg.unit.stats
     if stats is not None and stats.first(node, "unit"):
         stats.n_units += 1

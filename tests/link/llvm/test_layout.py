@@ -21,6 +21,7 @@ from pytensor.link.llvm.codegen.kernel_module import (  # noqa: E402
 from pytensor.link.llvm.codegen.node import build_node_function  # noqa: E402
 from pytensor.link.llvm.layout import DYNAMIC, PACKED, Layout  # noqa: E402
 from pytensor.link.llvm.planning.signature import node_outputs  # noqa: E402
+from tests.link.llvm.test_aliasing import layout_ctx, planner  # noqa: E402
 
 
 LLVM = get_mode("LLVM")
@@ -33,7 +34,7 @@ def view_layout(out, *ins):
     """The layout of `out` given its node's input layouts (from `llvm_layout`)."""
     node = out.owner
     ins = list(ins) + [None] * (len(node.inputs) - len(ins))
-    return node_outputs(node, ins)[node.outputs.index(out)].layout
+    return node_outputs(node, ins, ctx=layout_ctx())[node.outputs.index(out)].layout
 
 
 # ------------------------------------------------------------------ rules
@@ -189,7 +190,9 @@ def test_scan_body_gets_row_layouts():
 def test_layout_check_catches_a_wrong_claim():
     x = pt.dmatrix("x")
     node = pt.exp(x).owner
-    unit = KernelModule.new("wrong_claim", CodegenOptions(check_layouts=True))
+    unit = KernelModule.new(
+        "wrong_claim", planner(), CodegenOptions(check_layouts=True)
+    )
     nf = build_node_function(unit, node, "node", input_layouts=[C(2)])
     build_kernel_wrapper(unit, nf)
     c = unit.module.compile()
@@ -205,11 +208,13 @@ def test_specialized_signature_passes_fewer_strides():
     node = pt.exp(x).owner
     from pytensor.link.llvm.planning.signature import node_signature
 
-    any_ = node_signature(node)
-    c = node_signature(node, input_layouts=[C(2)])
+    any_ = node_signature(node, ctx=layout_ctx())
+    c = node_signature(node, input_layouts=[C(2)], ctx=layout_ctx())
     assert len(any_.inputs[0].stride_axes) == 2 and c.inputs[0].stride_axes == ()
     sl = node_signature(
-        node, input_layouts=[Layout.make((None, None), (0, 1), (DYNAMIC, PACKED))]
+        node,
+        input_layouts=[Layout.make((None, None), (0, 1), (DYNAMIC, PACKED))],
+        ctx=layout_ctx(),
     )
     assert sl.inputs[0].stride_axes == (0,)
 
@@ -233,7 +238,7 @@ def test_compiled_graph_has_the_layouts_of_its_values():
 
 
 def _blocks(node, lays):
-    unit = KernelModule.new("t")
+    unit = KernelModule.new("t", planner())
     build_node_function(unit, node, "node", input_layouts=lays)
     labels = [
         ln.split(":")[0]
@@ -313,15 +318,15 @@ def test_declared_outputs():
     from pytensor.link.llvm.planning.signature import Passing
 
     x = pt.dmatrix("x")
-    (o,) = node_outputs((pt.exp(x.T)).owner, [T2])
+    (o,) = node_outputs((pt.exp(x.T)).owner, [T2], ctx=layout_ctx())
     assert (
         o.passing is Passing.CALLEE_SLOT
         and o.aliased_inputs == ()
         and str(o.layout) == "[P0, P1]"
     )
-    (o,) = node_outputs((pt.exp(x.T)).owner, [None])
+    (o,) = node_outputs((pt.exp(x.T)).owner, [None], ctx=layout_ctx())
     assert o.layout == C(2)
-    (o,) = node_outputs(x.T.owner, [C(2)])
+    (o,) = node_outputs(x.T.owner, [C(2)], ctx=layout_ctx())
     assert o.passing is Passing.CALLEE_SLOT
     assert o.aliased_inputs == (0,) and o.layout == T2
 
@@ -378,7 +383,7 @@ def test_view_layout_is_checked_at_run_time():
     node = BadTranspose()(x).owner
     v = rng.normal(size=(3, 4))
     for check in (False, True):
-        unit = KernelModule.new("bad", CodegenOptions(check_layouts=check))
+        unit = KernelModule.new("bad", planner(), CodegenOptions(check_layouts=check))
         nf = build_node_function(unit, node, "node", input_layouts=[C(2)])
         build_kernel_wrapper(unit, nf)
         c = unit.module.compile()
@@ -398,7 +403,7 @@ def test_kernels_choose_their_output_layouts():
 
     def declared(out, in_layouts):
         node = out.owner
-        (o,) = node_outputs(node, in_layouts)
+        (o,) = node_outputs(node, in_layouts, ctx=layout_ctx())
         return o
 
     x = pt.dmatrix("x")

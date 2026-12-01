@@ -38,16 +38,16 @@ if TYPE_CHECKING:
     from pytensor.graph.op import Op
     from pytensor.link.llvm.codegen.context import Codegen
     from pytensor.link.llvm.codegen.interface import EmitterInput, EmitterOutput
-    from pytensor.link.llvm.codegen.kernel_module import PlanGraph
+    from pytensor.link.llvm.planning.planner import Planner
 
 
 @dataclass(frozen=True)
 class LayoutContext:
     """What `llvm_layout` may use besides the node and its inputs' layouts."""
 
-    #: plans an inner graph for the layouts of its inputs, as codegen will run it
-    #: (`Planner.graph`); None where nothing plans (a node compiled on its own)
-    plan_graph: PlanGraph | None = None
+    #: plans inner graphs for the layouts of their inputs, as codegen will run them
+    #: (`Planner`)
+    planner: Planner
     #: the options of code generation
     options: CodegenOptions = field(default_factory=CodegenOptions)
 
@@ -58,7 +58,7 @@ def llvm_layout(
 ) -> list[Layout | None]:
     """Return the layout of each output of `node`, given its inputs' layouts (None for
     an output without one: not a tensor). `ctx` has what else it may need: an
-    OpFromGraph's emitter plans its graph (`ctx.plan_graph`), and the layouts are the
+    OpFromGraph's emitter plans its graph (`ctx.planner`), and the layouts are the
     plan's.
 
     This default (`default_layouts`): C for new memory, nothing known for an output

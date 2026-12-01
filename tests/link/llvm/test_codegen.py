@@ -311,11 +311,12 @@ def test_alias_metadata_on_array_accesses():
     # then doesn't reload the index (and vectorizes)
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
     from pytensor.link.llvm.codegen.node import build_node_function
+    from tests.link.llvm.test_aliasing import planner
 
     x = pt.matrix("x")
     i = pt.vector("i", dtype="int32")
     node = x[i].owner
-    unit = KernelModule.new("alias_test")
+    unit = KernelModule.new("alias_test", planner())
     build_node_function(unit, node, "gather")
     text = unit.module.ir()
     assert "!alias.scope" in text and "!noalias" in text and "!tbaa" in text

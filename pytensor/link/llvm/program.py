@@ -698,11 +698,11 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
     t0 = time.perf_counter()
     exceptions = ExceptionTable()
     modules = {
-        step: build_own_module(step, opts.codegen, planner.graph, exceptions, stats)
+        step: build_own_module(step, planner, opts.codegen, exceptions, stats)
         for step in steps
         if step.own_module
     }
-    unit = KernelModule.new("program", opts.codegen, planner.graph, exceptions, stats)
+    unit = KernelModule.new("program", planner, opts.codegen, exceptions, stats)
     unit.own_modules = modules
     profile = np.zeros(PROFILE_ITEMS + len(steps), dtype=np.uint64)
     # Returned outputs are handed over in any layout.

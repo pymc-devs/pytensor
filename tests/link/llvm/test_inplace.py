@@ -14,6 +14,7 @@ from pytensor.graph.basic import Apply
 from pytensor.graph.destroyhandler import DestroyHandler
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.op import Op
+from pytensor.tensor.blockwise import Blockwise
 
 
 pytest.importorskip("pytensor_llvm.ir")
@@ -31,7 +32,7 @@ from pytensor.link.llvm.planning.signature import (
 from pytensor.link.llvm.program import Options, build_program
 from pytensor.link.llvm.registry import llvm_emit
 from pytensor.link.numba.dispatch.basic import numba_funcify, numba_njit
-from tests.link.llvm.test_aliasing import created, step
+from tests.link.llvm.test_aliasing import created, layout_ctx, planner, step
 
 
 # (fused, a chain of Elemwise is one loop and has nothing to overwrite)
@@ -172,9 +173,9 @@ def test_an_output_may_be_the_input_it_overwrites():
     )
     assert inplace.op.destroy_map == {0: [0]}
     assert can_update_in_place(inplace, 0, 0)
-    (o,) = node_outputs(inplace, writable={0})
+    (o,) = node_outputs(inplace, writable={0}, ctx=layout_ctx())
     assert o.passing is R and o.aliased_inputs == (0,)
-    (o,) = node_outputs(inplace)
+    (o,) = node_outputs(inplace, ctx=layout_ctx())
     # without the planner's word: new memory
     assert o.passing is R and o.aliased_inputs == ()
 
@@ -267,7 +268,9 @@ def test_only_the_inputs_the_node_may_overwrite_are_writable():
         inputs[1].store(cg.b, 0.0, 0, 0)
 
     with pytest.raises(ValueError, match="storing into an input"):
-        build_node_function(KernelModule.new("m"), Two()(x, y).owner, "f", writable={0})
+        build_node_function(
+            KernelModule.new("m", planner()), Two()(x, y).owner, "f", writable={0}
+        )
     assert seen == [[True, False]]
 
 
@@ -359,3 +362,24 @@ def test_an_overwritten_value_lives_on_under_another_name():
     # overwriting the function's output: alive until the end
     steps = [step([0], [1], [P]), step([1], [2], [R], [(0,)])]
     assert created(plan_memory(steps, [0], [2], ()), 1).free_after is None
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_inner_graph_runs_readers_before_what_overwrites(batched):
+    # The unit's inner graph overwrites `exp(v)` in place after `dot` reads it. A
+    # data-only order of its outputs would run the overwrite first. Batched, the
+    # unit is the core op of a Blockwise.
+    v = pt.matrix("v")
+    t = pt.exp(v)
+    unit = OpFromGraph([v], [pt.dot(t, t), pt.set_subtensor(t[0], 0.0)], inline=False)
+    if batched:
+        unit = Blockwise(unit, signature="(m,m)->(m,m),(m,m)")
+    x = pt.tensor3("x") if batched else pt.matrix("x")
+    f, _ = compiled([x], unit(x))
+    xv = np.arange(18.0).reshape(2, 3, 3) / 20
+    xv = xv if batched else xv[0]
+    product, zeroed = f(xv)
+    expected_zeroed = np.exp(xv)
+    expected_zeroed[..., 0, :] = 0
+    np.testing.assert_allclose(product, np.exp(xv) @ np.exp(xv))
+    np.testing.assert_allclose(zeroed, expected_zeroed)

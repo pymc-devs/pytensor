@@ -222,11 +222,11 @@ def node_outputs(
     node: Apply,
     input_layouts: Sequence[Layout | None] | None = None,
     writable: Collection[int] = frozenset(),
-    ctx: LayoutContext | None = None,
+    *,
+    ctx: LayoutContext,
 ) -> list[Output]:
     """Return the `Output` of each output of `node`, from the layouts the code running
-    it gives them (`registry.node_layouts`, for `ctx`; default: one that plans
-    nothing).
+    it gives them (`registry.node_layouts`, for `ctx`).
 
     * Its layout is that one (every tensor output has one). New memory is allocated
       packed: in that layout, or for a layout declared to cover writing into an input
@@ -240,10 +240,10 @@ def node_outputs(
       time; else in a buffer the caller provides.
 
     `input_layouts`: the layout of each input (None where unknown)."""
-    from pytensor.link.llvm.registry import LayoutContext, node_layouts
+    from pytensor.link.llvm.registry import node_layouts
 
     input_layouts = known_layouts(node, input_layouts)
-    declared = node_layouts(node, input_layouts, ctx or LayoutContext())
+    declared = node_layouts(node, input_layouts, ctx)
     outputs: list[Output] = []
     for position, (var, layout) in enumerate(zip(node.outputs, declared, strict=True)):
         representation = repr_of(var.type)
@@ -303,7 +303,7 @@ def node_signature(
     node: Apply,
     input_layouts: Sequence[Layout | None] | None = None,
     *,
-    ctx: LayoutContext | None = None,
+    ctx: LayoutContext,
     folded: Mapping[int, float] | None = None,
     writable: Collection[int] = frozenset(),
     provided: Sequence[Layout | None] | None = None,
@@ -333,7 +333,7 @@ def node_signature(
     ]
     writable = frozenset(writable)
     resolved: list[Output] = []
-    for k, output in enumerate(node_outputs(node, input_layouts, writable, ctx)):
+    for k, output in enumerate(node_outputs(node, input_layouts, writable, ctx=ctx)):
         layout = None if provided is None else provided[k]
         if output.passing is Passing.CALLER_BUFFER and layout is not None:
             output = output.with_layout(layout)

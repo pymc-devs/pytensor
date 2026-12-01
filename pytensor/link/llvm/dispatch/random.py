@@ -270,7 +270,7 @@ def emit_core_draws(node, cg, inputs, outputs, core_shape: Array) -> None:
         core_layout(var, x.array.layout, len(x.broadcastable))
         for var, x in zip(op.dist_params(node), operands, strict=True)
     ]
-    core = cg.graph_function(graph_inputs, graph_outputs, layouts, name="draw")
+    core = cg.core_op_function(graph_inputs, graph_outputs, layouts, name="draw")
     batch_ndim = op.batch_ndim(node)
     shapes: list[list[ir.Value]] = [
         [],

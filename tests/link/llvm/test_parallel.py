@@ -12,9 +12,7 @@ from pytensor.compile.mode import get_mode
 ir = pytest.importorskip("pytensor_llvm.ir")
 pytensor_llvm = pytest.importorskip("pytensor_llvm")
 
-MODE = get_mode("LLVM").clone(
-    link_kwargs={"numba_fallback": False, "parallel": True}
-)
+MODE = get_mode("LLVM").clone(link_kwargs={"numba_fallback": False, "parallel": True})
 
 
 def test_region_captures_and_results():
@@ -84,11 +82,12 @@ def test_large_elemwise_and_reductions(static):
 def test_small_loops_have_no_region():
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
     from pytensor.link.llvm.codegen.node import build_node_function
+    from tests.link.llvm.test_aliasing import planner
 
     small = pt.tensor("s", shape=(10, 10))
     large = pt.tensor("l", shape=(1000, 1000))
     for var, expected in [(small, False), (large, True), (pt.dmatrix("d"), True)]:
-        unit = KernelModule.new("t")
+        unit = KernelModule.new("t", planner())
         build_node_function(unit, pt.exp(var).owner, "node")
         assert ("ptl_rt_parallel_for" in unit.module.ir()) is expected
 

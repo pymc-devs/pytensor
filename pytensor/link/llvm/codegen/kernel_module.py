@@ -9,19 +9,18 @@ their array constants, and the way inner graphs are planned.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from pytensor.graph.basic import Variable
 from pytensor.link.llvm.codegen.call import LinkTable
 from pytensor.link.llvm.codegen.errors import ExceptionTable
 from pytensor.link.llvm.codegen.types import ir
-from pytensor.link.llvm.layout import Layout
 
 
 if TYPE_CHECKING:
-    from pytensor.link.llvm.planning.plan import PlannedGraph, Step
+    from pytensor.link.llvm.planning.plan import Step
+    from pytensor.link.llvm.planning.planner import Planner
     from pytensor.link.llvm.planning.signature import Signature
     from pytensor.link.llvm.program import Stats
 
@@ -48,13 +47,6 @@ class CodegenOptions:
     numba_fallback: bool = True
 
 
-#: Plans an inner graph (a Scan's body, a Blockwise's core, a unit) for the layouts of
-#: its inputs: `Planner.graph`.
-type PlanGraph = Callable[
-    [Sequence[Variable], Sequence[Variable], Sequence[Layout | None]], PlannedGraph
-]
-
-
 @dataclass(eq=False)
 class KernelModule:
     """One LLVM module that becomes one kernel: what everything generated into it
@@ -62,8 +54,8 @@ class KernelModule:
 
     module: ir.Module
     options: CodegenOptions
-    #: how inner graphs are planned; None: code generated here can't run inner graphs
-    plan_graph: PlanGraph | None = None
+    #: how the inner graphs its code runs are planned
+    planner: Planner
     #: the module's link table: the kernels its code calls, its array constants
     links: LinkTable = field(default_factory=LinkTable)
     #: what it runs, for stats and perf maps
@@ -105,13 +97,14 @@ class KernelModule:
     def new(
         cls,
         name: str,
+        planner: Planner,
         options: CodegenOptions | None = None,
-        plan_graph: PlanGraph | None = None,
         exceptions: ExceptionTable | None = None,
         stats: Stats | None = None,
     ) -> KernelModule:
-        """A new, empty module named `name`; its error codes in `exceptions` (default:
-        a table of its own), what its code generation counts in `stats`."""
+        """A new, empty module named `name`, whose inner graphs `planner` plans; its
+        error codes in `exceptions` (default: a table of its own), what its code
+        generation counts in `stats`."""
         options = CodegenOptions() if options is None else options
         module = ir.Module(
             name, fastmath=options.fastmath, debug_info=options.debug_info
@@ -119,7 +112,7 @@ class KernelModule:
         return cls(
             module,
             options,
-            plan_graph,
+            planner,
             description=name,
             exceptions=ExceptionTable() if exceptions is None else exceptions,
             stats=stats,
@@ -162,4 +155,4 @@ def link(units: Sequence[KernelModule], opt_level: int = 3) -> None:
         unit.links.write_module_entries()
 
 
-__all__ = ["KERNEL", "NODE", "CodegenOptions", "KernelModule", "PlanGraph", "link"]
+__all__ = ["KERNEL", "NODE", "CodegenOptions", "KernelModule", "link"]

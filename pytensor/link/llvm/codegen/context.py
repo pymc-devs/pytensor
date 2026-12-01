@@ -25,9 +25,11 @@ from pytensor.scalar.basic import ScalarType
 
 
 if TYPE_CHECKING:
+    from pytensor.graph.fg import AbstractFunctionGraph
     from pytensor.link.llvm.codegen.call import LinkTable
     from pytensor.link.llvm.codegen.graph import GraphFunction
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
+    from pytensor.link.llvm.planning.plan import PlannedGraph
 
 
 #: Temporaries of a static size up to this many bytes are stack memory (`temp_memory`),
@@ -131,29 +133,39 @@ class Codegen:
 
     def graph_function(
         self,
-        inputs: Sequence[Variable],
-        outputs: Sequence[Variable],
+        fgraph: AbstractFunctionGraph,
         in_layouts: Sequence[Layout | None],
         name: str = "graph",
     ) -> GraphFunction:
-        """Prepare an inner graph (a Scan's loop body, a Blockwise's core, ...) to be
-        run from the function being generated. Run it with
-        `GraphFunction.emit_call`.
+        """Prepare the inner graph `fgraph` (a Scan's loop body, an OpFromGraph's
+        graph) to be run from the function being generated, its nodes in the order of
+        `fgraph.toposort()` (`Planner.graph`). Run it with `GraphFunction.emit_call`.
 
-        The graph goes from the variables `inputs` to the variables `outputs`.
         `in_layouts` gives the layout of each input as it will be passed (None for
         inputs that aren't tensors); the graph's code is specialized for them.
 
         This emits code for the graph's constants at the current point, so call it
         before a loop that runs the graph, not inside the loop. `name` is used to name
-        the LLVM functions of its nodes.
+        the LLVM functions of its nodes."""
+        body = self.unit.planner.graph(fgraph, in_layouts)
+        return self._graph_function(body, name)
 
-        Raises NotImplementedError if inner graphs can't be run here (no `plan_graph`)."""
+    def core_op_function(
+        self,
+        inputs: Sequence[Variable],
+        outputs: Sequence[Variable],
+        in_layouts: Sequence[Layout | None],
+        name: str = "core",
+    ) -> GraphFunction:
+        """Prepare the graph of an op applied by its `make_node` to the variables
+        `inputs` (a Blockwise's core op, a random variable's core draw) to be run like
+        `graph_function`'s (`Planner.core_op`)."""
+        body = self.unit.planner.core_op(inputs, outputs, in_layouts)
+        return self._graph_function(body, name)
+
+    def _graph_function(self, body: PlannedGraph, name: str) -> GraphFunction:
         from pytensor.link.llvm.codegen.graph import GraphFunction
 
-        if self.unit.plan_graph is None:
-            raise NotImplementedError("inner graphs here")
-        body = self.unit.plan_graph(inputs, outputs, in_layouts)
         return GraphFunction.bind(self, body, f"{self.name}_{name}")
 
     def temp_memory(self, nbytes: ir.Value) -> ir.Value:

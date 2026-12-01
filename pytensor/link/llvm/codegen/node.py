@@ -274,9 +274,17 @@ def build_node_function(
     provided: Sequence[Layout | None] | None = None,
 ) -> NodeFunction:
     """Build the function of `node` in `unit`, with the signature `node_signature`
-    gives for these arguments (see there)."""
+    gives for these arguments (see there), its inner graphs planned by `unit`'s
+    planner."""
+    from pytensor.link.llvm.registry import LayoutContext
+
     signature = node_signature(
-        node, input_layouts, folded=folded, writable=writable, provided=provided
+        node,
+        input_layouts,
+        ctx=LayoutContext(unit.planner, unit.options),
+        folded=folded,
+        writable=writable,
+        provided=provided,
     )
     return node_function(unit, name, node, signature)
 

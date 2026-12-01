@@ -24,12 +24,14 @@ from pytensor.link.llvm.planning.memory import (  # noqa: E402
     first_fit,
     plan_memory,
 )
+from pytensor.link.llvm.planning.planner import Planner  # noqa: E402
 from pytensor.link.llvm.planning.signature import (  # noqa: E402
     Output,
     Passing,
     Signature,
     node_outputs,
 )
+from pytensor.link.llvm.program import Options, Stats  # noqa: E402
 from pytensor.link.llvm.registry import llvm_emit, llvm_layout  # noqa: E402
 from pytensor.link.llvm.types import TensorRepr  # noqa: E402
 
@@ -39,21 +41,31 @@ P, R = Passing.CALLER_BUFFER, Passing.CALLEE_SLOT
 S = Frame.STACK
 
 
+def planner() -> Planner:
+    """A planner for a module or a signature built outside a program."""
+    return Planner(Options(), Stats())
+
+
+def layout_ctx():
+    """What an op's `llvm_layout` gets outside a program."""
+    return planner().ctx
+
+
 # ------------------------------------------------------------------ what the op says
 
 
 def test_how_an_output_comes_to_be_follows_from_the_op_and_the_type():
     x = pt.matrix("x")
     static = pt.tensor("s", shape=(3, 4))
-    (o,) = node_outputs(pt.exp(static).owner)
+    (o,) = node_outputs(pt.exp(static).owner, ctx=layout_ctx())
     assert o.passing is P and o.aliased_inputs == ()  # new memory of a known size
-    (o,) = node_outputs(pt.exp(x).owner)
+    (o,) = node_outputs(pt.exp(x).owner, ctx=layout_ctx())
     assert o.passing is R and o.aliased_inputs == ()  # new memory: the node allocates
-    (o,) = node_outputs(x.T.owner, [Layout.c(2)])
+    (o,) = node_outputs(x.T.owner, [Layout.c(2)], ctx=layout_ctx())
     assert (
         o.passing is R and o.aliased_inputs == (0,) and str(o.layout) == "[P0, P1]"
     )  # a view
-    (o,) = node_outputs(static.T.owner)
+    (o,) = node_outputs(static.T.owner, ctx=layout_ctx())
     assert o.passing is R and o.aliased_inputs == (0,)  # ... also with a static shape
 
 
@@ -176,7 +188,7 @@ pick = Pick()
 def test_an_output_may_alias_several_inputs():
     flag = pt.scalar("flag", dtype="int8")
     x, y = pt.vector("x"), pt.vector("y")
-    (o,) = node_outputs(pick(flag, x, y).owner)
+    (o,) = node_outputs(pick(flag, x, y).owner, ctx=layout_ctx())
     assert o.passing is R and o.aliased_inputs == (1, 2)
 
     xv, yv = np.arange(5.0), -np.arange(3.0)
@@ -233,12 +245,12 @@ def test_an_emitter_only_returns_views_the_op_declares():
     x = pt.vector("x", shape=(4,))
     v = np.arange(4.0)
     # with a view_map, the output may be a view
-    (o,) = node_outputs(Passes(True)(x).owner)
+    (o,) = node_outputs(Passes(True)(x).owner, ctx=layout_ctx())
     assert o.aliased_inputs == (0,)
     f = pytensor.function([x], Passes(True)(x) + 1, mode=STRICT)
     np.testing.assert_array_equal(f(v), v[::2] + 1)
     # without one, it is new memory, and the emitter has no view to return
-    (o,) = node_outputs(Passes(False)(x).owner)
+    (o,) = node_outputs(Passes(False)(x).owner, ctx=layout_ctx())
     assert o.aliased_inputs == ()
     with pytest.raises(ValueError, match="view_map doesn't list it"):
         pytensor.function([x], Passes(False)(x) + 1, mode=STRICT)

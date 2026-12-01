@@ -536,7 +536,7 @@ def emit_scan(
     for k, a in zip(op.inner_non_seqs(ins), non_sequences, strict=True):
         if isinstance(a, Array):
             body_layouts[k] = a.layout
-    body = cg.graph_function(fgraph.inputs, fgraph.outputs, body_layouts, name="body")
+    body = cg.graph_function(fgraph, body_layouts, name="body")
 
     # whether the body may produce each write tap straight into its row, decided once.
     # If only the run time decides, it writes into `aside` when it may not.

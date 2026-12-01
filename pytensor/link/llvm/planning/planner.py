@@ -10,7 +10,7 @@ OpFromGraph's graph). For each node, in order, it decides
 * the signature of its function, and with it the layouts of its outputs: what the code
   running it says for its inputs' layouts (`registry.node_layouts`: its emitter's
   `llvm_layout`, or the fallback's). An OpFromGraph's says them by planning its inner
-  graph (`LayoutContext.plan_graph`, `graph`). They are recorded as the nodes are
+  graph (`LayoutContext.planner`, `graph`). They are recorded as the nodes are
   planned in order; nothing decides them before;
 * whether its code is compiled in a module of its own (`Step.own_module`). That is a
   property of the graph (`Execution`): the program compiles each node in a module of
@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pytensor.compile.builders import Execution
+from pytensor.compile.builders import Execution, FinalizedOpFromGraph, OpFromGraph
 from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.traversal import io_toposort
 from pytensor.link.llvm.layout import Layout
@@ -99,13 +99,14 @@ class Values:
 
 class Planner:
     """Decides how every node of a graph runs (see the module). One planner plans one
-    program: its graph (`program`), and the inner graphs its code runs (`graph`)."""
+    program: its graph (`program`), and the inner graphs its code runs (`graph`,
+    `core_op`)."""
 
     opts: Options
     stats: Stats
     #: the values of the graphs planned, by value id
     values: Values
-    #: (inputs, outputs, layouts) -> PlannedGraph (`graph`)
+    #: what an inner graph was planned for -> PlannedGraph (`graph`, `core_op`)
     _graphs: dict[tuple, PlannedGraph]
 
     def __init__(self, options: Options, stats: Stats) -> None:
@@ -114,11 +115,12 @@ class Planner:
         self.values = Values()
         self._graphs = {}
         # (what an op's `llvm_layout` gets: inner graphs planned here)
-        self.ctx = LayoutContext(self.graph, options.codegen)
+        self.ctx = LayoutContext(self, options.codegen)
 
     def program(self, fgraph) -> PlannedGraph:
         """Plan the program's graph `fgraph`, compiling each node in a module of its own.
 
+        # TODO: We don't use the kernel ABI anymore, no need to special case scalars
         The inputs' layouts are what the `input_layout` option says. A scalar input
         arrives as a 0-d array
         (scalars don't cross the kernel ABI): its value id in `PlannedGraph.in_ids` is
@@ -159,41 +161,89 @@ class Planner:
             nodes, scope, in_ids, outputs, layouts, Execution.MODULE_PER_NODE
         )
 
-    def graph(self, inputs, outputs, in_layouts) -> PlannedGraph:
-        """Plan a graph that runs inside generated code, all in that code's module, in
-        the order of its data.
+    def graph(self, fgraph, in_layouts) -> PlannedGraph:
+        """Plan the inner graph `fgraph` (a Scan's loop body, an OpFromGraph's graph)
+        to run inside generated code, all in that code's module.
 
-        The graph goes from the variables `inputs` to the variables `outputs`.
-        `in_layouts` gives the layout of each input (None for inputs that aren't
-        tensors). Inputs that are constants stay constants of the graph.
+        Its nodes run in the order of `fgraph.toposort()`. When the graph has ops
+        that destroy their inputs, that is the order its DestroyHandler validated:
+        every node that reads a buffer runs before the node that overwrites it. An
+        order of the data alone could overwrite first. `in_layouts` gives the layout
+        of each input (None for inputs that aren't tensors).
 
         The result is cached: the same graph with the same input layouts is planned
         only once (the same OpFromGraph used twice is planned once)."""
+        key = (fgraph, tuple(in_layouts))
+        if key not in self._graphs:
+            self._graphs[key] = self._plan_inner(
+                fgraph.inputs, fgraph.outputs, fgraph.toposort(), in_layouts
+            )
+        return self._graphs[key]
+
+    def core_op(self, inputs, outputs, in_layouts) -> PlannedGraph:
+        """Plan the graph of an op applied by its `make_node` to the variables
+        `inputs` (a Blockwise's core op, a random variable's core draw) to run inside
+        generated code, all in that code's module.
+
+        `make_node` may add nodes that convert the inputs for the op (e.g. a
+        `ScalarFromTensor`); they all feed the op, so the order of the data is the
+        order they run in. Nothing reads a value after the op overwrites it.
+        `in_layouts` gives the layout of each input (None for inputs that aren't
+        tensors). Inputs that are constants stay constants of the graph.
+
+        An op that is a plain OpFromGraph applied directly to `inputs` is planned as
+        its graph's nodes, in the graph's order (`graph`), instead of as one node
+        that runs the graph. The code around runs it in a loop: this way the graph's
+        temporaries are the loop's, and memory of a static size too large for the
+        stack is taken once for the whole loop. Run as a node of its own, the graph
+        gets that memory when its function starts, which is in every iteration once
+        the function is inlined into the loop.
+
+        The result is cached like `graph`'s."""
         key = (tuple(inputs), tuple(outputs), tuple(in_layouts))
-        if key in self._graphs:
-            return self._graphs[key]
+        if key not in self._graphs:
+            nodes = io_toposort(inputs, outputs)
+            # A FinalizedOpFromGraph's implementation must be kept, so it isn't inlined.
+            match nodes:
+                case [node] if (
+                    isinstance(node.op, OpFromGraph)
+                    and not isinstance(node.op, FinalizedOpFromGraph)
+                    and node.inputs == list(inputs)
+                ):
+                    fgraph = node.op.fgraph
+                    planned = self._plan_inner(
+                        inputs,
+                        fgraph.outputs,
+                        fgraph.toposort(),
+                        in_layouts,
+                        read_as=fgraph.inputs,
+                    )
+                case _:
+                    planned = self._plan_inner(inputs, outputs, nodes, in_layouts)
+            self._graphs[key] = planned
+        return self._graphs[key]
+
+    def _plan_inner(
+        self, inputs, outputs, nodes, in_layouts, read_as=None
+    ) -> PlannedGraph:
+        """Plan the inner graph from the variables `inputs` to the variables
+        `outputs`, whose nodes run in the order of `nodes`. Inputs that are constants
+        stay constants of the graph. `read_as`: the variables the nodes read the
+        inputs as, if not `inputs` themselves (the inputs of an OpFromGraph's graph,
+        for `core_op`)."""
         values = self.values
-        scope: dict = {}
+        ids: dict = {}
         in_ids = [
-            values.of(v, scope) if isinstance(v, Constant) else values.new(v.type)
+            values.of(v, ids) if isinstance(v, Constant) else values.new(v.type)
             for v in inputs
         ]
-        scope.update(zip(inputs, in_ids, strict=True))
+        ids.update(zip(read_as or inputs, in_ids, strict=True))
         layouts: dict = {
             k: layout
             for k, layout in zip(in_ids, in_layouts, strict=True)
             if layout is not None and k not in values.consts
         }
-        body = self._plan(
-            io_toposort(inputs, outputs),
-            scope,
-            in_ids,
-            outputs,
-            layouts,
-            Execution.ONE_MODULE,
-        )
-        self._graphs[key] = body
-        return body
+        return self._plan(nodes, ids, in_ids, outputs, layouts, Execution.ONE_MODULE)
 
     # ------------------------------------------------------------ a graph
 

@@ -17,7 +17,6 @@ from pytensor.link.llvm.codegen.kernel_module import (
     NODE,
     CodegenOptions,
     KernelModule,
-    PlanGraph,
     link,
 )
 from pytensor.link.llvm.codegen.node import (
@@ -41,6 +40,7 @@ from pytensor.link.llvm.types import ScalarRepr, TensorRepr
 
 if TYPE_CHECKING:
     from pytensor.link.llvm.planning.plan import Step
+    from pytensor.link.llvm.planning.planner import Planner
     from pytensor.link.llvm.program import Stats
 
 
@@ -243,8 +243,8 @@ class CompiledNode:
 
 def build_own_module(
     step: Step,
+    planner: Planner,
     options: CodegenOptions,
-    plan_graph: PlanGraph,
     exceptions: ExceptionTable,
     stats: Stats | None = None,
 ) -> KernelModule:
@@ -262,7 +262,7 @@ def build_own_module(
         raise TypeError(f"{step.description} isn't compiled on its own")
     node = step.node
     unit = KernelModule.new(
-        f"node_{type(node.op).__name__}", options, plan_graph, exceptions, stats
+        f"node_{type(node.op).__name__}", planner, options, exceptions, stats
     )
     function = node_function(unit, NODE, node, step.signature, exported=True)
     unit.signature = step.signature
@@ -285,8 +285,12 @@ def compile_node(
 ) -> CompiledNode:
     """Compile one node as a kernel (for tests and one-node units).
     `provided`: layouts of the memory the caller will provide (default: as declared)."""
+    from pytensor.link.llvm.planning.planner import Planner
+    from pytensor.link.llvm.program import Options, Stats
+
+    options = Options(fastmath=fastmath)
     unit = KernelModule.new(
-        f"node_{type(node.op).__name__}", CodegenOptions(fastmath=fastmath)
+        f"node_{type(node.op).__name__}", Planner(options, Stats()), options.codegen
     )
     node_function = build_node_function(unit, node, "node", provided=provided)
     build_kernel_wrapper(unit, node_function)
