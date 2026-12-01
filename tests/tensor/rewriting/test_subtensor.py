@@ -24,6 +24,7 @@ from pytensor.tensor.rewriting.subtensor import (
     local_add_of_sparse_write,
     local_adv_idx_to_slice,
     local_advanced_read_of_write_constant_indices,
+    local_basic_read_of_write_constant_indices,
     local_blockwise_inc_subtensor,
     local_inc_subtensor_remove_broadcastable_index,
     local_join_subtensors,
@@ -2246,6 +2247,127 @@ class TestReadOfWriteConstantIndices:
         dx = np.arange(5.0)
         dv = np.array([10.0, 20.0, 30.0])
         np.testing.assert_allclose(f(dx, dv), dx[read_pos])
+
+
+class TestBasicReadOfWriteConstantIndices:
+    @staticmethod
+    def rewrite(inputs, out, include=None):
+        return utt.RewriteTester(
+            list(inputs),
+            [out],
+            include=include,
+            custom_rewrite=local_basic_read_of_write_constant_indices,
+        )
+
+    @pytest.mark.parametrize(
+        "length, write, read, expected",
+        [
+            # Full coverage (the first is #2691)
+            (None, np.s_[1:3], np.s_[2], lambda x, v: v[1]),
+            (None, np.s_[1:5], np.s_[2:4], lambda x, v: v[1:3]),
+            (6, np.s_[-4:], np.s_[-1], lambda x, v: v[3]),
+            # No coverage
+            (None, np.s_[1:3], np.s_[3:6], lambda x, v: x[3:6]),
+            (None, np.s_[2], np.s_[0], lambda x, v: x[0]),
+            # Partial coverage
+            (None, np.s_[1:3], np.s_[2:6], lambda x, v: x[2:6][:1].set(v[1:])),
+            (6, np.s_[2:5], np.s_[:-3], lambda x, v: x[:-3][2:].set(v[:1])),
+            (None, np.s_[2:4], np.s_[1:], lambda x, v: x[1:][1:3].set(v)),
+            (None, np.s_[2], np.s_[1:4], lambda x, v: x[1:4][1].set(v)),
+        ],
+    )
+    def test_vector(self, length, write, read, expected):
+        x = pt.vector("x", shape=(length,))
+        v = pt.tensor("v", shape=np.empty(6)[write].shape)
+        result = self.rewrite([x, v], x[write].set(v)[read])
+        result.assert_graph(expected(x, v))
+        result.assert_eval(np.arange(6.0), 10 + np.arange(6.0)[write])
+
+    def test_inc(self):
+        x, v = pt.matrix("x", shape=(6, 9)), pt.matrix("v", shape=(6, 3))
+        written = x[:, 4:7].inc(v)
+        for read, expected in [
+            (np.s_[:, 5:7], x[:, 5:7] + v[:, 1:]),
+            (np.s_[:, :2], x[:, :2]),
+            (np.s_[:, 2:6], x[:, 2:6][:, 2:].inc(v[:, :2])),
+            (np.s_[2, 6], x[2, 6] + v[2, 2]),
+        ]:
+            result = self.rewrite([x, v], written[read])
+            result.assert_graph(expected)
+            result.assert_eval(np.arange(54.0).reshape(6, 9), np.ones((6, 3)))
+
+    def test_mixed_axes(self):
+        x = pt.tensor3("x", shape=(4, 5, 6))
+        v = pt.matrix("v", shape=(2, 6))
+        i = pt.lscalar("i")
+        values = [np.arange(120.0).reshape(4, 5, 6), np.arange(12.0).reshape(2, 6), 1]
+        # The same symbolic index on one axis, constants on the others
+        written = x[i, 1:3].set(v)
+        for read, expected in [
+            (np.s_[i, 2, 3:], v[1, 3:]),
+            (np.s_[i, :, 0], x[i, :, 0][1:3].set(v[:, 0])),
+            (np.s_[i, 3:], x[i, 3:]),
+        ]:
+            result = self.rewrite([x, v, i], written[read], include="merge")
+            result.assert_graph(expected)
+            result.assert_eval(*values)
+        # A scalar write read through a slice of length one keeps the axis
+        result = self.rewrite([x, v, i], x[:2, 3].set(v)[1, 3:4])
+        result.assert_graph(pt.expand_dims(v[1], 0))
+        result.assert_eval(*values)
+
+    def test_broadcast_and_dtype(self):
+        x = pt.matrix("x", shape=(4, 5), dtype="float32")
+        v = pt.vector("v", shape=(5,), dtype="float64")
+        values = [np.ones((4, 5), dtype="float32"), np.arange(5.0) + 0.1]
+        result = self.rewrite([x, v], x[1:3].set(v)[2, 1:])
+        result.assert_graph(pt.cast(pt.alloc(v, 2, 5)[1, 1:], "float32"))
+        result.assert_eval(*values)
+        result = self.rewrite([x, v], x[1:3].inc(v)[2, 1:])
+        result.assert_graph(pt.cast(x[2, 1:] + pt.alloc(v, 2, 5)[1, 1:], "float32"))
+        result.assert_eval(*values)
+
+    def test_not_applied(self):
+        x, v = pt.vector("x", shape=(6,)), pt.vector("v", shape=(2,))
+        y, i = pt.vector("y"), pt.lscalar("i")
+        for out in [
+            x[1:3].set(v)[i],  # symbolic read
+            x[i : i + 2].set(v)[2],  # symbolic write
+            x[1:5:2].set(v)[3],  # step
+            x[1:3].set(v)[:],  # the read takes everything
+            x[:].inc(x)[2],  # the write takes everything
+            x[1:3].set(v)[7],  # out of bounds
+            y[-3:-1].set(v)[1:2],  # negative entries, unknown length
+        ]:
+            self.rewrite([x, y, v, i], out).assert_graph(out)
+        # A write that is built anyway: only a covered read of a set is free
+        for written, read, expected in [
+            (x[1:3].set(v), np.s_[2:6], None),
+            (x[1:3].inc(v), np.s_[2], None),
+            (x[1:3].set(v), np.s_[2], v[1]),
+        ]:
+            result = utt.RewriteTester(
+                [x, v],
+                [written[read], pt.exp(written)],
+                include=None,
+                custom_rewrite=local_basic_read_of_write_constant_indices,
+            )
+            result.assert_graph(
+                written[read] if expected is None else expected, pt.exp(written)
+            )
+
+    def test_gradient_of_slice(self):
+        """The zero-padded gradient of a slice, read through another slice."""
+        w = pt.matrix("w", shape=(6, 9))
+        g = pt.grad((w[:, 4:7] ** 2).sum(), w)[:, 5:8]
+        f = function([w], g, mode=get_default_mode().excluding("inplace"))
+        assert not any(
+            n.outputs[0].type.shape == (6, 9) for n in f.maker.fgraph.apply_nodes
+        )
+        w_value = np.arange(54.0).reshape(6, 9)
+        expected = np.zeros((6, 3))
+        expected[:, :2] = 2 * w_value[:, 5:7]
+        np.testing.assert_allclose(f(w_value), expected)
 
 
 class TestWriteOfWriteSameIndices:
