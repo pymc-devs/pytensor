@@ -1681,11 +1681,9 @@ def get_gcc_shared_library_arg():
 
 
 def std_include_dirs():
-    from setuptools._distutils.sysconfig import get_python_inc
-
     numpy_inc_dirs = [np.get_include()]
-    py_inc = get_python_inc()
-    py_plat_spec_inc = get_python_inc(plat_specific=True)
+    py_inc = sysconfig.get_path("include")
+    py_plat_spec_inc = sysconfig.get_path("platinclude")
     python_inc_dirs = (
         [py_inc] if py_inc == py_plat_spec_inc else [py_inc, py_plat_spec_inc]
     )
