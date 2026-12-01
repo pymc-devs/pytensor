@@ -28,6 +28,7 @@ from pytensor.link.c.cmodule import (
     GCC_compiler,
     ModuleCache,
     default_blas_ldflags,
+    std_include_dirs,
     std_lib_dirs_and_libs,
 )
 from pytensor.link.c.exceptions import CompileError
@@ -98,6 +99,16 @@ def test_compiler_error_names_missing_library(library, capsys, tmp_path):
         GCC_compiler.compile_str("module_name", "", location=tmp_path)
     reported = re.findall(r"library (.*) is not found\.", capsys.readouterr().out)
     assert reported == [library]
+
+
+def test_std_include_dirs_uses_python_install_scheme(tmp_path):
+    paths = {
+        "include": str(tmp_path / "include" / "python"),
+        "platinclude": str(tmp_path / "platform" / "include"),
+    }
+    with patch("pytensor.link.c.cmodule.sysconfig") as scheme:
+        scheme.get_path.side_effect = paths.__getitem__
+        assert set(paths.values()).issubset(std_include_dirs())
 
 
 @pytest.mark.parametrize(
