@@ -1,3 +1,5 @@
+from functools import partial
+
 import numpy as np
 import pytest
 
@@ -5,13 +7,20 @@ import pytensor.tensor as pt
 from tests.link.pytorch.test_basic import compare_pytorch_and_py
 
 
-@pytest.mark.parametrize("dtype", ["float64", "int64"])
+@pytest.mark.parametrize("dtype", ["float64", "int64", "uint8", "uint64"])
 @pytest.mark.parametrize("axis", [None, -1])
 def test_pytorch_CumOp(axis, dtype):
     a = pt.matrix("a", dtype=dtype)
     test_value = np.arange(9, dtype=dtype).reshape((3, 3))
+    if dtype == "uint64":
+        test_value[0, 0] = 2**63 + 1
     outs = [pt.cumsum(a, axis=axis), pt.cumprod(a, axis=axis)]
-    compare_pytorch_and_py([a], outs, [test_value])
+    compare_pytorch_and_py(
+        [a],
+        outs,
+        [test_value],
+        assert_fn=partial(np.testing.assert_array_equal, strict=True),
+    )
 
 
 @pytest.mark.parametrize("axis, repeats", [(0, (1, 2, 3)), (1, (3, 3)), (None, 3)])

@@ -44,7 +44,7 @@ from pytensor.tensor.math import sum as pt_sum
 from pytensor.tensor.shape import Shape_i
 from pytensor.tensor.subtensor import advanced_inc_subtensor, set_subtensor
 from pytensor.tensor.type import TensorType, dvector, int_dtypes, integer_dtypes
-from pytensor.tensor.utils import normalize_reduce_axis
+from pytensor.tensor.utils import normalize_reduce_axis, upcast_discrete_reduction_dtype
 from pytensor.tensor.variable import TensorVariable
 from pytensor.utils import LOCAL_BITWIDTH, PYTHON_INT_BITWIDTH
 
@@ -310,6 +310,8 @@ class CumOp(COp):
                 f"axis(={self.axis}) out of bounds for variable {x} with {x.type.ndim} ndims"
             )
 
+        if (dtype := upcast_discrete_reduction_dtype(x.dtype)) != x.dtype:
+            x = x.astype(dtype)
         return Apply(self, [x], [x.type()])
 
     def perform(self, node, inputs, output_storage):
@@ -392,6 +394,8 @@ def cumsum(x, axis=None):
     """Return the cumulative sum of the elements along a given `axis`.
 
     This wraps ``numpy.cumsum``.
+    The result and accumulator use ``int64`` for boolean and signed integer
+    inputs and ``uint64`` for unsigned integer inputs.
 
     Parameters
     ----------
@@ -418,6 +422,8 @@ def cumprod(x, axis=None):
     """Return the cumulative product of the elements along a given `axis`.
 
     This wraps ``numpy.cumprod``.
+    The result and accumulator use ``int64`` for boolean and signed integer
+    inputs and ``uint64`` for unsigned integer inputs.
 
     Parameters
     ----------
