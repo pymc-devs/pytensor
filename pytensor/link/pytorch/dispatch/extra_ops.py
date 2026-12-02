@@ -5,15 +5,20 @@ from pytensor.tensor.extra_ops import CumOp, Repeat, Unique
 
 
 @pytorch_funcify.register(CumOp)
-def pytorch_funcify_Cumop(op, **kwargs):
+def pytorch_funcify_Cumop(op, node, **kwargs):
     axis = op.axis
-    mode = op.mode
+    accumulate = torch.cumsum if op.mode == "add" else torch.cumprod
+
+    if node.outputs[0].dtype == "uint64":
+
+        def cumop_uint64(x):
+            # PyTorch's signed scan gives the same bits modulo 2**64.
+            return accumulate(x, dim=axis, dtype=torch.int64).to(torch.uint64)
+
+        return cumop_uint64
 
     def cumop(x):
-        if mode == "add":
-            return torch.cumsum(x, dim=axis)
-        else:
-            return torch.cumprod(x, dim=axis)
+        return accumulate(x, dim=axis)
 
     return cumop
 

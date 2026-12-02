@@ -223,6 +223,24 @@ class TestCumOp(utt.InferShapeTester):
             assert np.allclose(np.cumsum(a, axis=axis), s)
             assert np.allclose(np.cumprod(a, axis=axis), p)
 
+    @pytest.mark.parametrize("dtype", ["bool", "int8", "uint8", "float32"])
+    def test_dtype_promotion(self, dtype):
+        x = matrix(dtype=dtype)
+        a = np.array([[100, 100, 2], [0, 2, 0]], dtype=dtype)
+        expected_dtype = x.sum().dtype
+        outputs = [cumsum(x), cumprod(x), cumsum(x, axis=1), cumprod(x, axis=1)]
+        assert all(out.dtype == expected_dtype for out in outputs)
+
+        expected = [
+            np.cumsum(a, dtype=expected_dtype),
+            np.cumprod(a, dtype=expected_dtype),
+            np.cumsum(a, axis=1, dtype=expected_dtype),
+            np.cumprod(a, axis=1, dtype=expected_dtype),
+        ]
+        f = pytensor.function([x], outputs)
+        for actual, ref in zip(f(a), expected, strict=True):
+            np.testing.assert_array_equal(actual, ref, strict=True)
+
     def test_infer_shape(self):
         x = tensor3("x")
         a = np.random.random((3, 5, 2)).astype(config.floatX)

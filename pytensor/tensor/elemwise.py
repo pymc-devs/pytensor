@@ -35,6 +35,7 @@ from pytensor.tensor.utils import (
     broadcast_static_dim_lengths,
     import_func_from_string,
     normalize_reduce_axis,
+    upcast_discrete_reduction_dtype,
 )
 from pytensor.tensor.variable import TensorVariable
 from pytensor.utils import uniq, unzip
@@ -1399,16 +1400,7 @@ class CAReduce(COp):
                 uint32="uint64",
             ).get(idtype, idtype)
         elif dtype is None:
-            # If input has a discrete dtype, upcast it to 64
-            return dict(
-                bool="int64",
-                int8="int64",
-                int16="int64",
-                int32="int64",
-                uint8="uint64",
-                uint16="uint64",
-                uint32="uint64",
-            ).get(idtype, idtype)
+            return upcast_discrete_reduction_dtype(idtype)
         else:
             # The important is that the accumulator dtype does not
             # lose precision. Then, the result can be downcasted.
