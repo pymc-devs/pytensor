@@ -54,6 +54,27 @@ def test_tensorsolve():
     assert _allclose(n_z, t_z)
     assert n_z.dtype == Z.dtype
 
+    a_matrix = matrix("a_matrix", dtype="float64", shape=(6, 6))
+    b_vec = vector("b_vec", dtype="float64", shape=(6,))
+    a_value = np.eye(6) + 1
+    b_value = np.arange(6, dtype="float64")
+    solution = tensorsolve(a_matrix, b_vec)
+    assert solution.type.shape == (6,)
+    fn = function([a_matrix, b_vec], solution)
+    np.testing.assert_allclose(
+        fn(a_value, b_value), np.linalg.tensorsolve(a_value, b_value)
+    )
+
+    a_tensor = tensor4("a_tensor", dtype="float64", shape=(6, 1, 2, 3))
+    a_value = a_value.reshape(6, 1, 2, 3)
+    axes = (3, 2)
+    solution = tensorsolve(a_tensor, b_vec, axes=axes)
+    assert solution.type.shape == (1, 3, 2)
+    fn = function([a_tensor, b_vec], solution)
+    np.testing.assert_allclose(
+        fn(a_value, b_value), np.linalg.tensorsolve(a_value, b_value, axes=axes)
+    )
+
 
 class TestLstsq:
     def test_correct_solution(self):

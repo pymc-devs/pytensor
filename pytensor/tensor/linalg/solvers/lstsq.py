@@ -1,10 +1,13 @@
+from functools import partial
+
 import numpy as np
 
-from pytensor import scalar as ps
 from pytensor.graph.basic import Apply
 from pytensor.graph.op import Op
-from pytensor.tensor.basic import as_tensor_variable
-from pytensor.tensor.type import dmatrix, dvector, iscalar, matrix
+from pytensor.tensor.basic import as_tensor_variable, moveaxis
+from pytensor.tensor.linalg.solvers.general import solve
+from pytensor.tensor.reshape import join_dims, split_dims
+from pytensor.tensor.type import dmatrix, dvector, iscalar
 
 
 class Lstsq(Op):
@@ -36,63 +39,46 @@ class Lstsq(Op):
 lstsq = Lstsq()
 
 
-class TensorSolve(Op):
-    """
-    PyTensor utilization of numpy.linalg.tensorsolve
-    Class wrapper for tensorsolve function.
-
-    """
-
-    __props__ = ("axes",)
-
-    def __init__(self, axes=None):
-        self.axes = axes
-
-    def make_node(self, a, b):
-        a = as_tensor_variable(a)
-        b = as_tensor_variable(b)
-        out_dtype = ps.upcast(a.dtype, b.dtype)
-        x = matrix(dtype=out_dtype)
-        return Apply(self, [a, b], [x])
-
-    def perform(self, node, inputs, outputs):
-        (
-            a,
-            b,
-        ) = inputs
-        (x,) = outputs
-        x[0] = np.linalg.tensorsolve(a, b, self.axes)
-
-
 def tensorsolve(a, b, axes=None):
-    """
-    PyTensor utilization of numpy.linalg.tensorsolve.
+    """Solve the tensor equation ``a x = b``.
 
-    Solve the tensor equation ``a x = b`` for x.
-    It is assumed that all indices of `x` are summed over in the product,
-    together with the rightmost indices of `a`, as is done in, for example,
-    ``tensordot(a, x, axes=len(b.shape))``.
+    The trailing axes of `a` contract with all axes of the solution `x`,
+    as in ``tensordot(a, x, axes=x.ndim)``.
 
     Parameters
     ----------
-    a : array_like
-        Coefficient tensor, of shape ``b.shape + Q``. `Q`, a tuple, equals
-        the shape of that sub-tensor of `a` consisting of the appropriate
-        number of its rightmost indices, and must be such that
-        ``prod(Q) == prod(b.shape)`` (in which sense `a` is said to be
-        'square').
-    b : array_like
-        Right-hand tensor, which can be of any shape.
-    axes : tuple of ints, optional
-        Axes in `a` to reorder to the right, before inversion.
-        If None (default), no reordering is done.
+    a : TensorLike
+        Coefficient tensor with shape ``b.shape + Q`` after axis reordering,
+        where ``prod(Q) == prod(b.shape)``.
+    b : TensorLike
+        Right-hand side of the equation.
+    axes : tuple of int, optional
+        Distinct axes to move to the end of `a` in the given order.
+        By default, the axes keep their original order.
+
     Returns
     -------
-    x : ndarray, shape Q
-    Raises
-    ------
-    LinAlgError
-        If `a` is singular or not 'square' (in the above sense).
+    x : TensorVariable
+        Solution with shape ``Q``.
     """
 
-    return TensorSolve(axes)(a, b)
+    a = as_tensor_variable(a)
+    b = as_tensor_variable(b)
+    if axes is not None:
+        axes = tuple(axes)
+        a = moveaxis(a, axes, range(-len(axes), 0))
+
+    # Match NumPy's suffix rule, including when both inputs have the same rank.
+    solution_axes = range(a.ndim)[b.ndim - a.ndim :]
+    n_equation_axes = a.ndim - len(solution_axes)
+    solution_shape = tuple(a.shape[axis] for axis in solution_axes)
+
+    coefficients = join_dims(a, start_axis=n_equation_axes)
+    coefficients = join_dims(coefficients, n_axes=n_equation_axes)
+    solution = solve(coefficients, join_dims(b), b_ndim=1)
+    return split_dims(solution, solution_shape)
+
+
+def TensorSolve(axes=None):
+    """Return a tensor solve callable with preset axes."""
+    return partial(tensorsolve, axes=None if axes is None else tuple(axes))

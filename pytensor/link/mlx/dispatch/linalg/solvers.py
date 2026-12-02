@@ -20,8 +20,7 @@ def _from_column(out, b_ndim):
 @mlx_funcify.register(Solve)
 def mlx_funcify_Solve(op, node, **kwargs):
     assume_a = op.assume_a
-    a_dtype = getattr(mx, node.inputs[0].dtype)
-    b_dtype = getattr(mx, node.inputs[1].dtype)
+    dtype = getattr(mx, node.outputs[0].dtype)
 
     if assume_a != "gen":
         warnings.warn(
@@ -33,8 +32,8 @@ def mlx_funcify_Solve(op, node, **kwargs):
 
     def solve(a, b):
         out = mx.linalg.solve(
-            a.astype(stream=mx.cpu, dtype=a_dtype),
-            _as_column(b.astype(stream=mx.cpu, dtype=b_dtype), b_ndim),
+            a.astype(stream=mx.cpu, dtype=dtype),
+            _as_column(b.astype(stream=mx.cpu, dtype=dtype), b_ndim),
             stream=mx.cpu,
         )
         return _from_column(out, b_ndim)
