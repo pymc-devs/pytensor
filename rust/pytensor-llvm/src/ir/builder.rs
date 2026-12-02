@@ -1032,7 +1032,7 @@ impl Cx<'_> {
         self.open()?;
         let s = cstring(s);
         // SAFETY: creates a private global in this module.
-        let r = unsafe { c::LLVMBuildGlobalStringPtr(self.b, s.as_ptr(), c"str".as_ptr()) };
+        let r = unsafe { c::LLVMBuildGlobalString(self.b, s.as_ptr(), c"str".as_ptr()) };
         Ok(self.konst(r, Ty::Ptr))
     }
 
@@ -1957,7 +1957,11 @@ impl Cx<'_> {
     ) -> PyResult<Value> {
         self.open()?;
         let nbytes = self.i64_of("rt_alloc_result nbytes", nbytes)?;
-        if ctx.ty != Ty::Ptr || nbytes.ty != Ty::Int(64) || flags.ty != Ty::Ptr || owner.ty != Ty::Ptr {
+        if ctx.ty != Ty::Ptr
+            || nbytes.ty != Ty::Int(64)
+            || flags.ty != Ty::Ptr
+            || owner.ty != Ty::Ptr
+        {
             return err("rt_alloc_result(ctx: ptr, nbytes: i64, flags: ptr, owner: ptr)");
         }
         // SAFETY: an integer constant of this module's context.
@@ -1992,7 +1996,8 @@ impl Cx<'_> {
 
     fn rt_release(&self, ctx: Value, data: Value, owner: Value, flags: Value) -> PyResult<()> {
         self.open()?;
-        if ctx.ty != Ty::Ptr || data.ty != Ty::Ptr || owner.ty != Ty::Ptr || flags.ty != Ty::Int(32) {
+        if ctx.ty != Ty::Ptr || data.ty != Ty::Ptr || owner.ty != Ty::Ptr || flags.ty != Ty::Int(32)
+        {
             return err("rt_release(ctx: ptr, data: ptr, owner: ptr, flags: i32)");
         }
         let (f, fnty) = self.declare(
@@ -2001,7 +2006,12 @@ impl Cx<'_> {
             &Ty::Void,
             false,
         );
-        let mut raw = [self.v(&ctx)?, self.v(&data)?, self.v(&owner)?, self.v(&flags)?];
+        let mut raw = [
+            self.v(&ctx)?,
+            self.v(&data)?,
+            self.v(&owner)?,
+            self.v(&flags)?,
+        ];
         self.call_raw(fnty, f, &mut raw, &Ty::Void);
         Ok(())
     }

@@ -56,22 +56,30 @@ use faer::{MatMut, MatRef};
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 /// The element types of arrays.
 ///
+/// Elements are plain data: zerocopy checks that every bit pattern of the type is a
+/// value and that it has no padding (`FromBytes`, `IntoBytes`), so array memory can be
+/// read and written as elements. `bool` isn't one: only 0 and 1 are bools.
+///
 /// # Safety
-/// `DTYPE` is the dtype whose elements have exactly this type's representation, and
-/// every bit pattern of that size is a valid value.
-pub unsafe trait Element: Copy + Send + Sync + 'static {
+/// `DTYPE` is the dtype whose elements have exactly this type's representation (its
+/// size is checked where the impls are made).
+pub unsafe trait Element:
+    FromBytes + IntoBytes + Immutable + Copy + Send + Sync + 'static
+{
     const DTYPE: DType;
 }
 
 macro_rules! element {
     ($($t:ty => $d:ident),*) => {$(
-        // SAFETY: the numpy dtype of this primitive type; all bit patterns are valid.
+        // SAFETY: the numpy dtype of this primitive type.
         unsafe impl Element for $t {
             const DTYPE: DType = DType::$d;
         }
+        const _: () = assert!(size_of::<$t>() == DType::$d.itemsize());
     )*};
 }
 element!(f64 => Float64, f32 => Float32, i64 => Int64, i32 => Int32, i16 => Int16, i8 => Int8, u8 => Uint8, u16 => Uint16, u32 => Uint32, u64 => Uint64);

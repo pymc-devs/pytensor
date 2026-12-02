@@ -3,6 +3,12 @@
 //! We never hand LLVM IR to the JIT. Kernels are compiled to relocatable object files
 //! (in parallel, one LLVM context per kernel) and only the finished objects are linked
 //! here.
+//!
+//! Each linked object has a resource tracker of its own, held by its `Code`. Dropping
+//! the `Code` removes the object's machine code and symbols from the JIT. The compiled
+//! module owns its `Code` (`ir::CompiledModule`), and everything that may call into the
+//! code keeps that module alive (a program's function, the link tables of the modules
+//! calling it), so the code goes exactly when nothing can call it any more.
 
 pub mod perf;
 pub mod target;
@@ -11,14 +17,12 @@ use crate::runtime::math;
 use llvm_sys::error::*;
 use llvm_sys::orc2::lljit::*;
 use llvm_sys::orc2::*;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 
 pub struct Jit {
     jit: LLVMOrcLLJITRef,
     jd: LLVMOrcJITDylibRef,
-    symbols: HashMap<String, usize>,
 }
 
 // The LLJIT is internally synchronized; we additionally guard it with a Mutex.
@@ -134,19 +138,12 @@ impl Jit {
             let mu = LLVMOrcAbsoluteSymbols(pairs.as_mut_ptr(), pairs.len());
             check(LLVMOrcJITDylibDefine(jd, mu), "define Rust symbols")?;
 
-            Ok(Jit {
-                jit,
-                jd,
-                symbols: HashMap::new(),
-            })
+            Ok(Jit { jit, jd })
         }
     }
 
     /// Address of a symbol of an object added earlier.
     pub fn lookup(&mut self, name: &str) -> Result<usize, String> {
-        if let Some(a) = self.symbols.get(name) {
-            return Ok(*a);
-        }
         let n = CString::new(name).map_err(|e| e.to_string())?;
         let mut addr: LLVMOrcExecutorAddress = 0;
         // SAFETY: looking up a symbol in the live JIT.
@@ -156,15 +153,16 @@ impl Jit {
                 "lookup",
             )?
         };
-        self.symbols.insert(name.to_string(), addr as usize);
         Ok(addr as usize)
     }
 
-    /// Link an object file and return the address of `name`.
-    pub fn add_object(&mut self, name: &str, obj: &[u8], label: &str) -> Result<usize, String> {
+    /// Link an object file. Returns its `Code`, which keeps the object in the JIT until
+    /// it is dropped. `name` is a symbol of the object, looked up to link it now.
+    pub fn add_object(&mut self, name: &str, obj: &[u8], label: &str) -> Result<Code, String> {
         // SAFETY: `self.jit`/`self.jd` are the live LLJIT handles (we hold &mut via the
         // Mutex); the object bytes are copied into an LLVM-owned buffer the JIT takes.
         unsafe {
+            let code = Code(LLVMOrcJITDylibCreateResourceTracker(self.jd));
             let bufname = CString::new(name).unwrap();
             let buf = llvm_sys::core::LLVMCreateMemoryBufferWithMemoryRangeCopy(
                 obj.as_ptr() as *const _,
@@ -172,7 +170,7 @@ impl Jit {
                 bufname.as_ptr(),
             );
             check(
-                LLVMOrcLLJITAddObjectFile(self.jit, self.jd, buf),
+                LLVMOrcLLJITAddObjectFileWithRT(self.jit, code.0, buf),
                 "add object",
             )?;
             let mut addr: LLVMOrcExecutorAddress = 0;
@@ -180,9 +178,34 @@ impl Jit {
                 LLVMOrcLLJITLookup(self.jit, &mut addr, bufname.as_ptr()),
                 "lookup",
             )?;
-            self.symbols.insert(name.to_string(), addr as usize);
             crate::jit::perf::register_object(obj, name, addr as usize, label);
-            Ok(addr as usize)
+            Ok(code)
+        }
+    }
+}
+
+/// The code of an object linked into the JIT (`Jit::add_object`): its resource tracker.
+/// Dropping it removes the object's code and symbols from the JIT, so it must outlive
+/// every call into that code.
+pub struct Code(LLVMOrcResourceTrackerRef);
+
+// SAFETY: a resource tracker is only used to remove its resources and to release it,
+// which ORC synchronizes itself (its execution session's lock).
+unsafe impl Send for Code {}
+unsafe impl Sync for Code {}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        // Not under the `jit()` mutex: ORC synchronizes the removal itself, and a `Code`
+        // may be dropped while that mutex is held (when linking fails part way).
+        // SAFETY: the tracker of this `Code`, removed and released once.
+        unsafe {
+            let err = LLVMOrcResourceTrackerRemove(self.0);
+            if !err.is_null() {
+                // Leaving the code in the JIT is safe; there is no one to report to.
+                LLVMConsumeError(err);
+            }
+            LLVMOrcReleaseResourceTracker(self.0);
         }
     }
 }

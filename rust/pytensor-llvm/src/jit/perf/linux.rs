@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
+use zerocopy::{Immutable, IntoBytes};
 
 fn map_file() -> Option<&'static Mutex<File>> {
     static MAP: OnceLock<Option<Mutex<File>>> = OnceLock::new();
@@ -130,6 +131,60 @@ const JITDUMP_MAGIC: u32 = 0x4A69_5444;
 const JIT_CODE_LOAD: u32 = 0;
 const JIT_CODE_DEBUG_INFO: u32 = 2;
 
+// The fixed parts of the file and its records, written as they are in memory (the
+// format is in the machine's byte order). zerocopy checks they have no padding.
+
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct FileHeader {
+    magic: u32,
+    version: u32,
+    total_size: u32,
+    elf_mach: u32,
+    pad1: u32,
+    pid: u32,
+    timestamp: u64,
+    flags: u64,
+}
+
+/// Starts every record; `total_size` includes it.
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct RecordHeader {
+    id: u32,
+    total_size: u32,
+    timestamp: u64,
+}
+
+/// Followed by the function's name (NUL-terminated) and its code.
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct CodeLoad {
+    pid: u32,
+    tid: u32,
+    vma: u64,
+    code_addr: u64,
+    code_size: u64,
+    code_index: u64,
+}
+
+/// Followed by `nr_entry` entries.
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct DebugInfo {
+    code_addr: u64,
+    nr_entry: u64,
+}
+
+/// Followed by the file name (NUL-terminated).
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct DebugEntry {
+    addr: u64,
+    lineno: u32,
+    discrim: u32,
+}
+
 struct JitDump {
     file: std::io::BufWriter<File>,
     code_index: u64,
@@ -170,13 +225,17 @@ fn jitdump() -> Option<&'static Mutex<JitDump>> {
             file: std::io::BufWriter::new(file),
             code_index: 0,
         };
-        let mut h = Vec::with_capacity(40);
-        for v in [JITDUMP_MAGIC, 1, 40, elf_machine(), 0, std::process::id()] {
-            h.extend_from_slice(&v.to_ne_bytes());
-        }
-        h.extend_from_slice(&timestamp().to_ne_bytes());
-        h.extend_from_slice(&0u64.to_ne_bytes()); // flags
-        d.file.write_all(&h).ok()?;
+        let header = FileHeader {
+            magic: JITDUMP_MAGIC,
+            version: 1,
+            total_size: size_of::<FileHeader>() as u32,
+            elf_mach: elf_machine(),
+            pad1: 0,
+            pid: std::process::id(),
+            timestamp: timestamp(),
+            flags: 0,
+        };
+        d.file.write_all(header.as_bytes()).ok()?;
         Some(Mutex::new(d))
     })
     .as_ref()
@@ -202,28 +261,33 @@ fn timestamp() -> u64 {
 }
 
 impl JitDump {
-    fn record(&mut self, id: u32, body: &[u8]) {
-        let mut r = Vec::with_capacity(16 + body.len());
-        r.extend_from_slice(&id.to_ne_bytes());
-        r.extend_from_slice(&(16 + body.len() as u32).to_ne_bytes());
-        r.extend_from_slice(&timestamp().to_ne_bytes());
-        r.extend_from_slice(body);
-        let _ = self.file.write_all(&r);
+    /// Write a record of kind `id` whose body is `parts`, one after the other.
+    fn record(&mut self, id: u32, parts: &[&[u8]]) {
+        let body: usize = parts.iter().map(|p| p.len()).sum();
+        let header = RecordHeader {
+            id,
+            total_size: (size_of::<RecordHeader>() + body) as u32,
+            timestamp: timestamp(),
+        };
+        let _ = self.file.write_all(header.as_bytes());
+        for part in parts {
+            let _ = self.file.write_all(part);
+        }
     }
 
     fn code_load(&mut self, addr: u64, code: &[u8], name: &str) {
-        let mut b = Vec::with_capacity(40 + name.len() + 1 + code.len());
-        b.extend_from_slice(&std::process::id().to_ne_bytes());
-        // SAFETY: gettid has no preconditions (the syscall: glibc before 2.30 has no
-        // wrapper).
-        b.extend_from_slice(&(unsafe { libc::syscall(libc::SYS_gettid) } as u32).to_ne_bytes());
-        for v in [addr, addr, code.len() as u64, self.code_index] {
-            b.extend_from_slice(&v.to_ne_bytes());
-        }
-        b.extend_from_slice(name.as_bytes());
-        b.push(0);
-        b.extend_from_slice(code);
-        self.record(JIT_CODE_LOAD, &b);
+        let load = CodeLoad {
+            pid: std::process::id(),
+            // SAFETY: gettid has no preconditions (the syscall: glibc before 2.30 has
+            // no wrapper).
+            tid: unsafe { libc::syscall(libc::SYS_gettid) } as u32,
+            vma: addr,
+            code_addr: addr,
+            code_size: code.len() as u64,
+            code_index: self.code_index,
+        };
+        let parts: [&[u8]; 4] = [load.as_bytes(), name.as_bytes(), &[0], code];
+        self.record(JIT_CODE_LOAD, &parts);
         self.code_index += 1;
     }
 
@@ -233,17 +297,23 @@ impl JitDump {
         if entries.is_empty() {
             return;
         }
-        let mut b = Vec::new();
-        b.extend_from_slice(&addr.to_ne_bytes());
-        b.extend_from_slice(&(entries.len() as u64).to_ne_bytes());
-        for (a, line, file) in entries {
-            b.extend_from_slice(&a.to_ne_bytes());
-            b.extend_from_slice(&line.to_ne_bytes());
-            b.extend_from_slice(&0u32.to_ne_bytes()); // discriminator
-            b.extend_from_slice(file.as_bytes());
-            b.push(0);
+        let info = DebugInfo {
+            code_addr: addr,
+            nr_entry: entries.len() as u64,
+        };
+        let lines: Vec<DebugEntry> = entries
+            .iter()
+            .map(|&(addr, lineno, _)| DebugEntry {
+                addr,
+                lineno,
+                discrim: 0,
+            })
+            .collect();
+        let mut parts: Vec<&[u8]> = vec![info.as_bytes()];
+        for (line, (_, _, file)) in lines.iter().zip(entries) {
+            parts.extend([line.as_bytes(), file.as_bytes(), &[0]]);
         }
-        self.record(JIT_CODE_DEBUG_INFO, &b);
+        self.record(JIT_CODE_DEBUG_INFO, &parts);
     }
 }
 

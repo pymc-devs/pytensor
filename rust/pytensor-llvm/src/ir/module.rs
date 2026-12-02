@@ -555,16 +555,17 @@ pub fn compile_modules(
             .collect()
     });
     let mut j = crate::jit::jit().lock().unwrap_or_else(|e| e.into_inner());
-    let mut compile_s = Vec::with_capacity(prepared.len());
+    let mut linked = Vec::with_capacity(prepared.len());
     for (p, r) in prepared.iter().zip(results) {
         let (obj, secs) = r.map_err(PyRuntimeError::new_err)?;
-        compile_s.push(secs);
-        j.add_object(&p.symbols[0].1, &obj, &p.name)
+        let code = j
+            .add_object(&p.symbols[0].1, &obj, &p.name)
             .map_err(PyRuntimeError::new_err)?;
+        linked.push((code, secs));
     }
     let total_s = t0.elapsed().as_secs_f64();
     let mut out = Vec::with_capacity(prepared.len());
-    for (p, compile_s) in prepared.into_iter().zip(compile_s) {
+    for (p, (code, compile_s)) in prepared.into_iter().zip(linked) {
         let mut addresses = HashMap::new();
         for (name, sym) in p.symbols {
             addresses.insert(name, j.lookup(&sym).map_err(PyRuntimeError::new_err)?);
@@ -575,6 +576,7 @@ pub fn compile_modules(
             total_s,
             ir: p.ir,
             opt_level,
+            _code: code,
         });
     }
     Ok(out)
@@ -593,6 +595,10 @@ pub fn compile_many(
 }
 
 /// A compiled module: addresses of its exported functions.
+///
+/// It owns the module's code in the JIT: when the last reference to it goes, the code
+/// is removed (`jit::Code`). Whatever may call into the code must keep it, e.g. a
+/// program's function does through its keepalive.
 #[pyclass(module = "pytensor_llvm.ir", frozen)]
 pub struct CompiledModule {
     addresses: HashMap<String, usize>,
@@ -600,6 +606,7 @@ pub struct CompiledModule {
     total_s: f64,
     ir: String,
     opt_level: u32,
+    _code: crate::jit::Code,
 }
 
 #[pymethods]
@@ -922,8 +929,8 @@ fn with_module<T>(
 ) -> Result<T, String> {
     let text = cstring(ir);
     let name = cstring("ir");
-    // SAFETY: a private context and module, disposed on every path; parsing consumes the
-    // memory buffer; messages are freed.
+    // SAFETY: a private context, module and memory buffer, disposed on every path;
+    // parsing doesn't take the buffer, and messages are freed.
     unsafe {
         let ctx = c::LLVMContextCreate();
         let buf = c::LLVMCreateMemoryBufferWithMemoryRangeCopy(
@@ -933,7 +940,9 @@ fn with_module<T>(
         );
         let mut module = std::ptr::null_mut();
         let mut msg = std::ptr::null_mut();
-        if llvm_sys::ir_reader::LLVMParseIRInContext(ctx, buf, &mut module, &mut msg) != 0 {
+        let failed = llvm_sys::ir_reader::LLVMParseIRInContext2(ctx, buf, &mut module, &mut msg);
+        c::LLVMDisposeMemoryBuffer(buf);
+        if failed != 0 {
             let s = CStr::from_ptr(msg).to_string_lossy().into_owned();
             c::LLVMDisposeMessage(msg);
             c::LLVMContextDispose(ctx);

@@ -89,7 +89,9 @@ def test_generated_kernels_check_their_arguments_when_asked():
     )
     nf = build_node_function(unit, pt.exp(x).owner, "node")
     build_kernel_wrapper(unit, nf)
-    kernel = unit.module.compile().address("kernel")
+    # The compiled module must stay alive while its code is called.
+    compiled = unit.module.compile()
+    kernel = compiled.address("kernel")
     values = np.ones((2, 3))
     (result,) = ir.call_kernel(kernel, [values], [(f64, 2)])
     np.testing.assert_allclose(result, np.exp(values))

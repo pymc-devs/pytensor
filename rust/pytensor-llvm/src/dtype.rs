@@ -15,7 +15,7 @@ pub enum DType {
 }
 
 impl DType {
-    pub fn itemsize(self) -> usize {
+    pub const fn itemsize(self) -> usize {
         match self {
             DType::Float64 | DType::Int64 | DType::Uint64 => 8,
             DType::Float32 | DType::Int32 | DType::Uint32 => 4,

@@ -179,7 +179,11 @@ pub fn call_kernel<'py>(
                 if a.data.is_null() && shape.iter().product::<i64>() != 0 {
                     return Err(PyValueError::new_err(format!("output {k} was not set")));
                 }
-                let owner = if a.flags & PT_OWNED != 0 { a.owner } else { std::ptr::null_mut() };
+                let owner = if a.flags & PT_OWNED != 0 {
+                    a.owner
+                } else {
+                    std::ptr::null_mut()
+                };
                 res.push(to_numpy(py, &dt, a.data, &shape, &strides, owner)?);
             }
         }

@@ -11,6 +11,7 @@ use crate::abi::{OutputMode, OwnedBuf, PT_OWNED, PtArray};
 use crate::dtype::DType;
 use crate::kernels::{Config, Element, Kernel, entry};
 use crate::runtime::PtCtx;
+use zerocopy::IntoBytes;
 
 /// Bytes before and after the memory of a provided output, which must stay untouched.
 const GUARD: usize = 64;
@@ -62,12 +63,12 @@ impl In {
             shape.iter().product::<usize>(),
             "values for shape {shape:?}"
         );
-        let mut memory = memory(values.len() * gap * size_of::<T>());
-        let base = memory.as_mut_ptr() as *mut T;
-        for (k, &value) in values.iter().enumerate() {
-            // SAFETY: element `k * gap` of memory for `len * gap` elements of `T`,
-            // aligned for `T` (8-byte aligned, and no element type is larger).
-            unsafe { base.add(k * gap).write(value) };
+        let size = size_of::<T>();
+        let mut memory = memory(values.len() * gap * size);
+        let bytes = memory.as_mut_bytes();
+        for (k, value) in values.iter().enumerate() {
+            let at = k * gap * size;
+            bytes[at..at + size].copy_from_slice(value.as_bytes());
         }
         let strides = c_strides(shape, size_of::<T>())
             .into_iter()
@@ -169,9 +170,7 @@ impl Array {
         assert_eq!(self.dtype, T::DTYPE, "the output's dtype");
         self.bytes
             .chunks_exact(size_of::<T>())
-            // SAFETY: `size_of::<T>()` bytes of an element of `T`'s dtype, and every
-            // bit pattern of an `Element` is a value.
-            .map(|bytes| unsafe { (bytes.as_ptr() as *const T).read_unaligned() })
+            .map(|bytes| T::read_from_bytes(bytes).unwrap())
             .collect()
     }
 }

@@ -19,8 +19,8 @@
 //! hold anything, also nothing yet (a fresh output): kernels write before they read.
 
 use crate::abi::{
-    MAX_NDIM, OwnedBuf, PT_OWNED, PtArray, PtBuffer, bad_size, c_strides, checked_nbytes, is_c_contiguous,
-    validate_array,
+    MAX_NDIM, OwnedBuf, PT_OWNED, PtArray, PtBuffer, bad_size, c_strides, checked_nbytes,
+    is_c_contiguous, validate_array,
 };
 use crate::dtype::DType;
 use crate::layout::Layout;
