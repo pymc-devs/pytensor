@@ -4,7 +4,15 @@ import pytest
 from pytensor import function
 from pytensor.tensor.linalg import lstsq, tensorsolve
 from pytensor.tensor.math import _allclose
-from pytensor.tensor.type import lmatrix, lscalar, matrix, scalar, tensor4, vector
+from pytensor.tensor.type import (
+    lmatrix,
+    lscalar,
+    lvector,
+    matrix,
+    scalar,
+    tensor4,
+    vector,
+)
 from tests import unittest_tools as utt
 
 
@@ -78,18 +86,28 @@ def test_tensorsolve():
 
 class TestLstsq:
     def test_correct_solution(self):
-        x = lmatrix()
-        y = lmatrix()
-        z = lscalar()
-        b = lstsq(x, y, z)
-        f = function([x, y, z], b)
+        a_value = np.array([[2, 1], [3, 4], [1, 1]], dtype="int64")
+        b_value = np.array([[17, 20], [43, 50], [10, 11]], dtype="int64")
+        a = lmatrix("a")
+        b = lmatrix("b")
+        rcond = lscalar("rcond")
+        outputs = lstsq(a, b, rcond)
+        assert outputs[0].ndim == 2
 
-        TestMatrix1 = np.asarray([[2, 1], [3, 4]])
-        TestMatrix2 = np.asarray([[17, 20], [43, 50]])
-        TestScalar = np.asarray(1)
-        m0, _, rank, _ = f(TestMatrix1, TestMatrix2, TestScalar)
-        assert rank.dtype == "int32"
-        assert np.allclose(TestMatrix2, np.dot(TestMatrix1, m0))
+        f = function([a, b, rcond], outputs)
+        result = tuple(f(a_value, b_value, -1))
+        assert result[2].dtype == "int32"
+        np.testing.assert_equal(result, np.linalg.lstsq(a_value, b_value, -1))
+
+        b_vec = lvector("b_vec")
+        b_vec_value = b_value[:, 0]
+        outputs = lstsq(a, b_vec, rcond)
+        assert outputs[0].ndim == 1
+        f = function([a, b_vec, rcond], outputs)
+        np.testing.assert_equal(
+            tuple(f(a_value, b_vec_value, -1)),
+            np.linalg.lstsq(a_value, b_vec_value, -1),
+        )
 
     def test_wrong_coefficient_matrix(self):
         x = vector()
