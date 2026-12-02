@@ -11,6 +11,14 @@ from pytensor.tensor.type import dmatrix, dvector, iscalar
 
 
 class Lstsq(Op):
+    """Find the least-squares solution to ``A @ x = b``.
+
+    Returns the solution, residual sums of squares, numerical rank, and singular
+    values. The solution is a vector or matrix according to the rank of `b`.
+    For just the solution with the pseudoinverse's default cutoff, you can use
+    ``pt.linalg.pinv(A) @ b``.
+    """
+
     __props__ = ()
 
     def make_node(self, x, y, rcond):
@@ -21,7 +29,7 @@ class Lstsq(Op):
             self,
             [x, y, rcond],
             [
-                dmatrix(),
+                dvector() if y.ndim == 1 else dmatrix(),
                 dvector(),
                 iscalar(),
                 dvector(),
