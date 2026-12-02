@@ -45,6 +45,23 @@ def test_mlx_solve(assume_a, batch_shape):
         )
 
 
+@pytest.mark.parametrize(
+    "a_dtype, b_dtype", [("int32", "float32"), ("float32", "int32")]
+)
+def test_mlx_solve_mixed_dtypes(a_dtype, b_dtype):
+    a = pt.matrix("a", dtype=a_dtype)
+    b = pt.vector("b", dtype=b_dtype)
+    a_value = np.array([[4, 1], [1, 3]], dtype=a_dtype)
+    b_value = np.array([5, -2], dtype=b_dtype)
+
+    compare_mlx_and_py(
+        [a, b],
+        [pt.linalg.solve(a, b)],
+        [a_value, b_value],
+        assert_fn=partial(np.testing.assert_allclose, strict=True),
+    )
+
+
 @pytest.mark.parametrize("batch_shape", [(), (3,)], ids=["core", "batched"])
 @pytest.mark.parametrize(
     "unit_diagonal", [False, True], ids=["full_diagonal", "unit_diagonal"]
