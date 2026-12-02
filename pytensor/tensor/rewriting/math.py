@@ -119,6 +119,7 @@ from pytensor.tensor.subtensor import (
 )
 from pytensor.tensor.type import (
     complex_dtypes,
+    discrete_dtypes,
     uint_dtypes,
     values_eq_approx_remove_inf,
     values_eq_approx_remove_inf_nan,
@@ -2637,9 +2638,11 @@ def local_mul_to_sqr(fgraph, node):
 @register_canonicalize
 @node_rewriter([true_div, int_div])
 def local_div_by_one(fgraph, node):
-    """x / 1 -> x"""
+    """Simplify x / 1 and discrete x // 1 to x."""
     numerator, denominator = node.inputs
     if isinstance(denominator, TensorConstant) and denominator.unique_value == 1:
+        if node.op == int_div and node.outputs[0].dtype not in discrete_dtypes:
+            return None
         new_out = broadcast_like_elemwise(
             numerator, node, fgraph=fgraph, stack_trace=True
         )
