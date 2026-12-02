@@ -2662,14 +2662,6 @@ def _basic_index_span(idx, dim_length):
     return int(idx.start or 0), idx.stop, False
 
 
-def _same_basic_index(a, b):
-    """Whether two basic indices are the same scalar or slice, constant or not."""
-    if isinstance(a, slice) != isinstance(b, slice):
-        return False
-    a, b = ((i.start, i.stop, i.step) if isinstance(i, slice) else (i,) for i in (a, b))
-    return all(p is q for p, q in zip(a, b, strict=True))
-
-
 @register_canonicalize("shape_unsafe")
 @register_specialize("shape_unsafe")
 @node_rewriter([Subtensor])
@@ -2714,7 +2706,7 @@ def local_basic_read_of_write_constant_indices(fgraph, node):
     for (r, w), dim_length in zip(
         zip_longest(read_indices, write_indices, fillvalue=whole), x.type.shape
     ):
-        if _same_basic_index(r, w):
+        if r == w:
             if isinstance(r, slice):
                 v_index.append(whole)
                 target_index.append(whole)
