@@ -4151,33 +4151,18 @@ class TestIntDivByOne:
         ]
         assert len(divs) == 0
 
-    def test2(self):
-        # Simple test case for removing dividing by 1
-        y = tensor4("y")
-        z = y // 1
-        f = function([y], z, mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        divs = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.IntDiv)
-        ]
-        assert len(divs) == 0
+    @pytest.mark.parametrize("denominator", [1, np.ones(4, dtype="int8")])
+    def test_integer_floor_division(self, denominator):
+        x = ivector("x")
+        f = function([x], x // denominator, mode=self.mode)
+        assert all(node.op != int_div for node in f.maker.fgraph.toposort())
 
-    def test3(self):
-        # Simple test case for removing dividing by a tensor of ones
-        y = tensor4("y")
-        z = y // np.ones((2, 2, 2, 2))
-        f = function([y], z, mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        divs = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.IntDiv)
-        ]
-        assert len(divs) == 0
+    @pytest.mark.parametrize("denominator", [1, np.ones(4)])
+    def test_float_floor_division(self, denominator):
+        x = dvector("x")
+        f = function([x], x // denominator, mode=self.mode)
+        values = np.array([-2.3, -0.5, 0.5, 1.7])
+        np.testing.assert_array_equal(f(values), values // denominator)
 
 
 @pytest.mark.parametrize("t", [scalar, ivector, ftensor4])
