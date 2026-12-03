@@ -2834,8 +2834,13 @@ def local_sum_of_basic_write(fgraph, node):
     [old_out] = node.outputs
     x_dtype = x.type.dtype
     is_set = write_op.set_instead_of_inc
-    if not is_set and x_dtype in discrete_dtypes and old_out.type.dtype != x_dtype:
-        # An integer store wraps around before the sum widens it
+    if (
+        not is_set
+        and x_dtype in discrete_dtypes
+        and (old_out.type.dtype != x_dtype or v.type.dtype not in discrete_dtypes)
+    ):
+        # An integer store wraps around before the sum widens it, and truncates
+        # x + v, not v
         return None
 
     # Reduce the values as broadcast over the original written region.
