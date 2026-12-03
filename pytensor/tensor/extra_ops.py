@@ -1453,6 +1453,8 @@ _runtime_broadcast_assert = Assert("Could not broadcast dimensions.")
 def broadcast_shape(*arrays, **kwargs) -> tuple[ps.ScalarVariable, ...]:
     """Compute the shape resulting from broadcasting arrays.
 
+    With no inputs, return the rank-zero shape ``()``.
+
     Parameters
     ----------
     *arrays: TensorVariable
@@ -1499,7 +1501,7 @@ def broadcast_shape_iter(
     one = pytensor.scalar.ScalarConstant(pytensor.scalar.int64, 1)
 
     if arrays_are_shapes:
-        max_dims = max(len(a) for a in arrays)
+        max_dims = max((len(a) for a in arrays), default=0)
 
         array_shapes = [
             (one,) * (max_dims - len(a))
@@ -1512,7 +1514,7 @@ def broadcast_shape_iter(
             for a in arrays
         ]
     else:
-        max_dims = max(a.ndim for a in arrays)
+        max_dims = max((a.ndim for a in arrays), default=0)
 
         _arrays = tuple(ptb.as_tensor_variable(a) for a in arrays)
 
