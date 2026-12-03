@@ -12,6 +12,7 @@ introduces the interface the implementation is written with, `pytensor_llvm.ir`,
 then uses it for a small tensor op and a scalar op, and explains layouts (what the
 backend knows about the strides of each array, and how an op takes part in that),
 views and writing over inputs, temporary memory and random variables.
+See {ref}`libdoc_link_llvm_getting_started` for installation and the test command.
 {doc}`/library/link/llvm` explains why things are the way they are; this page
 only shows how to use them.
 

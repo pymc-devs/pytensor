@@ -23,6 +23,7 @@ PyTensor defines the following modes by name:
 - ``NUMBA``: Apply all relevant related rewrites and compile the whole graph using Numba.
 - ``JAX``: Apply all relevant rewrites and compile the whole graph using JAX.
 - ``PYTORCH`` Apply all relevant rewrites and compile the whole graph using PyTorch compile.
+- ``LLVM`` compiles supported graphs directly to LLVM. See :ref:`libdoc_link_llvm_getting_started`.
 - ``'DebugMode'``: A mode for debugging. See :ref:`DebugMode <debugmode>` for details.
 - ``'NanGuardMode``: :ref:`Nan detector <nanguardmode>`
 - ``'DEBUG_MODE'``: Deprecated. Use the string DebugMode.

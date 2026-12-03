@@ -7,6 +7,77 @@ incompatibly without notice, and it is not ready for real work. PyTensor warns t
 first time a function is compiled with it.
 :::
 
+(libdoc_link_llvm_getting_started)=
+## Getting started
+
+LLVM is an opt-in CPU backend. It uses a separate package, `pytensor-llvm`, which
+provides the `pytensor_llvm` Python extension. Install it in the same environment as
+PyTensor to use `mode="LLVM"`. Use a Python version supported by your PyTensor checkout.
+
+### Install a wheel
+
+CI builds `llvm-wheel-*` artifacts for Linux x86-64, Linux AArch64, macOS arm64, and
+Windows x86-64. Download and unpack the artifact for your platform from a run that
+matches your PyTensor checkout. From the repository root, install PyTensor and the
+wheel, replacing the example path with the downloaded `.whl` file.
+[LLVM backend CI workflow](https://github.com/pymc-devs/pytensor/actions/workflows/llvm.yml)
+
+```bash
+python -m pip install -e ".[numba]" /path/to/pytensor_llvm.whl
+```
+
+### Build from source
+
+Use a PyTensor source checkout, a stable Rust toolchain, a native compiler and linker,
+and LLVM 23.1 development files. The CI build pins the patch version in
+`rust/pytensor-llvm/llvm-version.txt`. Set `LLVM_SYS_231_PREFIX` to the LLVM installation
+prefix containing `bin/llvm-config`, then install from the repository root. The build
+uses Maturin through pip.
+
+```bash
+export LLVM_SYS_231_PREFIX=/path/to/llvm
+python -m pip install -e ".[numba]" ./rust/pytensor-llvm
+```
+
+On Windows, set the prefix in a Visual Studio Developer PowerShell with
+`$env:LLVM_SYS_231_PREFIX = 'C:\path\to\llvm'` and run the same pip command there.
+The CI script `rust/pytensor-llvm/ci/build-llvm.sh` can build the pinned LLVM from source
+with a C/C++ toolchain, CMake, and Ninja.
+
+### Compile a function
+
+```python
+import numpy as np
+import pytensor
+import pytensor.tensor as pt
+
+x = pt.dvector("x")
+f = pytensor.function([x], 2 * x + 1, mode="LLVM")
+np.testing.assert_array_equal(f(np.array([1.0, 2.0])), [3.0, 5.0])
+```
+
+The backend supports dense booleans, integers, `float32`, and `float64`. Compile graphs
+that use `float16`, complex dtypes, sparse tensors, or typed lists with another mode.
+LLVM can call existing Numba implementations for some ops that lack a native lowering.
+When testing a new LLVM emitter, disable that fallback with
+`get_mode("LLVM").clone(link_kwargs={"numba_fallback": False})`.
+
+LLVM keeps random state on the compiled program. To seed its draws, call
+`f.maker.linker.program.seed(123)` on the function that draws them.
+
+### Run the backend tests
+
+Run these commands from the repository root in the environment where you installed the
+extension.
+
+```bash
+python -c "import pytensor_llvm, pytensor_llvm.ir, pytensor_llvm.runtime"
+python -m pip install pytest pytest-mock pytest-benchmark
+python -m pytest tests/link/llvm
+```
+
+## Backend design
+
 The graph stays in PyTensor. Code is generated from Python: a dispatch function per Op
 emits LLVM IR through a small wrapper around LLVM (`pytensor_llvm.ir`), using the real
 node — its types, constants, `view_map`/`destroy_map`, `infer_shape`. Rust provides the
@@ -189,7 +260,7 @@ verify the layouts it was specialized for, to test the inference.
 The LLVM function of a node (or of a compiled unit) has one argument per input and
 output:
 
-```llvm
+```text
 define internal i32 @f(ptr %ctx, ptr %config, <inputs>, <outputs>)
 ```
 
