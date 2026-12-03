@@ -36,8 +36,9 @@ class JAXOp(Op):
     This example defines a simple function that sums the input array with a dynamic shape.
 
     >>> import numpy as np
-    >>> import jax
     >>> import jax.numpy as jnp
+    >>> import pytensor
+    >>> import pytensor.tensor as pt
     >>> from pytensor.tensor import TensorType
     >>>
     >>> # Create the jax function that sums the input array.
@@ -252,22 +253,23 @@ def wrap_jax(jax_function=None, *, allow_eval=True):
     --------
 
     >>> import jax.numpy as jnp
+    >>> import pytensor
     >>> import pytensor.tensor as pt
     >>> from pytensor import wrap_jax
     >>> @wrap_jax
     ... def add(x, y):
     ...     return jnp.add(x, y)
-    >>> x = pt.scalar("x")
-    >>> y = pt.scalar("y")
+    >>> x = pt.scalar("x", dtype="float32")
+    >>> y = pt.scalar("y", dtype="float32")
     >>> result = add(x, y)
     >>> f = pytensor.function([x, y], [result])
     >>> print(f(1, 2))
-    [array(3.)]
+    [array(3., dtype=float32)]
 
     We can also pass arbitrary jax pytree structures as inputs and outputs:
 
-    >>> import jax
     >>> import jax.numpy as jnp
+    >>> import pytensor
     >>> import pytensor.tensor as pt
     >>> from pytensor import wrap_jax
     >>> @wrap_jax
@@ -275,24 +277,25 @@ def wrap_jax(jax_function=None, *, allow_eval=True):
     ...     return {
     ...         "sum": jnp.add(x, y) * scale,
     ...     }
-    >>> x = pt.vector("x", shape=(3,))
-    >>> y = pt.vector("y", shape=(3,))
+    >>> x = pt.vector("x", dtype="float32", shape=(3,))
+    >>> y = pt.vector("y", dtype="float32", shape=(3,))
     >>> result = complex_function(x, y, scale=2.0)
     >>> f = pytensor.function([x, y], [result["sum"]])
 
     Or Equinox modules:
 
-    >>> x = pt.tensor("x", shape=(3,))  # doctest +SKIP
-    >>> y = pt.tensor("y", shape=(3,))  # doctest +SKIP
-    >>> import equinox as eqx  # doctest +SKIP
-    >>> mlp = eqx.nn.MLP(
+    >>> import jax  # doctest: +SKIP
+    >>> import equinox as eqx  # doctest: +SKIP
+    >>> x = pt.tensor("x", shape=(3,))  # doctest: +SKIP
+    >>> y = pt.tensor("y", shape=(3,))  # doctest: +SKIP
+    >>> mlp = eqx.nn.MLP(  # doctest: +SKIP
     ...     3, 3, 3, depth=2, activation=jnp.tanh, key=jax.random.key(0)
-    ... )  # doctest +SKIP
-    >>> mlp = eqx.tree_at(lambda m: m.layers[0].bias, mlp, y)  # doctest +SKIP
-    >>> @wrap_jax  # doctest +SKIP
-    ... def neural_network(x, mlp):  # doctest +SKIP
-    ...     return mlp(x)  # doctest +SKIP
-    >>> out = neural_network(x, mlp)  # doctest +SKIP
+    ... )
+    >>> mlp = eqx.tree_at(lambda m: m.layers[0].bias, mlp, y)  # doctest: +SKIP
+    >>> @wrap_jax  # doctest: +SKIP
+    ... def neural_network(x, mlp):
+    ...     return mlp(x)
+    >>> out = neural_network(x, mlp)  # doctest: +SKIP
 
     If the input shapes are not fully determined, and valid
     input shapes cannot be inferred by evaluating the inputs either,
@@ -300,14 +303,16 @@ def wrap_jax(jax_function=None, *, allow_eval=True):
 
     >>> import jax.numpy as jnp
     >>> import pytensor.tensor as pt
+    >>> from pytensor import wrap_jax
     >>> @wrap_jax
     ... def add(x, y):
     ...     return jnp.add(x, y)
     >>> x = pt.vector("x")  # shape is not fully determined
     >>> y = pt.vector("y")  # shape is not fully determined
     >>> result = add(x, y)
-    ValueError: Could not compile a function to infer example shapes. Please provide inputs with fully determined shapes by calling pt.specify_shape.
+    Traceback (most recent call last):
     ...
+    ValueError: Could not compile a function to infer example shapes. Please provide inputs with fully determined shapes by calling pt.specify_shape.
     """
 
     def decorator(func):
