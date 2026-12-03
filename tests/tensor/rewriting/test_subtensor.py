@@ -2318,7 +2318,7 @@ class TestBasicReadOfWriteConstantIndices:
         """The zero-padded gradient of a slice, read through another slice."""
         w = pt.matrix("w", shape=(6, 9))
         g = pt.grad((w[:, 4:7] ** 2).sum(), w)[:, 5:8]
-        f = function([w], g, mode=get_default_mode().excluding("inplace"))
+        f = function([w], g, mode=get_mode("FAST_RUN").excluding("inplace"))
         assert not any(
             n.outputs[0].type.shape == (6, 9) for n in f.maker.fgraph.apply_nodes
         )
