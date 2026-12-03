@@ -2738,6 +2738,8 @@ def roll(x, shift, axis=None):
         Output tensor, with the same shape as ``x``.
 
     """
+    from pytensor.tensor.math import maximum
+
     _x = as_tensor_variable(x)
     if axis is None:
         if _x.ndim > 1:
@@ -2749,10 +2751,8 @@ def roll(x, shift, axis=None):
     if axis < 0:
         axis += _x.ndim
 
-    # Shift may be larger than the size of the axis. If so, since the
-    # roll operation is cyclic, we can take the shift modulo the size
-    # of the axis
-    shift = shift % _x.shape[axis]
+    # Normalize the shift, using a divisor of one for an empty axis.
+    shift = shift % maximum(_x.shape[axis], 1)
 
     # A slice of all elements in a dimension ':'
     allslice = slice(None)
