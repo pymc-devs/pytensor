@@ -2797,12 +2797,12 @@ def _sum_of_basic_write(fgraph, node):
 
     .. code::
 
-        x[:, 1:3].set(v).sum(axis=0) -> x.sum(axis=0)[1:3].set(v.sum(axis=0))
-        x[:, 1:3].inc(v).sum(axis=0) -> x.sum(axis=0)[1:3].inc(v.sum(axis=0))
+        zeros[:, 1:3].set(v).sum(axis=0) -> zeros.sum(axis=0)[1:3].set(v.sum(axis=0))
+        x[:, 1:3].inc(v).sum(axis=0)     -> x.sum(axis=0)[1:3].inc(v.sum(axis=0))
 
     Each reduced slice lies entirely inside or outside the write. Moving the
-    write after the sum avoids building the full updated array. A constant
-    base can be folded by ``local_careduce_of_alloc``. The smaller write also
+    write after the sum avoids building the full updated array. A set needs a
+    constant base, whose sum ``local_careduce_of_alloc`` folds. The smaller write also
     lets read-of-write rewrites and ``local_add_of_sparse_write`` simplify the
     result further.
     """
@@ -2833,6 +2833,11 @@ def _sum_of_basic_write(fgraph, node):
     [old_out] = node.outputs
     x_dtype = x.type.dtype
     is_set = write_op.set_instead_of_inc
+    if is_set and not (
+        isinstance(x, Constant) or (x.owner and isinstance(x.owner.op, Alloc))
+    ):
+        # sum(x) would also sum what the set overwrites, unless it folds
+        return None
     if (
         not is_set
         and x_dtype in discrete_dtypes
