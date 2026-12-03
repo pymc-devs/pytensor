@@ -32,7 +32,13 @@ from pytensor.link.llvm.planning.signature import (
 from pytensor.link.llvm.program import Options, build_program
 from pytensor.link.llvm.registry import llvm_emit
 from pytensor.link.numba.dispatch.basic import numba_funcify, numba_njit
-from tests.link.llvm.test_aliasing import created, layout_ctx, planner, step
+from tests.link.llvm.test_aliasing import (
+    check_memory_plan,
+    created,
+    layout_ctx,
+    planner,
+    step,
+)
 
 
 # (fused, a chain of Elemwise is one loop and has nothing to overwrite)
@@ -355,7 +361,7 @@ def test_an_overwritten_value_lives_on_under_another_name():
     ]
     memory = plan_memory(steps, [0], [4], ())
     assert created(memory, 1).free_after == 3  # alive until 2 was read
-    assert memory.place_in_frame(1) != memory.place_in_frame(3)
+    check_memory_plan(memory, steps, [4])
 
     # overwriting the function's output: alive until the end
     steps = [step([0], [1], [P]), step([1], [2], [R], [(0,)])]

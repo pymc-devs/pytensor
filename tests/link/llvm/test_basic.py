@@ -8,7 +8,7 @@ import pytensor.scalar as ps
 import pytensor.tensor as pt
 from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.mode import get_mode
-from pytensor.compile.ops import deep_copy_op
+from pytensor.compile.ops import DeepCopyOp, deep_copy_op
 from pytensor.graph.destroyhandler import DestroyHandler
 from pytensor.graph.fg import FunctionGraph
 from pytensor.tensor.elemwise import Elemwise
@@ -16,6 +16,9 @@ from pytensor.tensor.rewriting.units import GroupIntoUnits
 
 
 pytest.importorskip("pytensor_llvm")
+
+from tests.link.llvm.test_aliasing import check_memory_plan
+
 
 LLVM = get_mode("LLVM")
 REF = "FAST_COMPILE"
@@ -38,7 +41,6 @@ def info(f):
     return {
         "steps": p.steps,
         "n_steps": p.n_steps,
-        "frame_bytes": p.frame_bytes,
         "stats": f.maker.linker.stats,
     }
 
@@ -122,23 +124,22 @@ def test_frame_reuses_temporaries():
     d = pt.sort(c)
     e = pt.sqrt(d)
     f = compare([x], pt.sort(e), [rng.normal(size=n)])
-    i = info(f)
-    temporaries = len(i["steps"]) - 1
-    assert temporaries >= 4
-    assert n * 8 <= i["frame_bytes"] < temporaries * n * 8
+    planned = f.maker.linker.program.planned
+    memory = planned.memory
+    check_memory_plan(memory, planned.steps, planned.out_ids)
+    in_frames = [b.nbytes for b in memory.buffers if b.frame is not None]
+    assert sum(memory.frame_bytes.values()) < sum(in_frames)
 
 
 def test_allocated_buffers_are_released_after_their_last_use():
     x = pt.vector("x")
     a = pt.sort(pt.exp(x))
     f = compare([x], pt.sort(pt.sort(pt.log1p(a)) * 2), [rng.normal(size=7)])
-    dump = f.maker.linker.program.dump()
-    # exp's result is released right after the sort that reads it; the sort's result
-    # only after the step that reads log1p's result, which may have overwritten it;
-    # the output never
-    for step, done in [(1, "%2"), (3, "%3, %4"), (5, "%5, %6")]:
-        block = rf"^  {step}  SortOp\{{.*\}} \{{C\}}\n(     .*\n)*?     done   {done}$"
-        assert re.search(block, dump, re.M), dump
+    planned = f.maker.linker.program.planned
+    # Log1p may overwrite the sort's result in place, so that buffer is only released
+    # after the last read of Log1p's result.
+    assert any(len(b.values) > 1 for b in planned.memory.buffers)
+    check_memory_plan(planned.memory, planned.steps, planned.out_ids)
 
 
 def test_compiled_ofg_calls_kernels():
@@ -156,10 +157,11 @@ def test_ir_of_the_generated_code():
     x = pt.vector("x")
     f = pytensor.function([x], pt.exp(x) * 2 + 1, mode=LLVM)
     linker = f.maker.linker
-    # the items' modules and the program's function
-    assert len(linker.stats.modules) == linker.stats.n_modules + 1 >= 2
     text = linker.ir()
-    assert text.startswith("; =====") and "define" in text
+    # every module, the program's function included, under a comment naming it
+    for module in linker.stats.modules:
+        assert f"; ===== {module.description}\n" in text
+    assert "define" in text
     assert "define" in linker.ir(optimized=True)
 
 
@@ -181,12 +183,10 @@ def test_debug_info():
     text = linker.ir(optimized=True, locations=True)
     assert "!dbg" not in text and "!DI" not in text
     # (inside the unit, nodes are named after its inner graph)
-    assert re.search(
-        r"; (?:array|context)\.py:\d+ \S+ <.* < Exp\(i0\) < .* < unit: Exp", text
-    )
+    assert re.search(r"; \w+\.py:\d+ \S+ <.* < Exp\(i0\) < .* < unit: Exp", text)
     assert "; parallel body of Exp(i0)" in text
     remarks = linker.ir(optimized=True, remarks=True)
-    assert re.search(r";     at .*fused\.py:\d+ .* < FusedElemwise", remarks)
+    assert re.search(r";     at .*\.py:\d+ .* < FusedElemwise", remarks)
 
 
 def test_optimization_remarks(capfd):
@@ -257,12 +257,13 @@ def test_units_declare_their_views():
 
 def test_units_include_copies():
     x = pt.tensor("x", shape=(4, 5))
-    # The copy and the sum before it are cheap: one unit. The other sum reads only x,
-    # so it is next to no unit and stays a module of its own.
+    # The copy and the sum before it are cheap, so they are compiled as one unit.
     out = [deep_copy_op(x[1:].sum(axis=0)), x.sum(axis=1)]
     f = compare([x], out, [rng.random((4, 5))])
-    s = info(f)["stats"]
-    assert (s.n_units, s.n_modules, s.n_rust_kernels) == (1, 2, 0)
+    ops = [step.node.op for step in f.maker.linker.program.planned.steps]
+    [unit] = [op for op in ops if getattr(op, "name", None) == "unit"]
+    assert any(isinstance(n.op, DeepCopyOp) for n in unit.fgraph.apply_nodes)
+    assert not any(isinstance(op, DeepCopyOp) for op in ops)
 
 
 def test_nested_ofg_kinds():

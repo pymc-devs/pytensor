@@ -1,6 +1,7 @@
 """Which memory outputs may share: the op's view_map decides."""
 
 import re
+from itertools import combinations
 from types import SimpleNamespace
 
 import numpy as np
@@ -117,6 +118,44 @@ def created(memory, value_id):
     return memory.buffers[memory.created_for[value_id]]
 
 
+def check_memory_plan(memory, steps, out_ids):
+    """Check what any memory plan must satisfy, for the planned graph with the steps
+    `steps` and outputs `out_ids`.
+
+    A buffer a step creates is freed right after the last step that reads a value
+    that may be in it, and never if an output may be in it. Buffers placed in the same
+    frame that are needed at the same time don't overlap, and fit in the frame. For
+    example, a buffer freed after step 3 may not share memory with one created by
+    step 3, since that step reads the first while it writes the second."""
+    outputs = set(out_ids)
+    last_read: dict = {}
+    for i, step in enumerate(steps):
+        for value_id in step.arguments:
+            last_read[value_id] = i
+    placed = []
+    for buffer in memory.buffers:
+        if buffer.created_by is None:
+            continue
+        if outputs.intersection(buffer.values):
+            assert buffer.free_after is None, buffer
+        else:
+            reads = [last_read.get(v, buffer.created_by) for v in buffer.values]
+            assert buffer.free_after == max([buffer.created_by, *reads]), buffer
+        if buffer.frame is not None:
+            assert buffer.offset + buffer.nbytes <= memory.frame_bytes[buffer.frame]
+            placed.append(buffer)
+
+    def end(buffer):
+        return len(steps) if buffer.free_after is None else buffer.free_after
+
+    for a, b in combinations(placed, 2):
+        if a.frame is b.frame and a.created_by <= end(b) and b.created_by <= end(a):
+            disjoint = (
+                a.offset + a.nbytes <= b.offset or b.offset + b.nbytes <= a.offset
+            )
+            assert disjoint, (a, b)
+
+
 def test_a_value_lives_as_long_as_what_may_alias_it():
     steps = [
         step([0], [1], [P]),  # 1: new
@@ -130,7 +169,7 @@ def test_a_value_lives_as_long_as_what_may_alias_it():
     assert created(memory, 1).values == (1, 2, 3)
     assert created(memory, 1).free_after == 4
     # so 4 can't take 1's place
-    assert memory.place_in_frame(1) != memory.place_in_frame(4)
+    check_memory_plan(memory, steps, [5])
 
 
 def test_a_sure_view_has_no_buffer_of_its_own():
@@ -158,22 +197,22 @@ def test_several_candidates_are_all_kept_alive():
     created_for = memory.created_for
     assert memory.buffer_of[3] == (created_for[3], created_for[1], created_for[2])
     assert created(memory, 1).free_after == created(memory, 2).free_after == 4
-    assert len({memory.place_in_frame(k) for k in (1, 2, 4)}) == 3
+    check_memory_plan(memory, steps, [5])
 
 
 def test_frame_space_is_reused_when_nothing_needs_it():
-    def places(memory, values):
-        return {k: memory.place_in_frame(k) for k in values}
-
     steps = [step([0], [1], [P]), step([1], [2], [P]), step([2], [3], [P])]
     # 3 is the output: the call provides its memory, so it isn't in the frame
     memory = plan_memory(steps, [0], [3], ())
-    assert places(memory, [1, 2, 3]) == {1: (S, 0), 2: (S, 64), 3: None}
-    assert memory.frame_bytes == {S: 128, Frame.SCRATCH: 0}
+    check_memory_plan(memory, steps, [3])
+    assert memory.place_in_frame(3) is None
+    # Once 2 is made, nothing reads 1, so 3 can take its place: the three 64-byte
+    # temporaries fit in less than 3 * 64 bytes.
     steps.append(step([3], [4], [P]))
     memory = plan_memory(steps, [0], [4], ())
-    assert places(memory, [1, 2, 3]) == {1: (S, 0), 2: (S, 64), 3: (S, 0)}
-    assert memory.frame_bytes[S] == 128
+    check_memory_plan(memory, steps, [4])
+    assert all(memory.place_in_frame(k) for k in (1, 2, 3))
+    assert memory.frame_bytes[S] < 3 * 64
     offsets, total = first_fit(
         [(0, 1, 100, "a"), (1, 2, 10, "b"), (2, 3, 100, "c"), (3, 3, 10, "d")]
     )

@@ -8,6 +8,7 @@ import pytest
 import pytensor
 import pytensor.tensor as pt
 from pytensor.compile.mode import Mode, get_mode
+from pytensor.scan.op import Scan
 from pytensor.scan.utils import until
 
 
@@ -31,12 +32,6 @@ def all_nodes(fgraph):
             yield from all_nodes(node.op.fgraph)
 
 
-def scan_steps(f):
-    """The program's items that run a Scan."""
-    dump = f.maker.linker.program.dump()
-    return [line for line in dump.split("steps:")[1].splitlines() if "Scan" in line]
-
-
 def compare(inputs, outputs, values, modes=(GEN,)):
     ref = pytensor.function(inputs, outputs, mode=REF, on_unused_input="ignore")(
         *values
@@ -57,7 +52,9 @@ def compare(inputs, outputs, values, modes=(GEN,)):
                 e.dtype,
             )
             np.testing.assert_allclose(r, e, rtol=1e-12, atol=1e-14)
-        assert scan_steps(f), "no Scan step"
+        # Without this, a rewrite that removes the Scan would leave the test passing
+        # without running a loop on LLVM.
+        assert any(isinstance(n.op, Scan) for n in all_nodes(f.maker.fgraph))
         fs.append(f)
     return fs
 
@@ -281,9 +278,8 @@ def test_untraced_state_of_dynamic_shape():
     seq = pt.matrix("seq")
     xs = scan(lambda s, x: pt.tanh(x) + s, sequences=[seq], outputs_info=[x0])
     (f,) = compare([x0, seq], xs[-1], [rng.normal(size=4), rng.normal(size=(6, 4))])
-    from pytensor.scan.op import Scan
 
-    # (in a unit with the views around it)
+    # The Scan is in a unit, with the views around it.
     (node,) = [n for n in all_nodes(f.maker.fgraph) if isinstance(n.op, Scan)]
     assert node.op.info.n_untraced_sit_sot == 1
 
