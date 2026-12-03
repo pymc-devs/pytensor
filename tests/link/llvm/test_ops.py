@@ -7,7 +7,7 @@ import pytest
 
 import pytensor
 import pytensor.tensor as pt
-from pytensor.compile.builders import Execution, OpFromGraph
+from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.mode import get_mode
 from pytensor.raise_op import Assert, CheckAndRaise
 from pytensor.tensor.basic import ExtractDiag
@@ -536,7 +536,7 @@ def test_blockwise():
     # in a compiled unit, with static shapes and checked layouts
     s = pt.tensor("s", shape=(3, 4, 5), dtype="float32")
     i, j = s.type(), x.type()
-    unit = OpFromGraph([i, j], [cum(i), diag(j) * 2], execution=Execution.ONE_MODULE)
+    unit = OpFromGraph([i, j], [cum(i), diag(j) * 2])
     checked = NO_FALLBACK.clone(
         link_kwargs={"input_layout": "c", "check_layouts": True}
     )
@@ -855,7 +855,7 @@ def test_dimshuffle_checks_dropped_axes(unit):
     x = pt.matrix("x")
     out = x.dimshuffle(1)
     if unit:
-        out = OpFromGraph([x], [out * 2], execution=Execution.ONE_MODULE)(x)
+        out = OpFromGraph([x], [out * 2])(x)
     f = compare([x], out, [rng.random((1, 3))])
     with pytest.raises(ValueError, match="cannot drop axis 0"):
         f(np.ones((2, 3)))

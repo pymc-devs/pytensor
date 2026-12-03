@@ -8,7 +8,7 @@ import pytest
 import pytensor
 import pytensor.tensor as pt
 from pytensor import In
-from pytensor.compile.builders import Execution, OpFromGraph
+from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.mode import get_mode
 from pytensor.graph.basic import Apply
 from pytensor.graph.destroyhandler import DestroyHandler
@@ -314,9 +314,7 @@ def test_a_numba_kernel_overwrites_only_what_is_safe():
 def test_a_numba_kernel_inside_generated_code_overwrites_what_the_unit_declares():
     # the unit says it overwrites its input, so the kernel inside it may
     v = pt.matrix("v")
-    unit = OpFromGraph(
-        [v], [Twice()(v)], execution=Execution.ONE_MODULE, destroy_map={0: [0]}
-    )
+    unit = OpFromGraph([v], [Twice()(v)], destroy_map={0: [0]})
     x = pt.matrix("x")
     f, stats = validated([x], [unit(x + 1) + x])
     assert len(stats.numba) == 1

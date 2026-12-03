@@ -107,8 +107,7 @@ generated function, which calls the code of its parts.
 {doc}`/extending/creating_an_llvm_op` shows how to implement an op.
 
 How much is compiled together is decided in the graph: the program compiles each of its
-nodes in a module of its own (`Execution.MODULE_PER_NODE`), an `OpFromGraph` all of its
-nodes in one (`Execution.ONE_MODULE`, a unit), and the `llvm_units` rewrite splits the
+nodes in a module of its own, an `OpFromGraph` all of its nodes in one (a unit), and the `llvm_units` rewrite splits the
 graph into units.
 
 ## Glossary

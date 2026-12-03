@@ -8,7 +8,7 @@ import pytest
 
 import pytensor
 import pytensor.tensor as pt
-from pytensor.compile.builders import Execution, OpFromGraph
+from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.mode import get_mode
 
 
@@ -90,7 +90,7 @@ def test_units_with_static_temporaries(n):
     z = pt.cumsum(y[::-1] * 2.0)
     out = pt.concatenate([y, z]).sum() + pt.cumprod(z / (1 + abs(z)))[-1]
     xo = pt.vector("xo", shape=(n,))
-    unit = OpFromGraph([x], [out], execution=Execution.ONE_MODULE, inline=False)
+    unit = OpFromGraph([x], [out], inline=False)
     f = pytensor.function([xo], unit(xo), mode=STRICT)
     assert len(f.maker.linker.program.steps) == 1
 
@@ -121,7 +121,7 @@ def test_units_free_their_temporaries_of_dynamic_shape():
     y = pt.cumsum(pt.exp(x))
     out = pt.cumsum(y[::-1] * 2.0).sum()
     xo = pt.vector("xo")
-    unit = OpFromGraph([x], [out], execution=Execution.ONE_MODULE, inline=False)
+    unit = OpFromGraph([x], [out], inline=False)
     f = pytensor.function([xo], unit(xo), mode=STRICT)
     ir = f.maker.linker.ir(optimized=True)
     taken = ir.count("call ptr @ptl_rt_alloc_result(")

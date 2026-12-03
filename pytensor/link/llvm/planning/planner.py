@@ -13,8 +13,8 @@ OpFromGraph's graph). For each node, in order, it decides
   graph (`LayoutContext.planner`, `graph`). They are recorded as the nodes are
   planned in order; nothing decides them before;
 * whether its code is compiled in a module of its own (`Step.own_module`). That is a
-  property of the graph (`Execution`): the program compiles each node in a module of
-  its own (`MODULE_PER_NODE`), every other graph in its own module (`ONE_MODULE`).
+  property of the graph: the program compiles each node in a module of its own, so the
+  modules compile in parallel; every other graph compiles all its nodes in its module.
   Code generation then follows these decisions and makes none of its own.
 The last part of planning a graph is where its values live (`plan_memory`).
 """
@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pytensor.compile.builders import Execution, FinalizedOpFromGraph, OpFromGraph
+from pytensor.compile.builders import FinalizedOpFromGraph, OpFromGraph
 from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.graph.traversal import io_toposort
 from pytensor.link.llvm.layout import Layout
@@ -170,9 +170,7 @@ class Planner:
             if v not in boxed and hasattr(v.type, "ndim") and not is_absent(v.type):
                 layouts[k] = Layout.c(v.type.ndim) if c else Layout.dynamic(v.type.ndim)
         outputs = [unboxed.get(var, var) for var in fgraph.outputs]
-        return self._plan(
-            nodes, scope, in_ids, outputs, layouts, Execution.MODULE_PER_NODE
-        )
+        return self._plan(nodes, scope, in_ids, outputs, layouts, own_module=True)
 
     def graph(self, fgraph, in_layouts) -> PlannedGraph:
         """Plan the inner graph `fgraph` (a Scan's loop body, an OpFromGraph's graph)
@@ -256,15 +254,16 @@ class Planner:
             for k, layout in zip(in_ids, in_layouts, strict=True)
             if layout is not None and k not in values.consts
         }
-        return self._plan(nodes, ids, in_ids, outputs, layouts, Execution.ONE_MODULE)
+        return self._plan(nodes, ids, in_ids, outputs, layouts, own_module=False)
 
     # ------------------------------------------------------------ a graph
 
-    def _plan(self, nodes, scope, in_ids, outputs, layouts, execution) -> PlannedGraph:
+    def _plan(self, nodes, scope, in_ids, outputs, layouts, own_module) -> PlannedGraph:
         """Plan the nodes `nodes` (in the order they run), whose values `scope` names
         (it is filled with their outputs'), into a graph from `in_ids` to the values
         of the variables `outputs`. `layouts` holds the inputs' layouts, and is filled
-        with every value's."""
+        with every value's. `own_module`: whether each node is compiled in a module of
+        its own (the program's graph) instead of in the graph's module."""
         values = self.values
         items = []
         for node in nodes:
@@ -278,7 +277,7 @@ class Planner:
             writable = frozenset(
                 i for ins_ in node.op.destroy_map.values() for i in ins_
             )
-            step = self._step(node, ins, outs, layouts, writable, execution)
+            step = self._step(node, ins, outs, layouts, writable, own_module)
             steps.append(step)
             _record(step, layouts)
         constants = values.constants_of(steps, out_ids)
@@ -297,13 +296,12 @@ class Planner:
 
     # ------------------------------------------------------------ a node
 
-    def _step(self, node, ins, outs, layouts, writable, execution) -> Step:
+    def _step(self, node, ins, outs, layouts, writable, own_module) -> Step:
         """How `node`, reading the values `ins` and making `outs`, runs in a graph
-        whose nodes are compiled as `execution` says. `writable`: the inputs it may
-        overwrite. Its outputs' layouts are what the code running it says
-        (`registry.node_layouts`)."""
+        whose nodes are each compiled in a module of their own if `own_module`.
+        `writable`: the inputs it may overwrite. Its outputs' layouts are what the code
+        running it says (`registry.node_layouts`)."""
         in_layouts = [self.layout(k, layouts) for k in ins]
-        own_module = execution is Execution.MODULE_PER_NODE
         folded: dict = {}
         if own_module:
             # constant scalar inputs are folded into the module's code

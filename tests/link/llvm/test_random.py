@@ -140,13 +140,11 @@ def test_generator_as_explicit_input():
 
 
 def test_unit_draws_from_the_callers_state():
-    from pytensor.compile.builders import Execution, OpFromGraph
+    from pytensor.compile.builders import OpFromGraph
 
     a = pt.dscalar("a")
     r = pt.random.type.random_generator_type("r")
-    inner = OpFromGraph(
-        [a, r], [a + rb.normal(0, 1, size=(4,), rng=r)], execution=Execution.ONE_MODULE
-    )
+    inner = OpFromGraph([a, r], [a + rb.normal(0, 1, size=(4,), rng=r)])
     x = pt.dscalar("x")
     rng = pytensor.shared(np.random.default_rng(0))
     f = pytensor.function([x], inner(x, rng), mode=MODE)

@@ -1,9 +1,8 @@
 """Split a graph into compiled units (for the LLVM backend).
 
-A late rewrite that wraps parts of the graph in
-``OpFromGraph(execution=Execution.ONE_MODULE)``: the backend compiles each node of the
-program in a module of its own (in parallel with the others), and a unit's nodes in
-its module.
+A late rewrite that wraps parts of the graph in `CompilationUnit`s, OpFromGraphs: the
+backend compiles each node of the program in a module of its own (in parallel with the
+others), and the nodes of an OpFromGraph's graph in its module.
 
 A few ops are *copied*: views and shapes (`COPIED_OPS`), which make no work and almost
 no code. A copied node is part of each unit that reads it, so data leaves a unit only
@@ -39,7 +38,7 @@ from __future__ import annotations
 import heapq
 
 from pytensor.compile import optdb
-from pytensor.compile.builders import Execution, OpFromGraph
+from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.ops import TypeCastingOp
 from pytensor.graph.basic import Apply, Constant
 from pytensor.graph.fg import Output
@@ -492,7 +491,6 @@ class GroupIntoUnits(GraphRewriter):
                 inputs,
                 outs,
                 inline=False,
-                execution=Execution.ONE_MODULE,
                 name="unit",
                 view_map=view_map,
                 destroy_map=_unit_destroys(inputs, outs, destroyed),

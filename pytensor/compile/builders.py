@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextvars
-import enum
 import warnings
 from collections.abc import Callable, Sequence
 from copy import copy
@@ -131,20 +130,6 @@ def construct_nominal_fgraph(
     return fgraph
 
 
-class Execution(enum.Enum):
-    """Where a backend that compiles graphs compiles the nodes of an `OpFromGraph`'s
-    inner graph (the LLVM backend). Backends that don't distinguish ways of running it
-    ignore it.
-    """
-
-    #: All of them in one module, the graph's (the LLVM backend calls it a unit). The
-    #: default for an OpFromGraph a backend runs.
-    ONE_MODULE = "one_module"
-    #: Each in a module of its own, which the graph's module calls (the program's graph,
-    #: whose modules are compiled in parallel).
-    MODULE_PER_NODE = "module_per_node"
-
-
 class OpFromGraph(HasInnerFunction, Op):
     r"""Create an Op from inputs and outputs lists of variables.
 
@@ -241,7 +226,6 @@ class OpFromGraph(HasInnerFunction, Op):
         outputs: list[Variable],
         *,
         inline: bool = False,
-        execution: Execution | None = None,
         pullback: Callable | OpFromGraph | None = None,
         pushforward: Callable | OpFromGraph | None = None,
         lop_overrides: Callable | OpFromGraph | None = None,
@@ -264,10 +248,6 @@ class OpFromGraph(HasInnerFunction, Op):
         inline : bool, optional
             If True, the Op's inner graph is inlined during compilation. If False (default), a
             pre-compiled function is used instead.
-        execution : Execution, optional
-            For backends that compile graphs: where the nodes of the inner graph are
-            compiled, ``ONE_MODULE`` or ``MODULE_PER_NODE``. ``None`` leaves it to the
-            backend.
         pullback
             Overrides the :meth:`Op.pullback` (vector-Jacobian product) method.
 
@@ -355,11 +335,6 @@ class OpFromGraph(HasInnerFunction, Op):
             raise NotImplementedError("Updates and givens are not supported")
 
         self.is_inline = inline
-        if execution is not None and not isinstance(execution, Execution):
-            raise TypeError(
-                f"execution must be an Execution or None, got {execution!r}"
-            )
-        self.execution = execution
 
         if fgraph is None:
             self.fgraph = FrozenFunctionGraph.from_io(inputs, outputs)
@@ -519,7 +494,6 @@ class OpFromGraph(HasInnerFunction, Op):
         if (
             self.fgraph != other.fgraph
             or self.is_inline != other.is_inline
-            or getattr(self, "execution", None) != getattr(other, "execution", None)
             or self.destroy_map != other.destroy_map
             or self.view_map != other.view_map
         ):
@@ -545,17 +519,12 @@ class OpFromGraph(HasInnerFunction, Op):
         )
 
     def __hash__(self):
-        return hash(
-            (type(self), self.fgraph, self.is_inline, getattr(self, "execution", None))
-        )
+        return hash((type(self), self.fgraph, self.is_inline))
 
     def __str__(self):
         name = self.__class__.__name__ if self.name is None else self.name
         is_inline = self.is_inline
-        execution = getattr(self, "execution", None)
-        if execution is None:
-            return f"{name}{{inline={is_inline}}}"
-        return f"{name}{{inline={is_inline}, execution={execution.value}}}"
+        return f"{name}{{inline={is_inline}}}"
 
     def _combine_list_overrides(self, default_outs, custom_outs, callable_args):
         """Combines default and custom overrides into a single list of outputs."""

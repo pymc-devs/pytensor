@@ -6,7 +6,7 @@ import pytest
 import pytensor
 import pytensor.scalar as ps
 import pytensor.tensor as pt
-from pytensor.compile.builders import Execution, OpFromGraph
+from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.mode import get_mode
 from pytensor.compile.ops import deep_copy_op
 from pytensor.graph.destroyhandler import DestroyHandler
@@ -144,9 +144,7 @@ def test_allocated_buffers_are_released_after_their_last_use():
 def test_compiled_ofg_calls_kernels():
     A = pt.matrix("A")
     v = pt.vector("v")
-    inner = OpFromGraph(
-        [A, v], [((A @ v) ** 2).sum(), A @ v], execution=Execution.ONE_MODULE
-    )
+    inner = OpFromGraph([A, v], [((A @ v) ** 2).sum(), A @ v])
     out = inner(A, v)
     f = compare([A, v], out, [rng.random((4, 3)), rng.random(3)])
     # Dot is generated: the unit is one step, which calls no kernel
@@ -171,9 +169,7 @@ def test_debug_info():
     remarks say where the instructions they are about come from."""
     x = pt.dmatrix("x")
     y = pt.dvector("y")
-    unit = OpFromGraph(
-        [y], [pt.cumsum(pt.exp(y))], execution=Execution.ONE_MODULE, inline=False
-    )
+    unit = OpFromGraph([y], [pt.cumsum(pt.exp(y))], inline=False)
     mode = LLVM.clone(link_kwargs={"debug_info": True, "parallel": True})
     f = pytensor.function([x, y], [(pt.log(x) * y).sum(axis=1), unit(y)], mode=mode)
     xv, yv = rng.random((300, 400)), rng.random(400)
@@ -271,27 +267,25 @@ def test_units_include_copies():
 
 def test_nested_ofg_kinds():
     x = pt.vector("x")
-    compiled = OpFromGraph([x], [pt.exp(x) + 1], execution=Execution.ONE_MODULE)
+    compiled = OpFromGraph([x], [pt.exp(x) + 1])
     y = pt.vector("y")
     inlined = OpFromGraph([y], [compiled(y).sum() * pt.log1p(y)])
     z = pt.vector("z")
-    outer = OpFromGraph([z], [inlined(z) - 1], execution=Execution.ONE_MODULE)
+    outer = OpFromGraph([z], [inlined(z) - 1])
     compare([z], outer(z), [rng.random(5)])
 
 
 def test_numba_fallback_inside_compiled_unit():
     x = pt.vector("x")
     # cumsum has no native implementation yet: called from the unit via the trampoline
-    inner = OpFromGraph([x], [pt.cumsum(pt.exp(x)) * 2], execution=Execution.ONE_MODULE)
+    inner = OpFromGraph([x], [pt.cumsum(pt.exp(x)) * 2])
     compare([x], inner(x), [rng.random(8)])
 
 
 def test_shape_error_inside_unit_and_function_still_works():
     x = pt.vector("x")
     y = pt.vector("y")
-    inner = OpFromGraph(
-        [x, y], [pt.exp(x) + y, (x * y).sum()], execution=Execution.ONE_MODULE
-    )
+    inner = OpFromGraph([x, y], [pt.exp(x) + y, (x * y).sum()])
     f = pytensor.function([x, y], inner(x, y), mode=LLVM)
     with pytest.raises(Exception, match="shape mismatch"):
         f(np.ones(3), np.ones(4))
@@ -318,7 +312,7 @@ def test_outputs_alias_inputs_views_and_each_other():
 def test_kernel_outputs_of_units():
     # dynamic shapes inside a compiled unit: outputs are allocated by the unit
     x = pt.vector("x")
-    inner = OpFromGraph([x], [pt.exp(x), x.sum()], execution=Execution.ONE_MODULE)
+    inner = OpFromGraph([x], [pt.exp(x), x.sum()])
     f = compare([x], inner(x), [rng.random(11)])
     for n in [0, 1, 1000]:
         r = f(np.ones(n))
