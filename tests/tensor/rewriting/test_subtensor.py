@@ -2408,6 +2408,9 @@ class TestSumOfBasicWrite:
         w = pt.matrix("w", shape=(3, 2), dtype="int8")
         out = x[:, 1:3].inc(w).sum(axis=0)
         self.rewrite([x, w], out).assert_graph(out)
+        # A float increment of integers truncates the sum, not the increment
+        out = x[:, 1:3].inc(v).sum(axis=0, dtype="int8")
+        self.rewrite([x, v], out).assert_graph(out)
 
     def test_not_applied(self):
         x, v = pt.matrix("x", shape=(6, 9)), pt.matrix("v", shape=(6, 3))
