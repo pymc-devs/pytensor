@@ -7,25 +7,30 @@
 from itertools import chain
 from typing import Literal
 
-from pytensor.graph.basic import Apply, Constant, Variable
+from pytensor.graph.basic import Apply, Variable
 from pytensor.scalar.basic import discrete_dtypes
 from pytensor.tensor.basic import as_tensor
-from pytensor.tensor.type_other import NoneTypeT, SliceType, make_slice
+from pytensor.tensor.subtensor import (
+    BaseSubtensor,
+    as_scalar_index_variable,
+    flatten_index_variables,
+    indices_from_subtensor,
+    slice_static_length,
+)
+from pytensor.tensor.type_other import NoneTypeT
 from pytensor.xtensor.basic import XOp, xtensor_from_tensor
 from pytensor.xtensor.shape import broadcast
 from pytensor.xtensor.type import XTensorType, as_xtensor, xtensor
 
 
-def as_idx_variable(idx, indexed_dim: str):
+def normalize_index(idx, indexed_dim: str):
     if idx is None or (isinstance(idx, Variable) and isinstance(idx.type, NoneTypeT)):
         raise TypeError(
             "XTensors do not support indexing with None (np.newaxis), use expand_dims instead"
         )
     if isinstance(idx, slice):
-        idx = make_slice(idx)
-    elif isinstance(idx, Variable) and isinstance(idx.type, SliceType):
-        pass
-    elif (
+        return idx
+    if (
         isinstance(idx, tuple)
         and len(idx) == 2
         and (
@@ -83,52 +88,19 @@ def as_idx_variable(idx, indexed_dim: str):
     return idx
 
 
-def get_static_slice_length(slc: Variable, dim_length: None | int) -> int | None:
-    if dim_length is None:
-        return None
-    if isinstance(slc, Constant):
-        d = slc.data
-        start, stop, step = d.start, d.stop, d.step
-    elif slc.owner is None:
-        # It's a root variable no way of knowing what we're getting
-        return None
-    else:
-        # It's a MakeSliceOp
-        start, stop, step = slc.owner.inputs
-        if isinstance(start, Constant):
-            start = start.data
-        else:
-            return None
-        if isinstance(stop, Constant):
-            stop = stop.data
-        else:
-            return None
-        if isinstance(step, Constant):
-            step = step.data
-        else:
-            return None
-    return len(range(*slice(start, stop, step).indices(dim_length)))
-
-
-class Index(XOp):
-    __props__ = ()
+class Index(BaseSubtensor, XOp):
+    __props__ = ("idx_list",)
 
     def make_node(self, x, *idxs):
         x = as_xtensor(x)
+        idxs = list(idxs)
+        for idx in self.idx_list:
+            if isinstance(idx, slice):
+                for position in (idx.start, idx.stop, idx.step):
+                    if position is not None:
+                        idxs[position] = as_scalar_index_variable(idxs[position])
+        indices = indices_from_subtensor(idxs, self.idx_list)
 
-        if any(idx is Ellipsis for idx in idxs):
-            if idxs.count(Ellipsis) > 1:
-                raise IndexError("an index can only have a single ellipsis ('...')")
-            # Convert intermediate Ellipsis to slice(None)
-            ellipsis_loc = idxs.index(Ellipsis)
-            n_implied_none_slices = x.type.ndim - (len(idxs) - 1)
-            idxs = (
-                *idxs[:ellipsis_loc],
-                *((slice(None),) * n_implied_none_slices),
-                *idxs[ellipsis_loc + 1 :],
-            )
-
-        x_ndim = x.type.ndim
         x_dims = x.type.dims
         x_shape = x.type.shape
         out_dims = []
@@ -152,27 +124,10 @@ class Index(XOp):
                         f"Dimension of indexers mismatch for dim {idx_dim}"
                     )
 
-        if len(idxs) > x_ndim:
-            raise IndexError("Too many indices")
-
-        # Remove useless trailing slice(None) indices
-        # starting at -1 ensures we handle the case of no useful indices correctly with idxs[:0]
-        last_useful_index = -1
-        for i, idx in enumerate(idxs):
-            if isinstance(idx, slice) and idx == slice(None):
-                continue
-            last_useful_index = i
-
-        # Convert (useful) indices to symbolic variables
-        idxs = [
-            as_idx_variable(idx, dim)
-            for idx, dim in zip(idxs[: last_useful_index + 1], x_dims, strict=False)
-        ]
-
-        for i, idx in enumerate(idxs):
-            if isinstance(idx.type, SliceType):
+        for i, idx in enumerate(indices):
+            if isinstance(idx, slice):
                 idx_dim = x_dims[i]
-                idx_dim_shape = get_static_slice_length(idx, x_shape[i])
+                idx_dim_shape = slice_static_length(idx, x_shape[i])
                 combine_dim_info(idx_dim, idx_dim_shape)
             else:
                 if idx.type.ndim == 0:
@@ -186,9 +141,7 @@ class Index(XOp):
                     idx_dim_shape = idx.type.shape[idx_dims.index(idx_dim)]
                     combine_dim_info(idx_dim, idx_dim_shape)
 
-        for dim_i, shape_i in zip(
-            x_dims[last_useful_index + 1 :], x_shape[last_useful_index + 1 :]
-        ):
+        for dim_i, shape_i in zip(x_dims[len(indices) :], x_shape[len(indices) :]):
             # Add back any unindexed dimensions
             if dim_i not in out_dims:
                 # If the dimension was not indexed, we keep it as is
@@ -202,25 +155,51 @@ class Index(XOp):
         # we pair each pre-existing dim to the respective index
         # with new dims having simply a slice(None)
         old_x, *_ = node.inputs
-        dims_to_idxs = dict(zip(old_x.dims, new_idxs, strict=False))
+        indices = indices_from_subtensor(new_idxs, self.idx_list)
+        dims_to_idxs = dict(zip(old_x.dims, indices, strict=False))
         new_idxs = tuple(dims_to_idxs.get(dim, slice(None)) for dim in new_x.dims)
-        return [self(new_x, *new_idxs)]
+        return [index(new_x, *new_idxs)]
 
 
-index = Index()
+def index(x, *idxs):
+    x = as_xtensor(x)
+    if ellipses := [i for i, idx in enumerate(idxs) if idx is Ellipsis]:
+        if len(ellipses) > 1:
+            raise IndexError("an index can only have a single ellipsis ('...')")
+        [i] = ellipses
+        idxs = (*idxs[:i], *((slice(None),) * (x.ndim - len(idxs) + 1)), *idxs[i + 1 :])
+
+    if len(idxs) > x.ndim:
+        raise IndexError("Too many indices")
+
+    # Remove trailing full slices. Starting at -1 gives idxs[:0] when all are full slices.
+    last_useful_index = -1
+    for i, idx in enumerate(idxs):
+        if isinstance(idx, slice) and idx == slice(None):
+            continue
+        last_useful_index = i
+
+    # Normalize the retained indices against their corresponding dimension names.
+    indices = [
+        normalize_index(idx, dim)
+        for idx, dim in zip(idxs[: last_useful_index + 1], x.dims, strict=False)
+    ]
+    idx_list, idx_inputs = flatten_index_variables(indices)
+    return Index(idx_list)(x, *idx_inputs)
 
 
-class IndexUpdate(XOp):
-    __props__ = ("mode",)
+class IndexUpdate(BaseSubtensor, XOp):
+    __props__ = ("mode", "idx_list")
 
-    def __init__(self, mode: Literal["set", "inc"]):
+    def __init__(self, mode: Literal["set", "inc"], idx_list):
         if mode not in ("set", "inc"):
             raise ValueError("mode must be 'set' or 'inc'")
         self.mode = mode
+        super().__init__(idx_list)
 
     def make_node(self, x, y, *idxs):
         # Call Index on (x, *idxs) to process inputs and infer output type
-        x_view_node = index.make_node(x, *idxs)
+        x_view_node = Index(self.idx_list).make_node(x, *idxs)
         x, *idxs = x_view_node.inputs
         [x_view] = x_view_node.outputs
 
@@ -259,7 +238,3 @@ class IndexUpdate(XOp):
         new_x = new_x.transpose(*old_x.dims, ...)
         _, new_y, *new_idxs = new_inputs
         return [self(new_x, new_y, *new_idxs)]
-
-
-index_assignment = IndexUpdate("set")
-index_increment = IndexUpdate("inc")

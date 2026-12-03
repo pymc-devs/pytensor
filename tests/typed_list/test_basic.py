@@ -15,7 +15,6 @@ from pytensor.tensor.type import (
     tensor3,
     vector,
 )
-from pytensor.tensor.type_other import SliceType
 from pytensor.tensor.variable import TensorVariable
 from pytensor.typed_list.basic import (
     Append,
@@ -72,17 +71,16 @@ class TestGetItem:
             TensorType(pytensor.config.floatX, shape=(None, None))
         )()
 
-        mySymbolicSlice = SliceType()()
-
-        z = GetItem()(mySymbolicMatricesList, mySymbolicSlice)
+        stop = scalar(dtype="int64")
+        z = mySymbolicMatricesList[:stop]
 
         assert not isinstance(z, TensorVariable)
 
-        f = pytensor.function([mySymbolicMatricesList, mySymbolicSlice], z)
+        f = pytensor.function([mySymbolicMatricesList, stop], z)
 
         x = rand_ranged_matrix(-1000, 1000, [100, 101])
 
-        assert np.array_equal(f([x], slice(0, 1, 1)), [x])
+        assert np.array_equal(f([x], 1), [x])
 
     def test_sanity_check_single(self):
         mySymbolicMatricesList = TypedListType(
@@ -141,7 +139,7 @@ class TestGetItem:
 
         assert np.array_equal(f([x]), x)
 
-        z = GetItem()(mySymbolicMatricesList, slice(0, 1, 1))
+        z = GetItem()(mySymbolicMatricesList, slice(0, 1, np.array(1)))
 
         f = pytensor.function([mySymbolicMatricesList], z)
 

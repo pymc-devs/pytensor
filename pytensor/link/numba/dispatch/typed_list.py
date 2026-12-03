@@ -10,12 +10,12 @@ from pytensor.link.numba.dispatch.basic import (
 )
 from pytensor.link.numba.dispatch.compile_ops import numba_deepcopy
 from pytensor.link.numba.dispatch.sparse.variable import CSCMatrixType, CSRMatrixType
-from pytensor.tensor.type_other import SliceType
 from pytensor.typed_list import (
     Append,
     Count,
     Extend,
     GetItem,
+    GetSlice,
     Index,
     Insert,
     Length,
@@ -122,21 +122,28 @@ def numba_funcify_list_length(op, node, **kwargs):
 
 @register_funcify_default_op_cache_key(GetItem)
 def numba_funcify_list_get_item(op, node, **kwargs):
-    if isinstance(node.inputs[1].type, SliceType):
+    @numba_basic.numba_njit
+    def list_get_item_index(x, index):
+        return x[index.item()]
 
-        @numba_basic.numba_njit
-        def list_get_item_slice(x, index):
-            return x[index]
+    return list_get_item_index
 
-        return list_get_item_slice
 
-    else:
+@register_funcify_default_op_cache_key(GetSlice)
+def numba_funcify_list_get_slice(op, node, **kwargs):
+    [idx] = op.idx_list
+    start, stop, step = idx.start, idx.stop, idx.step
 
-        @numba_basic.numba_njit
-        def list_get_item_index(x, index):
-            return x[index.item()]
+    @numba_basic.numba_njit
+    def list_get_slice(x, *bounds):
+        index = slice(
+            None if start is None else bounds[start],
+            None if stop is None else bounds[stop],
+            None if step is None else bounds[step],
+        )
+        return x[index]
 
-        return list_get_item_index
+    return list_get_slice
 
 
 @register_funcify_and_cache_key(Reverse)

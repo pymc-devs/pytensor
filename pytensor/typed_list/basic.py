@@ -5,8 +5,13 @@ from pytensor.compile.debug.debugmode import _lessbroken_deepcopy
 from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.graph.op import Op
 from pytensor.link.c.op import COp
+from pytensor.tensor.subtensor import (
+    BaseSubtensor,
+    as_scalar_index_variable,
+    flatten_index_variables,
+    unflatten_index_variables,
+)
 from pytensor.tensor.type import lscalar
-from pytensor.tensor.type_other import SliceType
 from pytensor.tensor.variable import TensorVariable
 from pytensor.typed_list.type import TypedListType
 
@@ -81,27 +86,20 @@ class GetItem(COp):
 
     def make_node(self, x, index):
         assert isinstance(x.type, TypedListType)
+        if isinstance(index, slice):
+            idx_list, bounds = flatten_index_variables((index,))
+            return GetSlice(idx_list).make_node(x, *bounds)
         if not isinstance(index, Variable):
-            if isinstance(index, slice):
-                index = Constant(SliceType(), index)
-                return Apply(self, [x, index], [x.type()])
-            else:
-                index = pt.constant(index, ndim=0, dtype="int64")
-                return Apply(self, [x, index], [x.ttype()])
-        if isinstance(index.type, SliceType):
-            return Apply(self, [x, index], [x.type()])
-        elif isinstance(index, TensorVariable) and index.ndim == 0:
+            index = pt.constant(index, ndim=0, dtype="int64")
+        if isinstance(index, TensorVariable) and index.ndim == 0:
             assert index.dtype == "int64"
             return Apply(self, [x, index], [x.ttype()])
-        else:
-            raise TypeError("Expected scalar or slice as index.")
+        raise TypeError("Expected scalar or slice as index.")
 
     def perform(self, node, inputs, outputs):
         (x, index) = inputs
         (out,) = outputs
-        if not isinstance(index, slice):
-            index = int(index)
-        out[0] = x[index]
+        out[0] = x[int(index)]
 
     def __str__(self):
         return self.__class__.__name__
@@ -120,6 +118,22 @@ class GetItem(COp):
 
     def c_code_cache_version(self):
         return (1,)
+
+
+class GetSlice(BaseSubtensor, Op):
+    """Select a sublist using a slice with optional symbolic bounds."""
+
+    view_map = {0: [0]}
+    __props__ = ("idx_list",)
+
+    def make_node(self, x, *bounds):
+        bounds = [as_scalar_index_variable(bound) for bound in bounds]
+        return Apply(self, [x, *bounds], [x.type()])
+
+    def perform(self, node, inputs, outputs):
+        x, *bounds = inputs
+        [index] = unflatten_index_variables(bounds, self.idx_list)
+        outputs[0][0] = x[index]
 
 
 getitem = GetItem()
