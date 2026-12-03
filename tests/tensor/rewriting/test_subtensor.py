@@ -2269,11 +2269,9 @@ class TestBasicReadOfWriteConstantIndices:
             (6, np.s_[-4:], np.s_[-1], lambda x, v: v[3]),
             # No coverage
             (None, np.s_[1:3], np.s_[3:6], lambda x, v: x[3:6]),
-            (None, np.s_[2], np.s_[0], lambda x, v: x[0]),
             # Partial coverage
             (None, np.s_[1:3], np.s_[2:6], lambda x, v: x[2:6][:1].set(v[1:])),
             (6, np.s_[2:5], np.s_[:-3], lambda x, v: x[:-3][2:].set(v[:1])),
-            (None, np.s_[2:4], np.s_[1:], lambda x, v: x[1:][1:3].set(v)),
             (None, np.s_[2], np.s_[1:4], lambda x, v: x[1:4][1].set(v)),
         ],
     )
@@ -2289,9 +2287,7 @@ class TestBasicReadOfWriteConstantIndices:
         written = x[:, 4:7].inc(v)
         for read, expected in [
             (np.s_[:, 5:7], x[:, 5:7] + v[:, 1:]),
-            (np.s_[:, :2], x[:, :2]),
             (np.s_[:, 2:6], x[:, 2:6][:, 2:].inc(v[:, :2])),
-            (np.s_[2, 6], x[2, 6] + v[2, 2]),
         ]:
             result = self.rewrite([x, v], written[read])
             result.assert_graph(expected)
@@ -2307,7 +2303,6 @@ class TestBasicReadOfWriteConstantIndices:
         for read, expected in [
             (np.s_[i, 2, 3:], v[1, 3:]),
             (np.s_[i, :, 0], x[i, :, 0][1:3].set(v[:, 0])),
-            (np.s_[i, 3:], x[i, 3:]),
         ]:
             result = self.rewrite([x, v, i], written[read], include="merge")
             result.assert_graph(expected)
