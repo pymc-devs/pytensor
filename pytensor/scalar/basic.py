@@ -946,7 +946,15 @@ class ScalarConstantSignature(tuple):
         (t0, d0), (t1, d1) = self, other
         if t0 != t1:
             return False
-        return (d0 == d1) or (np.isnan(d0) and np.isnan(d1))
+        if d0 == d1:
+            return True
+        if not (np.isnan(d0) and np.isnan(d1)):
+            return False
+        if d0.dtype.kind == "c":
+            return np.array_equal(d0.real, d1.real, equal_nan=True) and np.array_equal(
+                d0.imag, d1.imag, equal_nan=True
+            )
+        return True
 
     def __hash__(self):
         t, d = self
