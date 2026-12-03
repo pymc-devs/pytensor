@@ -51,9 +51,7 @@ from pytensor.link.llvm.codegen.array import Array, advance, size
 from pytensor.link.llvm.codegen.context import (
     Codegen,
     Element,
-    IndexBounds,
     LoopIndex,
-    index_bounds,
     loop_order,
 )
 from pytensor.link.llvm.codegen.interface import (
@@ -76,7 +74,7 @@ from pytensor.link.llvm.registry import (
 from pytensor.link.llvm.types import element_type
 from pytensor.scalar.basic import ScalarOp, ScalarType, add
 from pytensor.tensor.elemwise import Elemwise
-from pytensor.tensor.subtensor import AdvancedSubtensor
+from pytensor.tensor.subtensor import AdvancedSubtensor, index_value_range
 
 
 if TYPE_CHECKING:
@@ -489,7 +487,7 @@ class IndexArray:
 
     array: Array
     #: What is known about its values. It can make bounds checks unnecessary.
-    bounds: IndexBounds
+    bounds: tuple[int, int]
     #: The loop axes it runs over, one per axis of the array.
     axes: tuple[int, ...]
 
@@ -505,7 +503,7 @@ class IndexArray:
         `indices`."""
         array = inputs[position]
         axes = tuple(indices.loop_axes(array.ndim))
-        return cls(array, index_bounds(variables[position]), axes)
+        return cls(array, index_value_range(variables[position]), axes)
 
     def lookup(self, loop: Loop, index: LoopIndex, n: ir.Value, what: str) -> ir.Value:
         """Generate the value of the index array at the loop index `index`, for use as

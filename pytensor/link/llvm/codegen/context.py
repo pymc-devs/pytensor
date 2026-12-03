@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pytensor.graph.basic import Constant, Variable
+from pytensor.graph.basic import Variable
 from pytensor.link.llvm.codegen.array import Array, Slot, advance, size
 from pytensor.link.llvm.codegen.types import ir, memory_type
 from pytensor.link.llvm.layout import Layout
@@ -55,9 +55,6 @@ type Element = tuple[list[ir.Value], LoopIndex]
 type InnerLoop = Callable[
     [frozenset[int], ir.Value, Callable[[ir.Value], Element]], None
 ]
-
-#: What is known about the values of an index: (minimum, maximum), None where unknown.
-type IndexBounds = tuple[int | None, int | None]
 
 
 class _ScratchScope(list[tuple[ir.Value, ir.Value | Slot]]):
@@ -415,12 +412,13 @@ class Codegen:
         i: ir.Value,
         n: ir.Value,
         message: str,
-        bounds: IndexBounds = (None, None),
+        bounds: tuple[int, int],
         defer: bool = False,
     ) -> ir.Value:
         """Index `i` (i64) into an axis of length `n`: negative values wrap, out-of-range
-        ones fail with `message`. Generates only what `bounds` (`index_bounds`), a
-        constant `i` and a constant `n` don't already guarantee.
+        ones fail with `message`. Generates only what `bounds`, the half-open range of
+        `i`'s values (`index_value_range`), a constant `i` and a constant `n` don't
+        already guarantee.
 
         With `defer`, inside `deferred_checks` for `message`, an index out of range
         doesn't leave the loop it is in: it is clamped into the axis, and the failure is
@@ -428,12 +426,12 @@ class Codegen:
         before the loop)."""
         b = self.b
         if i.const_int is not None:
-            bounds = (i.const_int, i.const_int)
-        lo, hi = bounds
-        if lo is None or lo < 0:
+            bounds = (i.const_int, i.const_int + 1)
+        start, stop = bounds
+        if start < 0:
             i = b.select(b.slt(i, 0), b.add(i, n), i)
         nc = n.const_int
-        if not (lo is None or hi is None or nc is None or lo < -nc or hi >= nc):
+        if nc is not None and -nc <= start and stop <= nc:
             return i
         ok = b.ult(i, n)  # also catches what is still negative
         if not defer:
@@ -730,25 +728,8 @@ class _ParallelPolicy:
         self.cg.check(b.eq(chunk.result, 0), None)
 
 
-# ------------------------------------------------------------------ indices
-
-
-def index_bounds(var: Variable) -> IndexBounds:
-    """(min, max) known of the values of the integer index variable `var` (None where
-    unknown): a constant's values, or at least 0 for an unsigned dtype."""
-    if isinstance(var, Constant):
-        if var.data.size == 0:
-            return 0, -1
-        return int(var.data.min()), int(var.data.max())
-    if var.type.dtype.startswith("uint"):
-        return 0, None
-    return None, None
-
-
 __all__ = [
     "Codegen",
     "ElementBody",
-    "IndexBounds",
-    "index_bounds",
     "loop_order",
 ]

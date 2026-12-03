@@ -65,11 +65,12 @@ def index(cg, x: Array, entries) -> Array:
             shape.append(length)
             strides.append(b.mul(st, step, nsw=True))
         else:
+            info = np.iinfo(e[1].dtype)
             i = cg.checked_index(
                 _i64(b, *e),
                 n,
                 f"index out of bounds for axis {axis}",
-                (0, None) if e[1] in ps.uint_types else (None, None),
+                (int(info.min), int(info.max) + 1),
             )
             offset = b.add(offset, b.mul(i, st, nsw=True))
         axis += 1

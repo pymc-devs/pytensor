@@ -37,8 +37,6 @@ from pytensor.link.llvm.codegen.array import Array, advance, size
 from pytensor.link.llvm.codegen.context import (
     Codegen,
     ElementBody,
-    IndexBounds,
-    index_bounds,
     loop_order,
 )
 from pytensor.link.llvm.codegen.destination import Captured, OutputDestination
@@ -61,7 +59,6 @@ __all__ = [
     "ElementBody",
     "EmitterInput",
     "EmitterOutput",
-    "IndexBounds",
     "Num",
     "NumLike",
     "OutputDestination",
@@ -72,7 +69,6 @@ __all__ = [
     "compile_node",
     "constant",
     "element_type",
-    "index_bounds",
     "ir",
     "is_absent",
     "load",
