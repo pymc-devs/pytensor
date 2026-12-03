@@ -90,17 +90,29 @@ _cores: weakref.WeakKeyDictionary[Apply, tuple[list, list]] = (
 
 
 def blockwise_core(node) -> tuple[list, list]:
-    """The core graph of a Blockwise node (the `unwrapped` node of a
-    `BlockwiseWithCoreShape`), as (inputs, outputs).
+    """The graph the batch loop of the Blockwise `node` runs in each iteration, as
+    (inputs, outputs). `node` is the `unwrapped` node of a `BlockwiseWithCoreShape`.
 
-    The core op is applied to new variables of the core types. Its `make_node` may add
-    nodes of its own (e.g. a `ScalarFromTensor`), so the result is a graph, not a single
-    node. A constant input that isn't batched stays a constant (its core part).
+    The planner compiles this graph into the loop body, and each iteration passes
+    one slice of the batched inputs to its inputs. It is a graph rather than one node
+    because the core op's `make_node` may add nodes in front of the op. For example,
+    `Assert` wraps its conditions in `ScalarFromTensor`, so a 0-d slice becomes the
+    scalar the op expects.
 
-    Every call for the same node returns the same variables: the planner caches the
-    graphs it resolves by their variables."""
+    The inputs come from `Blockwise._core_inputs`. An input without batched axes is
+    used itself, squeezed, so constants stay visible to the core graph. Every other
+    input is a new variable of its core type. Graph walks must stop at the inputs,
+    since some of them belong to the outer graph.
+
+    The result is cached, so every call for the same node returns the same variables.
+    The planner relies on this, because it caches planned graphs by their
+    variables."""
     if node not in _cores:
-        _cores[node] = _make_core(node)
+        op = node.op
+        core_inputs, _ = op._core_inputs(
+            node.inputs, propagate_unbatched_core_inputs=True
+        )
+        _cores[node] = (core_inputs, op.core_op.make_node(*core_inputs).outputs)
     return _cores[node]
 
 
@@ -111,13 +123,6 @@ def core_variable(var: Variable, batch_ndim: int) -> Variable:
         data = var.data.reshape(var.data.shape[batch_ndim:])
         return constant(data, dtype=var.type.dtype)
     return tensor(dtype=var.type.dtype, shape=var.type.shape[batch_ndim:])
-
-
-def _make_core(node) -> tuple[list, list]:
-    op = node.op
-    batch_ndim = op.batch_ndim(node)
-    core_inputs = [core_variable(inp, batch_ndim) for inp in node.inputs]
-    return core_inputs, op.core_op.make_node(*core_inputs).outputs
 
 
 def blockwise_core_layouts(node, in_layouts) -> list:
