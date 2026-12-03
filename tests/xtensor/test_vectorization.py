@@ -21,6 +21,14 @@ class TestVectorizeGraph:
         expected = x_new.transpose("c", "b", "a") + 1
         assert_equal_computations([out_vec], [expected])
 
+        [out_vec] = vectorize_graph([out], {x: x_new}, new_tensor_dims=["b", "c"])
+        assert out_vec.type.dims == ("b", "c", "a")
+        expected = x_new.transpose("b", "c", "a") + 1
+        assert_equal_computations([out_vec], [expected])
+
+        with pytest.raises(ValueError, match="Unknown xtensor batch dimensions"):
+            vectorize_graph([out.values], {x: x_new}, new_tensor_dims=["d"])
+
     def test_pure_tensor_graph(self):
         x = tensor("x", shape=())
         out = x + 1

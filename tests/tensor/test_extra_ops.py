@@ -1116,6 +1116,11 @@ class TestRavelMultiIndex(utt.InferShapeTester):
             ravel_multi_index(((3, 4),), ((3, 4),))
 
 
+def test_broadcast_shape_no_inputs():
+    assert broadcast_shape() == ()
+    assert broadcast_shape(arrays_are_shapes=True) == ()
+
+
 def test_broadcast_shape_basic():
     def shape_tuple(x, use_bcast=True):
         if use_bcast:

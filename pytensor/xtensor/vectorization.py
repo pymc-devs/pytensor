@@ -597,7 +597,7 @@ def vectorize_graph(
 
     # Create a mapping from new_tensor_dims -> broadcasted shape from tensors
     new_tensor_sizes: dict[str, Variable] = {}
-    if new_tensor_dims:
+    if new_tensor_dims and new_tensor_dim_lengths:
         new_tensor_bcast_dim_lengths = broadcast_shape(
             *new_tensor_dim_lengths, arrays_are_shapes=True
         )
@@ -607,6 +607,11 @@ def vectorize_graph(
                 f"{len(new_tensor_dims)} tensor dims were specified, but only {len(new_tensor_bcast_dim_lengths)} were found in the new inputs"
             )
         new_tensor_sizes = dict(zip(new_tensor_dims, new_tensor_bcast_dim_lengths))
+    elif new_tensor_dims:
+        if missing_dims := set(new_tensor_dims).difference(new_xtensor_sizes):
+            raise ValueError(
+                f"Unknown xtensor batch dimensions in new_tensor_dims: {sorted(missing_dims)}"
+            )
 
     # Give preference to tensor sizes to avoid unnecessary broadcasting (Alloc)
     # XTensor sizes are implicitly handled by transpose and dim names, so they don't need strict size equality
