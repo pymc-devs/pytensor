@@ -42,7 +42,7 @@ from pytensor.link.llvm.codegen.kernel_module import (
     link,
 )
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.memory import Frame, fixed_bytes, plan_memory
+from pytensor.link.llvm.planning.memory import Frame, fixed_bytes
 from pytensor.link.llvm.planning.plan import PlannedGraph, ValueId
 from pytensor.link.llvm.planning.planner import Planner
 from pytensor.link.llvm.planning.signature import Output, Passing
@@ -694,7 +694,7 @@ def compile_program(fgraph, options: Options | None = None):
         opts.input_layout == "c" and hasattr(fgraph.inputs[pos].type, "ndim")
         for pos in ins
     ]
-    prog = _build(planner, planned, ins, contiguous, outs)
+    prog = _build(planner, planned, contiguous)
     fn = prog.function
     # a scalar output comes back as the 0-d array it leaves in
     scalars = {pos for pos in outs if isinstance(fgraph.outputs[pos].type, ScalarType)}
@@ -727,17 +727,14 @@ def compile_program(fgraph, options: Options | None = None):
     return prog, call, stats
 
 
-def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Program:
+def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
     """Generate the modules of the steps compiled on their own and the program's
     function around the planned graph `planned`, compile them together, and wrap them
     in a `Program`.
-    `ins`, `outs`: the positions of the graph's inputs and outputs the function has;
-    `contiguous`: per input, is it guaranteed C-contiguous?"""
+    `contiguous`: per input of the function, is it guaranteed C-contiguous?"""
     opts, stats = planner.opts, planner.stats
     types = planner.values.types
-    steps = planned.steps
-    in_ids = [planned.in_ids[pos] for pos in ins]
-    out_ids = [planned.out_ids[pos] for pos in outs]
+    steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
     modes = _output_modes(steps, out_ids, types)
     t0 = time.perf_counter()
     exceptions = ExceptionTable()
@@ -760,16 +757,10 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
         else:
             layout = Layout.dynamic(ndim)
         outputs.append(Output(repr_of(types[k], layout), passing))
-    # The function has only some of the graph's inputs and outputs. Which values are
-    # outputs decides which buffers are in a frame, so its memory is planned again.
-    memory = plan_memory(steps, in_ids, out_ids, planned.constants.keys())
-    function_graph = PlannedGraph(
-        in_ids, out_ids, steps, planned.constants, planned.layouts, memory
-    )
     node_function = build_graph_function(
         unit,
         "program",
-        function_graph,
+        planned,
         [types[k] for k in in_ids],
         [planner.layout(k, planned.layouts) for k in in_ids],
         outputs,
@@ -794,7 +785,7 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
         types,
         unit,
         node_function,
-        function_graph,
+        planned,
         lambda k: planner.layout(k, planned.layouts),
         profile,
         contiguous,

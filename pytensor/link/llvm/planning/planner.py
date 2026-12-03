@@ -138,7 +138,12 @@ class Planner:
         arrives as a 0-d array
         (scalars don't cross the kernel ABI): its value id in `PlannedGraph.in_ids` is
         that array's. A scalar output (`ScalarFromTensor` of a 0-d array, from the
-        units rewrite) leaves as that array."""
+        units rewrite) leaves as that array.
+
+        The planned graph is the program's function: inputs and outputs without data
+        (random generators, see `is_absent`) aren't among its `in_ids` and `out_ids`,
+        so these don't line up with `fgraph.inputs` and `fgraph.outputs` when the
+        graph has any. For example, for inputs (rng, x) the plan's only input is x."""
         values = self.values
         scope: dict = {}
         in_ids = []
@@ -169,7 +174,14 @@ class Planner:
         for v, k in zip(fgraph.inputs, in_ids, strict=True):
             if v not in boxed and hasattr(v.type, "ndim") and not is_absent(v.type):
                 layouts[k] = Layout.c(v.type.ndim) if c else Layout.dynamic(v.type.ndim)
-        outputs = [unboxed.get(var, var) for var in fgraph.outputs]
+        in_ids = [
+            k
+            for v, k in zip(fgraph.inputs, in_ids, strict=True)
+            if not is_absent(v.type)
+        ]
+        outputs = [
+            unboxed.get(var, var) for var in fgraph.outputs if not is_absent(var.type)
+        ]
         return self._plan(nodes, scope, in_ids, outputs, layouts, own_module=True)
 
     def graph(self, fgraph, in_layouts) -> PlannedGraph:
