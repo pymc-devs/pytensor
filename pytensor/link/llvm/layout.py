@@ -22,6 +22,7 @@ records it as it decides how each node runs (planning/planner.py).
 from __future__ import annotations
 
 import enum
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -92,6 +93,13 @@ class Layout:
     def make(shape, order, strides) -> Layout:
         """The canonical layout for static lengths `shape` (None where dynamic):
         length-1 axes become PACKED; only the order of the packed axes matters."""
+        return Layout._canonical(tuple(shape), tuple(order), tuple(strides))
+
+    @staticmethod
+    @functools.lru_cache(maxsize=4096)
+    def _canonical(shape, order, strides) -> Layout:
+        """`make` for hashable arguments, cached: planning and code generation ask
+        for the same few layouts many times over."""
         nd = len(shape)
         order = list(order)
         assert sorted(order) == list(range(nd)) and len(strides) == nd

@@ -250,7 +250,7 @@ def node_outputs(
 
     input_layouts = known_layouts(node, input_layouts)
     declared = node_layouts(node, input_layouts, ctx)
-    sure_views = node_views(node)
+    sure_views = node_views(node, ctx.planner)
     outputs: list[Output] = []
     for position, (var, layout) in enumerate(zip(node.outputs, declared, strict=True)):
         representation = repr_of(var.type)

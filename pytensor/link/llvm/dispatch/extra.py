@@ -78,7 +78,7 @@ def _diagonal(cg: Codegen, op: ExtractDiag, source: Array) -> Array:
 
 
 @llvm_views.register(ExtractDiag)
-def _(op, node) -> list[int | None]:
+def _(op, node, planner) -> list[int | None]:
     return [0 if op.view else None]
 
 
@@ -114,7 +114,7 @@ def _(op, node, input_layouts, ctx) -> list[Layout | None]:
 
 
 @llvm_views.register(Split)
-def _(op, node) -> list[int | None]:
+def _(op, node, planner) -> list[int | None]:
     return [0] * len(node.outputs)
 
 

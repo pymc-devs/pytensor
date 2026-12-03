@@ -244,7 +244,7 @@ def _(op, node, input_layouts, ctx) -> list[Layout | None]:
 
 
 @llvm_views.register(CheckAndRaise)
-def _(op, node) -> list[int | None]:
+def _(op, node, planner) -> list[int | None]:
     return [0]
 
 

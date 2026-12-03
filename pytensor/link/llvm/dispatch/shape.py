@@ -22,7 +22,7 @@ from pytensor.tensor.shape import SpecifyShape
 @llvm_views.register(DimShuffle)
 @llvm_views.register(TypeCastingOp)
 @llvm_views.register(SpecifyShape)
-def _(op, node) -> list[int | None]:
+def _(op, node, planner) -> list[int | None]:
     return [0]
 
 

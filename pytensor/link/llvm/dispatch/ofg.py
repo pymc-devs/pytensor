@@ -23,7 +23,7 @@ from pytensor.link.llvm.registry import (
 
 
 @llvm_views.register(OpFromGraph)
-def _(op, node) -> list[int | None]:
+def _(op, node, planner) -> list[int | None]:
     """An output is always a view of input k if the inner graph makes it from its input
     k through outputs that are always views (`node_views` of the inner nodes), and the
     op's `view_map` lists it. For example, a unit whose output is a row of its input
@@ -31,7 +31,7 @@ def _(op, node) -> list[int | None]:
     fgraph = op.fgraph
     source = {var: k for k, var in enumerate(fgraph.inputs)}
     for inner in fgraph.toposort():
-        for var, viewed in zip(inner.outputs, node_views(inner), strict=True):
+        for var, viewed in zip(inner.outputs, node_views(inner, planner), strict=True):
             if viewed is not None and inner.inputs[viewed] in source:
                 source[var] = source[inner.inputs[viewed]]
     views: list[int | None] = []
@@ -42,7 +42,7 @@ def _(op, node) -> list[int | None]:
 
 
 @llvm_views.register(FinalizedOpFromGraph)
-def _(op, node) -> list[int | None]:
+def _(op, node, planner) -> list[int | None]:
     # Its graph is how it is implemented, not what runs (dispatch/fallback.py).
     return [None] * len(node.outputs)
 

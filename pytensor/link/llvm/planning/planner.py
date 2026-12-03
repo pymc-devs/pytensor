@@ -26,13 +26,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from pytensor.compile.builders import Execution, FinalizedOpFromGraph, OpFromGraph
-from pytensor.graph.basic import Constant, Variable
+from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.graph.traversal import io_toposort
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.memory import plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, Step, ValueId
 from pytensor.link.llvm.planning.signature import node_signature
-from pytensor.link.llvm.registry import LayoutContext
+from pytensor.link.llvm.registry import LayoutContext, can_generate
 from pytensor.link.llvm.types import TensorRepr, is_absent
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import TensorFromScalar
@@ -108,14 +108,27 @@ class Planner:
     values: Values
     #: what an inner graph was planned for -> PlannedGraph (`graph`, `core_op`)
     _graphs: dict[tuple, PlannedGraph]
+    #: per node, does it run its emitter's code? (`generates`)
+    _generates: dict[Apply, bool]
 
     def __init__(self, options: Options, stats: Stats) -> None:
         self.opts = options
         self.stats = stats
         self.values = Values()
         self._graphs = {}
+        self._generates = {}
         # (what an op's `llvm_layout` gets: inner graphs planned here)
         self.ctx = LayoutContext(self, options.codegen)
+
+    def generates(self, node: Apply) -> bool:
+        """Does `node` run its emitter's code, not the fallback's? Decided once per node
+        (`registry.can_generate`): planning asks for its layouts and its views, and
+        code generation for its code, each the same choice. An OpFromGraph asks about
+        its inner nodes for its own views, again at every level it is nested in."""
+        known = self._generates.get(node)
+        if known is None:
+            known = self._generates[node] = can_generate(node)
+        return known
 
     def program(self, fgraph) -> PlannedGraph:
         """Plan the program's graph `fgraph`, compiling each node in a module of its own.

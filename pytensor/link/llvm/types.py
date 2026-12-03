@@ -10,6 +10,7 @@ of these representations are in codegen/types.py.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -138,9 +139,12 @@ def is_absent(t: Type) -> bool:
     return isinstance(t, NoneTypeT | RandomType)
 
 
+@functools.lru_cache(maxsize=4096)
 def repr_of(t: Type, layout: Layout | None = None) -> Representation:
     """The representation of a PyTensor type; tensors with `layout` (default: nothing
-    known about the strides)."""
+    known about the strides). Cached: planning asks for the representations of the
+    same few types many times over (`registry.supported_types` for every node, each
+    time it checks whether it can generate the node)."""
     if is_absent(t):
         return NoneRepr()
     if isinstance(t, ScalarType):

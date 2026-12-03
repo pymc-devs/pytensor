@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 
 from pytensor.link.llvm.codegen.kernel_module import CodegenOptions
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.types import element_type, is_absent, repr_of
+from pytensor.link.llvm.types import is_absent, repr_of
 
 
 if TYPE_CHECKING:
@@ -110,9 +110,10 @@ def llvm_emit(
 
 
 @singledispatch
-def llvm_views(op: Op, node: Apply) -> list[int | None]:
+def llvm_views(op: Op, node: Apply, planner: Planner) -> list[int | None]:
     """Return, per output of `node`, the input the emitter always makes it a view of,
-    or None. Such an output is passed as a view (`Passing.VIEW`): it never holds memory
+    or None. `planner` decides how the nodes of inner graphs run, for an op whose views
+    depend on them (OpFromGraph's). Such an output is passed as a view (`Passing.VIEW`): it never holds memory
     of its own, so nothing allocates or frees memory for it, and the code reading it
     knows it is in the input's memory. The input must be in the output's `view_map`,
     and the emitter must produce it with `set_view` (anything else fails while
@@ -150,16 +151,16 @@ def supported_types(node: Apply) -> bool:
         if is_absent(t):
             continue
         try:
+            # This also checks the element type.
             repr_of(t)
-            if hasattr(t, "dtype"):
-                element_type(t.dtype)
         except NotImplementedError:
             return False
     return True
 
 
 def can_generate(node: Apply) -> bool:
-    """Has `node` an emitter that supports it?"""
+    """Has `node` an emitter that supports it? The planner decides this once per node
+    and records it (`Planner.generates`), which is what the functions below ask."""
     return has_emitter(node.op) and llvm_supports(node.op, node)
 
 
@@ -169,18 +170,19 @@ def node_layouts(
     """The layout of each output of `node`: what the code running it says
     (`llvm_layout` of its emitter if it supports the node, else of the fallback that
     runs it: dispatch/fallback.py)."""
-    if can_generate(node):
+    if ctx.planner.generates(node):
         return llvm_layout(node.op, node, list(input_layouts), ctx)
     from pytensor.link.llvm.dispatch import fallback
 
     return fallback.layout(node.op, node, list(input_layouts), ctx)
 
 
-def node_views(node: Apply) -> list[int | None]:
+def node_views(node: Apply, planner: Planner) -> list[int | None]:
     """Per output of `node`, the input it is always a view of, or None: what the
-    emitter running it declares (`llvm_views`). The fallback declares none."""
-    if can_generate(node):
-        return llvm_views(node.op, node)
+    emitter running it declares (`llvm_views`), if `planner` runs it with its emitter.
+    The fallback declares none."""
+    if planner.generates(node):
+        return llvm_views(node.op, node, planner)
     return [None] * len(node.outputs)
 
 
@@ -192,7 +194,7 @@ def node_emit(
 ) -> None:
     """Emit the code of `node`: its emitter's if it supports the node, else the
     fallback's (the same choice as `node_layouts`)."""
-    if can_generate(node):
+    if cg.unit.planner.generates(node):
         llvm_emit(node.op, node, cg, inputs, outputs)
         return
     from pytensor.link.llvm.dispatch import fallback

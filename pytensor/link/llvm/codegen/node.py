@@ -78,11 +78,14 @@ def _output_type(output: Output) -> ir.Type:
     return ir.ptr
 
 
-def _debug_name(node: Apply) -> str:
+def _debug_name(unit: KernelModule, node: Apply) -> str | None:
     """The name of the function of `node` in debug information: the node with the names
-    of its inputs (shortened). An OpFromGraph is named after the nodes inside it."""
+    of its inputs (shortened). An OpFromGraph is named after the nodes inside it. None
+    without debug information (`CodegenOptions.debug_info`), where nothing uses it."""
     from pytensor.compile.builders import FinalizedOpFromGraph, OpFromGraph
 
+    if not unit.options.debug_info:
+        return None
     if isinstance(node.op, OpFromGraph) and not isinstance(
         node.op, FinalizedOpFromGraph
     ):
@@ -114,7 +117,9 @@ def node_function(
       parameters.
     """
     if module is not None:
-        function = _declare(unit, name, signature, exported, _debug_name(node))
+        function = _declare(
+            unit, name, signature, exported, _debug_name(unit, node) or name
+        )
         params = function.params
         cg = Codegen(function.builder(), params[0], params[1], unit, name=name)
         _call_own_module(cg, module, signature, params[2:])
@@ -135,7 +140,7 @@ def node_function(
         body,
         parallel=parallel,
         exported=exported,
-        debug_name=_debug_name(node),
+        debug_name=_debug_name(unit, node),
     )
 
 
