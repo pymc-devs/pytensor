@@ -153,6 +153,10 @@ class Linker(ABC):
 
     required_rewrites: tuple[str, ...] = ("minimum_compile",)
     incompatible_rewrites: tuple[str, ...] = ()
+    #: Seconds the graph rewrites took before this linker got the graph, set by
+    #: `FunctionMaker` so a linker can report the whole compile time; None when the
+    #: graph was not rewritten for it (e.g. a linker used on its own).
+    rewrite_time: float | None = None
 
     def __init__(
         self,

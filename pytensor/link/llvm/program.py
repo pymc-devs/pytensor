@@ -206,11 +206,24 @@ class GeneratedModule:
 
 @dataclass
 class Stats:
-    #: planning, with the code generated for the steps
-    plan_s: float = 0.0
-    #: generating the program's function
-    codegen_s: float = 0.0
-    compile_s: float = 0.0
+    # Compile times in seconds. The parts don't quite add up to `total_s`: small Python
+    # steps in between are not timed on their own.
+    #: everything, from the start of the graph rewrites to the finished callable
+    total_s: float = 0.0
+    #: the PyTensor graph rewrites (0 when the graph was not rewritten by
+    #: `FunctionMaker`, e.g. with `compile_program` called directly)
+    rewrite_s: float = 0.0
+    #: Python generating the LLVM modules: planning and dispatch, without `numba_s`
+    ir_gen_s: float = 0.0
+    #: compiling the numba kernels of ops without an LLVM implementation
+    numba_s: float = 0.0
+    #: wall time of compiling and linking the LLVM modules, which compile in parallel
+    llvm_wall_s: float = 0.0
+    #: the sum of each LLVM module's optimization and code generation time: about
+    #: what compiling them one after another would take (a bit more, as modules
+    #: compiling in parallel slow each other down). `llvm_cpu_s / llvm_wall_s` is the
+    #: parallelism the compile got.
+    llvm_cpu_s: float = 0.0
     n_modules: int = 0
     n_rust_kernels: int = 0
     n_numba: int = 0
@@ -668,12 +681,12 @@ def compile_program(fgraph, options: Options | None = None):
     came from (a copy of a constant one; draws come from the program's own random
     state), and each scalar output
     as a numpy scalar; also, for a graph without outputs, a wrapper returning None."""
+    t0 = time.perf_counter()
     opts = options or Options()
     stats = Stats()
     planner = Planner(opts, stats)
-    t0 = time.perf_counter()
     planned = planner.program(fgraph)
-    stats.plan_s = time.perf_counter() - t0
+    stats.ir_gen_s = time.perf_counter() - t0
     # values without data (random generators) aren't inputs or outputs of the function
     ins = [pos for pos, v in enumerate(fgraph.inputs) if not is_absent(v.type)]
     outs = [pos for pos, v in enumerate(fgraph.outputs) if not is_absent(v.type)]
@@ -691,6 +704,7 @@ def compile_program(fgraph, options: Options | None = None):
         and ins == list(range(len(fgraph.inputs)))
         and outs == list(range(len(fgraph.outputs)))
     ):
+        stats.total_s = time.perf_counter() - t0
         return prog, fn, stats
     sources = {
         pos: _generator_source(fgraph, var)
@@ -709,6 +723,7 @@ def compile_program(fgraph, options: Options | None = None):
         # A function without outputs returns None, as the JIT linker expects.
         return full or None
 
+    stats.total_s = time.perf_counter() - t0
     return prog, call, stats
 
 
@@ -772,8 +787,9 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
     stats.n_modules = len(modules)
     assert unit.compiled is not None
     stats.modules.append(GeneratedModule("program", unit.compiled))
-    stats.codegen_s = t1 - t0
-    stats.compile_s = time.perf_counter() - t1
+    stats.ir_gen_s += t1 - t0 - stats.numba_s
+    stats.llvm_wall_s = time.perf_counter() - t1
+    stats.llvm_cpu_s = sum(m.compiled.compile_s for m in stats.modules)
     return Program(
         types,
         unit,

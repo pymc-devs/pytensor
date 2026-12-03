@@ -122,6 +122,9 @@ class LLVMLinker(JITLinker):
 
         opts = Options(**{k: getattr(self, k) for k in self.OPTIONS})
         self.program, fn, self.stats = compile_program(fgraph, opts)
+        if self.rewrite_time is not None:
+            self.stats.rewrite_s = self.rewrite_time
+            self.stats.total_s += self.rewrite_time
         return fn
 
     def jit_compile(self, fn):

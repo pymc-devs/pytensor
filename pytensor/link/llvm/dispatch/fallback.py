@@ -18,6 +18,7 @@ calls faer for large products).
 
 from __future__ import annotations
 
+import time
 from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -96,7 +97,11 @@ def emit(
             raise _no_implementation(node)
         from pytensor.link.llvm.kernels.numba import numba_kernel
 
-        kernel = Kernel.numba(numba_kernel(node, None), f"numba: {node.op}")
+        t0 = time.perf_counter()
+        cfunc = numba_kernel(node, None)
+        if stats is not None:
+            stats.numba_s += time.perf_counter() - t0
+        kernel = Kernel.numba(cfunc, f"numba: {node.op}")
         # it overwrites the inputs its op destroys: copies of those it may not
         destroyed = {i for ins in node.op.destroy_map.values() for i in ins}
         for position in sorted(destroyed):
