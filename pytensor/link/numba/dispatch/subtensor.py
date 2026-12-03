@@ -1,13 +1,10 @@
 import operator
-import sys
 from hashlib import sha256
 from textwrap import dedent, indent
 
 import numba
 import numpy as np
-from llvmlite import ir
 from numba import types
-from numba.core.pythonapi import box
 
 import pytensor.link.numba.dispatch.basic as numba_basic
 from pytensor.graph import Variable
@@ -18,7 +15,6 @@ from pytensor.link.numba.dispatch.basic import (
     generate_fallback_impl,
     register_funcify_and_cache_key,
 )
-from pytensor.link.numba.dispatch.compile_ops import numba_deepcopy
 from pytensor.link.numba.dispatch.string_codegen import (
     CODE_TOKEN,
     build_source_code,
@@ -35,89 +31,10 @@ from pytensor.tensor.subtensor import (
 )
 
 
-def slice_new(self, start, stop, step):
-    fnty = ir.FunctionType(self.pyobj, [self.pyobj, self.pyobj, self.pyobj])
-    fn = self._get_function(fnty, name="PySlice_New")
-    return self.builder.call(fn, [start, stop, step])
-
-
-def enable_slice_boxing():
-    """Enable boxing for Numba's native ``slice``s.
-
-    TODO: this can be removed when https://github.com/numba/numba/pull/6939 is
-    merged and a release is made.
-    """
-
-    @box(types.SliceType)
-    def box_slice(typ, val, c):
-        """Implement boxing for ``slice`` objects in Numba.
-
-        This makes it possible to return an Numba's internal representation of a
-        ``slice`` object as a proper ``slice`` to Python.
-        """
-        start = c.builder.extract_value(val, 0)
-        stop = c.builder.extract_value(val, 1)
-        step = c.builder.extract_value(val, 2) if typ.has_step else None
-
-        # Numba uses sys.maxsize and -sys.maxsize-1 to represent None
-        # We want to use None in the Python representation
-        none_val = ir.Constant(ir.IntType(64), sys.maxsize)
-        neg_none_val = ir.Constant(ir.IntType(64), -sys.maxsize - 1)
-        none_obj = c.pyapi.get_null_object()
-
-        start = c.builder.select(
-            c.builder.icmp_signed("==", start, none_val),
-            none_obj,
-            c.box(types.int64, start),
-        )
-
-        # None stop is represented as neg_none_val when step is negative
-        if step is not None:
-            stop_none_val = c.builder.select(
-                c.builder.icmp_signed(">", step, ir.Constant(ir.IntType(64), 0)),
-                none_val,
-                neg_none_val,
-            )
-        else:
-            stop_none_val = none_val
-        stop = c.builder.select(
-            c.builder.icmp_signed("==", stop, stop_none_val),
-            none_obj,
-            c.box(types.int64, stop),
-        )
-
-        if step is not None:
-            step = c.builder.select(
-                c.builder.icmp_signed("==", step, none_val),
-                none_obj,
-                c.box(types.int64, step),
-            )
-        else:
-            step = none_obj
-
-        slice_val = slice_new(c.pyapi, start, stop, step)
-
-        return slice_val
-
-    @numba.extending.overload(operator.contains)
-    def in_seq_empty_tuple(x, y):
-        if isinstance(x, types.Tuple) and not x.types:
-            return lambda x, y: False
-
-
-enable_slice_boxing()
-
-
-@numba.extending.overload(numba_deepcopy)
-def numba_deepcopy_slice(x):
-    if isinstance(x, types.SliceType):
-
-        def deepcopy_slice(x):
-            return slice(
-                numba_deepcopy(x.start), numba_deepcopy(x.stop), numba_deepcopy(x.step)
-            )
-
-        return deepcopy_slice
+@numba.extending.overload(operator.contains)
+def in_seq_empty_tuple(x, y):
+    if isinstance(x, types.Tuple) and not x.types:
+        return lambda x, y: False
 
 
 def subtensor_op_cache_key(op, **extra_fields):
@@ -444,10 +361,10 @@ def vector_integer_advanced_indexing(
 
     .. code-block:: python
 
-        # AdvancedSubtensor [id A] <Tensor3(int64, shape=(2, 2, 3))>
-        #  ├─ <Tensor3(int64, shape=(3, 4, 5))> [id B] <Tensor3(int64, shape=(3, 4, 5))>
+        # AdvancedSubtensor{idx_list=(0, slice(1, None, None), 2)} [id A] <Tensor3(int64, shape=(2, 2, 3))>
+        #  ├─ x [id B] <Tensor3(int64, shape=(3, 4, 5))>
         #  ├─ [[1 2] [2 1]] [id C] <Matrix(uint8, shape=(2, 2))>
-        #  ├─ SliceConstant{1, None, None} [id D] <slice>
+        #  ├─ 1 [id D] <Scalar(int64, shape=())>
         #  └─ [[0 0] [0 0]] [id E] <Matrix(uint8, shape=(2, 2))>
 
 
@@ -456,7 +373,7 @@ def vector_integer_advanced_indexing(
             x_adv_dims_front = x.transpose((0, 2, 1))
 
             # Perform basic indexing once (if needed)
-            basic_indexed_x = x_adv_dims_front[:, :, idx1]
+            basic_indexed_x = x_adv_dims_front[:, :, idx1.item() :]
 
             # Broadcast indices
             adv_idx_shape = np.broadcast_shapes(idx0.shape, idx2.shape)
@@ -482,7 +399,8 @@ def vector_integer_advanced_indexing(
             return out_buffer
 
 
-    Codegen for similar AdvancedSetSubtensor
+    Codegen for a similar AdvancedSetSubtensor with
+    ``idx_list=(0, slice(None, None, None), 1)``.
 
     .. code-block::python
 
@@ -490,24 +408,19 @@ def vector_integer_advanced_indexing(
          ├─ x [id B] <Tensor3(int64, shape=(3, 4, 5))>
          ├─ y [id C] <Matrix(int64, shape=(2, 4))>
          ├─ [1 2] [id D] <Vector(uint8, shape=(2,))>
-         ├─ SliceConstant{None, None, None} [id E] <slice>
-         └─ [3 4] [id F] <Vector(uint8, shape=(2,))>
+         └─ [3 4] [id E] <Vector(uint8, shape=(2,))>
 
-        def set_advanced_integer_vector_indexing(x, y, idx0, idx1, idx2):
+        def set_advanced_integer_vector_indexing(x, y, idx0, idx1):
             # Copy x (if not inplace)
             x = x.copy()
 
             # Move advanced indexed dims to the front (if needed)
             # This will remain a view of x
-            x_adv_dims_front = x.transpose((0, 2, 1))
-
-            # Perform basic indexing once (if needed)
-            # This will remain a view of x
-            basic_indexed_x = x_adv_dims_front[:, :, idx1]
+            basic_indexed_x = x.transpose((0, 2, 1))
 
             # Broadcast indices
-            adv_idx_shape = np.broadcast_shapes(idx0.shape, idx2.shape)
-            (idx0, idx2) = (np.broadcast_to(idx0, adv_idx_shape), np.broadcast_to(idx2, adv_idx_shape))
+            adv_idx_shape = np.broadcast_shapes(idx0.shape, idx1.shape)
+            (idx0, idx1) = (np.broadcast_to(idx0, adv_idx_shape), np.broadcast_to(idx1, adv_idx_shape))
 
             # Validate broadcasting without using the resulting strided view
             adv_idx_shape = idx0.shape
@@ -517,7 +430,7 @@ def vector_integer_advanced_indexing(
             np.broadcast_to(y, update_shape)
 
             # Index over tuples of advanced indices and update buffer
-            for i, scalar_idxs in enumerate(zip(idx0, idx2)):
+            for i, scalar_idxs in enumerate(zip(idx0, idx1)):
                 for j0 in range(update_shape[1]):
                     basic_indexed_x[(*scalar_idxs, j0)] = y[(i, j0)]
 
@@ -525,14 +438,15 @@ def vector_integer_advanced_indexing(
             return x
 
 
-    Codegen for an AdvancedIncSubtensor, with two contiguous advanced groups not in the leading axis
+    Codegen for an AdvancedIncSubtensor with a leading slice followed by two
+    contiguous advanced indices and ``idx_list=(slice(0, None, None), 1, 2)``.
 
     .. code-block::python
 
         AdvancedIncSubtensor [id A] <Tensor3(int64, shape=(3, 4, 5))>
          ├─ x [id B] <Tensor3(int64, shape=(3, 4, 5))>
          ├─ y [id C] <Matrix(int64, shape=(2, 2))>
-         ├─ SliceConstant{1, None, None} [id D] <slice>
+         ├─ 1 [id D] <Scalar(int64, shape=())>
          ├─ [1 2] [id E] <Vector(uint8, shape=(2,))>
          └─ [3 4] [id F] <Vector(uint8, shape=(2,))>
 
@@ -546,7 +460,7 @@ def vector_integer_advanced_indexing(
 
             # Perform basic indexing once (if needed)
             # This will remain a view of x
-            basic_indexed_x = x_adv_dims_front[:, :, idx0]
+            basic_indexed_x = x_adv_dims_front[:, :, idx0.item():]
 
             # Broadcast indices
             adv_idx_shape = np.broadcast_shapes(idx1.shape, idx2.shape)

@@ -1,39 +1,17 @@
 from itertools import zip_longest
 
-from pytensor.basic import as_symbolic
-from pytensor.graph import Constant, node_rewriter
+from pytensor.graph import node_rewriter
 from pytensor.tensor import arange, specify_shape
-from pytensor.tensor.subtensor import _non_consecutive_adv_indexing, inc_subtensor
-from pytensor.tensor.type_other import NoneTypeT, SliceType
+from pytensor.tensor.subtensor import (
+    _non_consecutive_adv_indexing,
+    inc_subtensor,
+    indices_from_subtensor,
+)
 from pytensor.tensor.variable import TensorVariable
 from pytensor.xtensor.basic import tensor_from_xtensor, xtensor_from_tensor
-from pytensor.xtensor.indexing import Index, IndexUpdate, index
+from pytensor.xtensor.indexing import Index, IndexUpdate
 from pytensor.xtensor.rewriting.utils import register_lower_xtensor
 from pytensor.xtensor.type import XTensorType
-
-
-def to_basic_idx(idx):
-    if isinstance(idx.type, SliceType):
-        if isinstance(idx, Constant):
-            return idx.data
-        elif idx.owner:
-            # MakeSlice Op
-            # We transform NoneConsts to regular None so that basic Subtensor can be used if possible
-            return slice(
-                *[
-                    None if isinstance(i.type, NoneTypeT) else i
-                    for i in idx.owner.inputs
-                ]
-            )
-        else:
-            return idx
-    if (
-        isinstance(idx.type, XTensorType)
-        and idx.type.ndim == 0
-        and idx.type.dtype != bool
-    ):
-        return idx.values
-    raise TypeError("Cannot convert idx to basic idx")
 
 
 def _lower_index(node):
@@ -67,20 +45,17 @@ def _lower_index(node):
 
     assert isinstance(node.op, Index)
 
-    x, *idxs = node.inputs
+    x, *flat_idxs = node.inputs
+    idxs = indices_from_subtensor(flat_idxs, node.op.idx_list)
     [out] = node.outputs
     x_tensor_indexed_dims = out.type.dims
     x_tensor = tensor_from_xtensor(x)
 
-    if all(
-        (
-            isinstance(idx.type, SliceType)
-            or (isinstance(idx.type, XTensorType) and idx.type.ndim == 0)
-        )
-        for idx in idxs
-    ):
+    if all(isinstance(idx, slice) or idx.type.ndim == 0 for idx in idxs):
         # Special case having just basic indexing
-        x_tensor_indexed = x_tensor[tuple(to_basic_idx(idx) for idx in idxs)]
+        x_tensor_indexed = x_tensor[
+            tuple(idx if isinstance(idx, slice) else idx.values for idx in idxs)
+        ]
 
     else:
         # General case, we have to align the indices positionally to achieve vectorized or orthogonal indexing
@@ -93,26 +68,23 @@ def _lower_index(node):
         basic_idx_axis = []
         # zip_longest adds the implicit slice(None)
         for i, (idx, x_dim) in enumerate(
-            zip_longest(idxs, x_dims, fillvalue=as_symbolic(slice(None)))
+            zip_longest(idxs, x_dims, fillvalue=slice(None))
         ):
-            if isinstance(idx.type, SliceType):
+            if isinstance(idx, slice):
                 if not any(
-                    (
-                        isinstance(other_idx.type, XTensorType)
-                        and x_dim in other_idx.dims
-                    )
+                    (not isinstance(other_idx, slice) and x_dim in other_idx.dims)
                     for j, other_idx in enumerate(idxs)
                     if j != i
                 ):
                     # We can use basic indexing directly if no other index acts on this dimension
                     # This is an optimization that avoids creating an unnecessary arange tensor
                     # and keeps the indexing as basic (rather than advanced) when possible
-                    aligned_idxs.append(to_basic_idx(idx))
+                    aligned_idxs.append(idx)
                     basic_idx_axis.append(out_dims.index(x_dim))
                 else:
                     # Otherwise we need to convert the basic index into an equivalent advanced indexing
                     # And align it so it interacts correctly with the other advanced indices
-                    adv_idx_equivalent = arange(x_shape[i])[to_basic_idx(idx)]
+                    adv_idx_equivalent = arange(x_shape[i])[idx]
                     ds_order = ["x"] * out_ndim
                     ds_order[out_dims.index(x_dim)] = 0
                     aligned_idxs.append(adv_idx_equivalent.dimshuffle(ds_order))
@@ -189,7 +161,7 @@ def lower_index_update(fgraph, node):
     x, y, *idxs = node.inputs
 
     # Lower the indexing part first
-    indexed_node = index.make_node(x, *idxs)
+    indexed_node = Index(node.op.idx_list).make_node(x, *idxs)
     x_tensor_indexed, x_tensor_indexed_dims = _lower_index(indexed_node)
     y_tensor = tensor_from_xtensor(y)
 
