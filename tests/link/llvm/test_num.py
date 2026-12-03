@@ -1,6 +1,7 @@
 """`Num`: operators on values of a ScalarType, checked against numpy."""
 
 import ctypes
+import itertools
 import operator
 
 import numpy as np
@@ -42,7 +43,7 @@ VALUES = {
 }
 
 
-def compile_binary(dtype, fn, out=None):
+def compile_binary_op(dtype, fn, out=None):
     """A C function (x, y) -> fn(Num x, Num y) of `dtype`."""
     out = out or dtype
     m = ir.Module("num")
@@ -58,22 +59,39 @@ def compile_binary(dtype, fn, out=None):
     return cf
 
 
-def check(dtype, fn, ref=None, out=None, skip=lambda x, y: False):
-    cf = compile_binary(dtype, fn, out)
-    ref = ref or fn
-    dt = np.dtype(dtype)
-    vals = VALUES[dt.kind]
+def _assert_matches_numpy(cf, ref, dtype, out, pairs):
+    """Check that the compiled function `cf` gives what the numpy function `ref` gives
+    for each pair of values (x, y) of `pairs`, both cast to the output dtype `out`."""
     with np.errstate(all="ignore"):
-        for xv in vals:
-            for yv in vals:
-                x, y = dt.type(xv), dt.type(yv)
-                if skip(x, y):
-                    continue
-                want = np.asarray(ref(x, y)).astype(out or dtype)
-                got = np.asarray(cf(x.item(), y.item())).astype(out or dtype)
-                np.testing.assert_array_equal(
-                    got, want, err_msg=f"{dtype}: {xv!r}, {yv!r}"
-                )
+        for x, y in pairs:
+            want = np.asarray(ref(x, y)).astype(out)
+            got = np.asarray(cf(x.item(), y.item())).astype(out)
+            np.testing.assert_array_equal(got, want, err_msg=f"{dtype}: {x!r}, {y!r}")
+
+
+def check_binary_op(dtype, fn, ref=None, out=None, skip=lambda x, y: False):
+    """Check the operator `fn` on two Nums of `dtype` against `ref`, by default `fn`
+    itself applied to numpy scalars, for every pair of the test values of the dtype
+    except those `skip` rejects. `out`: the result's dtype, if not `dtype`.
+
+    For example, `check_binary_op("int8", operator.add)` checks that adding two int8
+    Nums wraps around like numpy does."""
+    values = [np.dtype(dtype).type(v) for v in VALUES[np.dtype(dtype).kind]]
+    pairs = [(x, y) for x, y in itertools.product(values, values) if not skip(x, y)]
+    cf = compile_binary_op(dtype, fn, out)
+    _assert_matches_numpy(cf, ref or fn, dtype, out or dtype, pairs)
+
+
+def check_unary_op(dtype, fn, ref=None, out=None, skip=lambda x: False):
+    """`check_binary_op` for an operator on one Num: `fn` and `ref` take one value, and
+    each test value is checked once.
+
+    For example, `check_unary_op("float32", abs)`."""
+    ref = ref or fn
+    values = [np.dtype(dtype).type(v) for v in VALUES[np.dtype(dtype).kind]]
+    pairs = [(x, x) for x in values if not skip(x)]
+    cf = compile_binary_op(dtype, lambda x, y: fn(x), out)
+    _assert_matches_numpy(cf, lambda x, y: ref(x), dtype, out or dtype, pairs)
 
 
 NUMERIC = [d for d in SUPPORTED_DTYPES if d != "bool"]
@@ -85,7 +103,7 @@ INTS = [d for d in NUMERIC if not d.startswith("float")]
     "op", [operator.add, operator.sub, operator.mul], ids=["add", "sub", "mul"]
 )
 def test_arithmetic(dtype, op):
-    check(dtype, op)
+    check_binary_op(dtype, op)
 
 
 @pytest.mark.parametrize("dtype", NUMERIC)
@@ -96,14 +114,14 @@ def test_floor_division_and_modulo_follow_numpy(dtype):
     def skip(x, y):
         return dtype.startswith("float") and not (np.isfinite(x) and np.isfinite(y))
 
-    check(dtype, operator.floordiv, skip=skip)
-    check(dtype, operator.mod, skip=skip)
+    check_binary_op(dtype, operator.floordiv, skip=skip)
+    check_binary_op(dtype, operator.mod, skip=skip)
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_true_division(dtype):
-    check(dtype, operator.truediv)
-    check(dtype, lambda x, y: 1.0 / y)
+    check_binary_op(dtype, operator.truediv)
+    check_binary_op(dtype, lambda x, y: 1.0 / y)
 
 
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
@@ -113,69 +131,70 @@ def test_true_division(dtype):
     ids=["lt", "le", "gt", "ge"],
 )
 def test_comparisons(dtype, op):
-    check(dtype, op, out="bool")
+    check_binary_op(dtype, op, out="bool")
 
 
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test_eq_ne_minimum_maximum(dtype):
-    check(dtype, lambda x, y: x.eq(y), operator.eq, out="bool")
-    check(dtype, lambda x, y: x.ne(y), operator.ne, out="bool")
-    check(dtype, lambda x, y: x.maximum(y), np.maximum)
-    check(dtype, lambda x, y: x.minimum(y), np.minimum)
+    check_binary_op(dtype, lambda x, y: x.eq(y), operator.eq, out="bool")
+    check_binary_op(dtype, lambda x, y: x.ne(y), operator.ne, out="bool")
+    check_binary_op(dtype, lambda x, y: x.maximum(y), np.maximum)
+    check_binary_op(dtype, lambda x, y: x.minimum(y), np.minimum)
 
 
 @pytest.mark.parametrize("dtype", [*INTS, "bool"])
 def test_bits(dtype):
-    check(dtype, operator.and_)
-    check(dtype, operator.or_)
-    check(dtype, operator.xor)
-    check(dtype, lambda x, y: ~x & y)
+    check_binary_op(dtype, operator.and_)
+    check_binary_op(dtype, operator.or_)
+    check_binary_op(dtype, operator.xor)
+    check_binary_op(dtype, lambda x, y: ~x & y)
 
 
 def test_booleans_add_and_multiply_like_numpy():
-    check("bool", operator.add, np.logical_or)
-    check("bool", operator.mul, np.logical_and)
+    check_binary_op("bool", operator.add, np.logical_or)
+    check_binary_op("bool", operator.mul, np.logical_and)
 
 
 @pytest.mark.parametrize("dtype", NUMERIC)
 def test_unary_select_and_literals(dtype):
-    signed = not dtype.startswith("uint")
-    check(dtype, lambda x, y: abs(x))
-    if signed:
-        check(dtype, lambda x, y: -x)
-    check(
+    check_unary_op(dtype, abs)
+    if not dtype.startswith("uint"):
+        check_unary_op(dtype, operator.neg)
+    check_binary_op(
         dtype,
         lambda x, y: (x < y).select(x, y + 1),
         lambda x, y: np.where(x < y, x, y + type(y)(1)),
     )
-    check(
+    check_binary_op(
         dtype,
         lambda x, y: (x > 3).select(1, y),
         lambda x, y: np.where(x > 3, type(y)(1), y),
     )
-    check(
+    check_binary_op(
         dtype, lambda x, y: 2 * x - 1 + y, lambda x, y: type(x)(2) * x - type(x)(1) + y
     )
-    check(dtype, lambda x, y: 3 - x, lambda x, y: type(x)(3) - x)
+    check_unary_op(dtype, lambda x: 3 - x, lambda x: type(x)(3) - x)
 
 
 @pytest.mark.parametrize("src", SUPPORTED_DTYPES)
 @pytest.mark.parametrize("dst", SUPPORTED_DTYPES)
 def test_astype(src, dst):
-    # (float -> integer is only defined for values that fit, and never for NaN)
-    def skip(x, y):
-        if not src.startswith("float") or dst.startswith("float") or dst == "bool":
+    # A float cast to an integer is only defined for finite values in the integer's
+    # range. test_float_to_int_saturates checks what happens to the others.
+    def skip(x):
+        if not (src.startswith("float") and dst in INTS):
             return False
-        return not (np.isfinite(x) and np.iinfo(dst).min <= x <= np.iinfo(dst).max)
+        info = np.iinfo(dst)
+        return not (np.isfinite(x) and info.min <= x <= info.max)
 
-    check(src, lambda x, y: x.astype(T(dst)), lambda x, y: x, out=dst, skip=skip)
+    check_unary_op(src, lambda x: x.astype(T(dst)), lambda x: x, out=dst, skip=skip)
 
 
 @pytest.mark.parametrize("src", ["float64", "float32"])
 @pytest.mark.parametrize("dst", INTS)
 def test_float_to_int_saturates(src, dst):
     info = np.iinfo(dst)
-    cf = compile_binary(src, lambda x, y: x.astype(T(dst)), out=dst)
+    cf = compile_binary_op(src, lambda x, y: x.astype(T(dst)), out=dst)
     values = [0.0, -0.5, 0.9, -1.0, 127.9, 200.5, 300.0, -300.0, 4e4, -4e4, 3e9, -3e9]
     values += [1e30, -1e30, np.inf, -np.inf, np.nan, info.min, info.max]
     for v in values:
