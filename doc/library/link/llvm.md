@@ -14,35 +14,54 @@ LLVM is an opt-in CPU backend. It uses a separate package, `pytensor-llvm`, whic
 provides the `pytensor_llvm` Python extension. Install it in the same environment as
 PyTensor to use `mode="LLVM"`. Use a Python version supported by your PyTensor checkout.
 
-### Install a wheel
+### Set up an environment with pixi
+
+The simplest setup uses [pixi](https://pixi.sh) with conda-forge, which provides the
+LLVM 23.1 development files, a Rust toolchain, and native compilers, so nothing has to
+be installed system-wide. From the repository root, create a `pixi.toml` for your
+platform, add the build and test dependencies, and then add PyTensor and `pytensor-llvm`
+as editable packages:
+
+```bash
+pixi init --format pixi
+pixi add "python>=3.12,<3.15" pip compilers "rust>=1.85" "maturin>=1.5" \
+    "llvmdev=23.1" libllvm23 zlib zstd libffi libxml2-devel ncurses \
+    numba pytest pytest-mock pytest-benchmark
+pixi add --pypi pytensor --path . --editable
+pixi add --pypi pytensor-llvm --path rust/pytensor-llvm --editable
+```
+
+On Windows, leave out `ncurses`. The last command builds `pytensor-llvm` against the
+conda-forge LLVM. Prefix commands with `pixi run`, or enter the environment with
+`pixi shell`.
+
+```bash
+pixi run python -c "import pytensor_llvm"
+```
+
+### Without pixi
 
 CI builds `llvm-wheel-*` artifacts for Linux x86-64, Linux AArch64, macOS arm64, and
-Windows x86-64. Download and unpack the artifact for your platform from a run that
-matches your PyTensor checkout. From the repository root, install PyTensor and the
-wheel, replacing the example path with the downloaded `.whl` file.
-[LLVM backend CI workflow](https://github.com/pymc-devs/pytensor/actions/workflows/llvm.yml)
+Windows x86-64 in the
+[LLVM backend CI workflow](https://github.com/pymc-devs/pytensor/actions/workflows/llvm.yml).
+Download the one for your platform from a run that matches your PyTensor checkout and
+install it next to PyTensor:
 
 ```bash
 python -m pip install -e ".[numba]" /path/to/pytensor_llvm.whl
 ```
 
-### Build from source
-
-Use a PyTensor source checkout, a stable Rust toolchain, a native compiler and linker,
-and LLVM 23.1 development files. The CI build pins the patch version in
-`rust/pytensor-llvm/llvm-version.txt`. Set `LLVM_SYS_231_PREFIX` to the LLVM installation
-prefix containing `bin/llvm-config`, then install from the repository root. The build
-uses Maturin through pip.
+To build from source with your own toolchain, you need a stable Rust toolchain, a native
+compiler and linker, and LLVM 23.1 development files at the patch version pinned in
+`rust/pytensor-llvm/llvm-version.txt`. Point `LLVM_SYS_231_PREFIX` at the LLVM prefix
+containing `bin/llvm-config` and install with pip, which builds through Maturin.
+On Windows, do this in a Visual Studio Developer PowerShell. The CI script
+`rust/pytensor-llvm/ci/build-llvm.sh` can build the pinned LLVM from source.
 
 ```bash
 export LLVM_SYS_231_PREFIX=/path/to/llvm
 python -m pip install -e ".[numba]" ./rust/pytensor-llvm
 ```
-
-On Windows, set the prefix in a Visual Studio Developer PowerShell with
-`$env:LLVM_SYS_231_PREFIX = 'C:\path\to\llvm'` and run the same pip command there.
-The CI script `rust/pytensor-llvm/ci/build-llvm.sh` can build the pinned LLVM from source
-with a C/C++ toolchain, CMake, and Ninja.
 
 ### Compile a function
 
@@ -67,14 +86,14 @@ LLVM keeps random state on the compiled program. To seed its draws, call
 
 ### Run the backend tests
 
-Run these commands from the repository root in the environment where you installed the
-extension.
+From the repository root:
 
 ```bash
-python -c "import pytensor_llvm, pytensor_llvm.ir, pytensor_llvm.runtime"
-python -m pip install pytest pytest-mock pytest-benchmark
-python -m pytest tests/link/llvm
+pixi run python -m pytest tests/link/llvm
 ```
+
+Without pixi, install `pytest`, `pytest-mock`, and `pytest-benchmark` and run
+`python -m pytest tests/link/llvm` in the environment that has the extension.
 
 ## Backend design
 
