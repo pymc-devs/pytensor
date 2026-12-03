@@ -1660,6 +1660,11 @@ class TestJoinAndSplit:
 
             assert (out == want).all()
 
+        x = vector(dtype=self.floatX)
+        fn = pytensor.function([x], roll(x, 2))
+        x_value = np.empty(0, dtype=self.floatX)
+        np.testing.assert_array_equal(fn(x_value), np.roll(x_value, 2))
+
     def test_stack_vector(self):
         a = self.shared(np.array([1, 2, 3], dtype=self.floatX))
         b = as_tensor_variable(np.array([7, 8, 9], dtype=self.floatX))
