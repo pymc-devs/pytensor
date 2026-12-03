@@ -215,6 +215,19 @@ def test_stack_unstack():
     xr_assert_allclose(res, expected_res)
 
 
+def test_stack_unstack_methods():
+    x = xtensor("x", dims=("a", "b"), shape=(2, 3))
+    stacked = x.stack(ab=("a", "b"))
+    unstacked = stacked.unstack(ab=dict(a=2, b=3))
+
+    x_test = xr_arange_like(x)
+    fn = xr_function([x], [stacked, unstacked])
+    actual_stacked, actual_unstacked = fn(x_test)
+    expected_stacked = x_test.stack(ab=("a", "b"))
+    xr_assert_allclose(actual_stacked, expected_stacked)
+    xr_assert_allclose(actual_unstacked, expected_stacked.unstack(dim="ab"))
+
+
 @pytest.mark.parametrize("dim", ("a", "b", "new"))
 def test_concat(dim):
     rng = np.random.default_rng(sum(map(ord, dim)))
