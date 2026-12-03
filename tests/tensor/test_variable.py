@@ -344,6 +344,15 @@ class TestTensorConstantSignature:
         y = constant(val_2)
         assert (x.signature() == y.signature()) == (val_1 is val_2)
 
+    def test_complex_nan_constant_signature(self):
+        value = complex(np.nan, 1)
+        signature = constant([value]).signature()
+        same_signature = constant([value]).signature()
+        assert signature == same_signature
+        assert hash(signature) == hash(same_signature)
+        assert signature != constant([complex(np.nan, 2)]).signature()
+        assert signature != constant([complex(1, np.nan)]).signature()
+
     def test_nan_nan(self):
         # Also test that nan !=0 and nan != nan.
         x = scalar()

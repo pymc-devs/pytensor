@@ -930,10 +930,14 @@ class TensorConstantSignature(tuple):
         # come last because they are the most expensive checks.
         if self.has_nan:
             other.no_nan  # Ensure has_nan is computed.
+            if not other.has_nan or self.sum != other.sum:
+                return False
+            if d0.dtype.kind == "c":
+                return np.array_equal(
+                    d0.real, d1.real, equal_nan=True
+                ) and np.array_equal(d0.imag, d1.imag, equal_nan=True)
             return (
-                other.has_nan
-                and self.sum == other.sum
-                and (self.no_nan.mask == other.no_nan.mask).all()
+                (self.no_nan.mask == other.no_nan.mask).all()
                 and
                 # Note that the second test below (==) may crash e.g. for
                 # a single scalar NaN value, so we do not run it when all

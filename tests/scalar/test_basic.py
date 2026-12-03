@@ -487,6 +487,16 @@ def test_constant():
     assert c.dtype == "float32"
 
 
+def test_complex_nan_constant_signature():
+    value = complex(np.nan, 1)
+    signature = constant(value).signature()
+    same_signature = constant(value).signature()
+    assert signature == same_signature
+    assert hash(signature) == hash(same_signature)
+    assert not (signature == constant(complex(np.nan, 2)).signature())
+    assert not (signature == constant(complex(1, np.nan)).signature())
+
+
 @pytensor.config.change_flags(cast_policy="numpy+floatX", floatX="float64")
 def test_weak_scalar_promotion():
     x = float32("x")
