@@ -30,12 +30,30 @@ static double now_ns(void) {
     return (double)t.tv_sec * 1e9 + (double)t.tv_nsec;
 }
 
-/* One call; outputs as given by the caller (provided or data == NULL). */
+/* Write the error of the last call of `s` to `err`: the site, the detail and the path,
+ * as "<exception> in <origin>: <message>: <detail> [recoverable] path step/iteration ...".
+ * Returns the site's kind. */
+static int describe_error(const PtFunctionApi *api, const PtSession *s, char *err,
+                          size_t errlen) {
+    const PtError *e = api->last_error(s);
+    const PtErrorSite *site = e->site;
+    int n = snprintf(err, errlen, "%s in %s: %s: %s%s path", site->exception.data,
+                     site->origin.data, site->message.data, e->detail.data,
+                     site->flags & PT_RECOVERABLE ? " [recoverable]" : "");
+    for (size_t k = 0; k < e->path_len && n >= 0 && (size_t)n < errlen; k++)
+        n += snprintf(err + n, errlen - (size_t)n, " %lld/%lld", (long long)e->path[k].step,
+                      (long long)e->path[k].iteration);
+    return site->kind;
+}
+
+/* One call; outputs as given by the caller (provided or data == NULL). Returns 0, or
+ * the kind of the error, which it writes to `err`. */
 EXPORT int pt_run_once(const PtFunctionApi *api, const PtFunction *fn, const PtArray *inputs,
                 PtArray *outputs, char *err, size_t errlen) {
     PtSession *s = api->session_new(fn);
     int rc = api->call(s, inputs, outputs);
-    if (rc != 0) snprintf(err, errlen, "%s", api->last_error(s));
+    if (rc != 0) rc = describe_error(api, s, err, errlen);
+    else if (api->last_error(s) != NULL) rc = -1;
     api->session_free(s);
     return rc;
 }
@@ -68,7 +86,7 @@ EXPORT double pt_bench(const PtFunctionApi *api, const PtFunction *fn, const PtA
     }
     /* first call with runtime-allocated outputs tells us the output shapes */
     if (api->call(s, inputs, outs) != 0) {
-        snprintf(err, errlen, "%s", api->last_error(s));
+        describe_error(api, s, err, errlen);
         goto done;
     }
     for (size_t k = 0; k < nout; k++) {
@@ -93,7 +111,7 @@ EXPORT double pt_bench(const PtFunctionApi *api, const PtFunction *fn, const PtA
         long n = warm ? iters : iters / 10 + 1;
         for (long i = 0; i < n; i++) {
             if (api->call(s, inputs, outs) != 0) {
-                snprintf(err, errlen, "%s", api->last_error(s));
+                describe_error(api, s, err, errlen);
                 goto done;
             }
             if (!provided) {

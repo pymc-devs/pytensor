@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from pytensor.link.llvm.codegen.call import LinkTable
-from pytensor.link.llvm.codegen.errors import ExceptionTable
+from pytensor.link.llvm.codegen.errors import (
+    ExceptionClasses,
+    error_kind,
+    site_text,
+)
 from pytensor.link.llvm.codegen.types import ir
 
 
@@ -45,6 +49,10 @@ class CodegenOptions:
     #: may a node nothing else runs be run by its numba implementation
     #: (dispatch/fallback.py)? Else that is an error.
     numba_fallback: bool = True
+    #: the exception classes, with their subclasses, after which the caller may reject
+    #: the point it evaluated and go on (`PT_RECOVERABLE`), such as PyMC's
+    #: `ParameterValueError` for a sampler. Linear algebra failures always are.
+    recoverable_exceptions: tuple[type[BaseException], ...] = ()
 
 
 @dataclass(eq=False)
@@ -65,9 +73,13 @@ class KernelModule:
     #: may its code run work on the runtime's thread pool (a parallel loop, a kernel
     #: that does)?
     uses_pool: bool = False
-    #: the exception classes of its error codes beyond the fixed kinds: one table for
+    #: the exception classes its error sites name that aren't builtins: one table for
     #: every module of a program (built in `program._build`)
-    exceptions: ExceptionTable = field(default_factory=ExceptionTable)
+    exceptions: ExceptionClasses = field(default_factory=ExceptionClasses)
+    #: its error sites by (exception class, message, origin) (`error_site`)
+    error_sites: dict[tuple[type[BaseException], str, str], ir.Value] = field(
+        default_factory=dict
+    )
     #: the modules of the steps compiled on their own that its code calls, built
     #: before it (`kernel.build_own_module`)
     own_modules: dict[Step, KernelModule] = field(default_factory=dict)
@@ -93,18 +105,45 @@ class KernelModule:
             self.int_tables[key] = table
         return table
 
+    def error_site(
+        self, b: ir.Builder, exc: type[BaseException], message: str, origin: str
+    ) -> ir.Value:
+        """A pointer to the module's error site for failing with `message` and the
+        exception `exc` in the node `origin` (errors.py), one per distinct site:
+
+            b.rt_fail(ctx, unit.error_site(b, ValueError, "shapes differ", "Add"))
+        """
+        key = (exc, message, origin)
+        site = self.error_sites.get(key)
+        if site is None:
+            from pytensor_llvm import runtime as rt
+
+            kind = error_kind(exc)
+            recoverable = kind == rt.ERR_LINALG or issubclass(
+                exc, self.options.recoverable_exceptions
+            )
+            site = b.error_site(
+                kind,
+                rt.PT_RECOVERABLE if recoverable else 0,
+                self.exceptions.name(exc),
+                site_text(message),
+                site_text(origin),
+            )
+            self.error_sites[key] = site
+        return site
+
     @classmethod
     def new(
         cls,
         name: str,
         planner: Planner,
         options: CodegenOptions | None = None,
-        exceptions: ExceptionTable | None = None,
+        exceptions: ExceptionClasses | None = None,
         stats: Stats | None = None,
     ) -> KernelModule:
-        """A new, empty module named `name`, whose inner graphs `planner` plans; its
-        error codes in `exceptions` (default: a table of its own), what its code
-        generation counts in `stats`."""
+        """A new, empty module named `name`, whose inner graphs `planner` plans; the
+        exception classes of its error sites in `exceptions` (default: a table of its
+        own), what its code generation counts in `stats`."""
         options = CodegenOptions() if options is None else options
         module = ir.Module(
             name, fastmath=options.fastmath, debug_info=options.debug_info
@@ -114,7 +153,7 @@ class KernelModule:
             options,
             planner,
             description=name,
-            exceptions=ExceptionTable() if exceptions is None else exceptions,
+            exceptions=ExceptionClasses() if exceptions is None else exceptions,
             stats=stats,
         )
 

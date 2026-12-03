@@ -297,7 +297,7 @@ def batch_loop(
                 None if whole is None else _BatchRow(cg, k, out, whole, index, what)
                 for k, (out, whole) in enumerate(zip(outputs, wholes, strict=True))
             ]
-            core.emit_call(cg, args, rows)
+            core.emit_call(cg, args, rows, iteration=i)
 
     cost, per_iteration = parallel if parallel is not None else (None, None)
     cg.for_range(size(b, batch), step, parallel_cost=cost, per_iteration=per_iteration)

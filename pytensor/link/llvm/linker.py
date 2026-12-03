@@ -61,6 +61,7 @@ class LLVMLinker(JITLinker):
         "parallel",
         "linalg_parallel",
         "debug_info",
+        "recoverable_exceptions",
     )
 
     #: the program compiled last, and its statistics (None before compiling)
@@ -78,6 +79,7 @@ class LLVMLinker(JITLinker):
         parallel=False,
         linalg_parallel=None,
         debug_info=False,
+        recoverable_exceptions=(),
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -92,6 +94,7 @@ class LLVMLinker(JITLinker):
             linalg_parallel = parallel
         self.linalg_parallel = linalg_parallel
         self.debug_info = debug_info
+        self.recoverable_exceptions = tuple(recoverable_exceptions)
         self.program = None
         self.stats = None
 
@@ -129,6 +132,25 @@ class LLVMLinker(JITLinker):
 
     def jit_compile(self, fn):
         return fn
+
+    def failing_node(self, exc, default):
+        """The node a failed call failed in, from the path its error carries
+        (`Program.path_nodes`), for `raise_with_op`. A failure inside a Scan or an
+        OpFromGraph names the inner node. A note on the exception says through which
+        nodes, and at which iterations, the error came, even when `raise_with_op` shows
+        nothing more."""
+        info = getattr(exc, "llvm_error", None)
+        if info is None or self.program is None:
+            return default
+        nodes = self.program.path_nodes(info.path)
+        if nodes is None:
+            return default
+        levels = [
+            str(node.op) + (f" at iteration {iteration}" if iteration >= 0 else "")
+            for node, (_, iteration) in zip(nodes, info.path, strict=True)
+        ]
+        exc.add_note("LLVM backend: the error happened in " + " > ".join(levels))
+        return nodes[-1]
 
     def ir(
         self, optimized=False, opt_level=None, remarks=False, locations=False

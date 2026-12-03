@@ -159,11 +159,11 @@ pub fn call_kernel<'py>(
                 drop(unsafe { OwnedBuf::from_raw(a.owner) });
             }
         }
-        let msg = ctx
-            .error
-            .take()
-            .map(|(_, m)| m)
-            .unwrap_or_else(|| format!("error {rc}"));
+        let msg = if ctx.error.is_set() {
+            ctx.error.describe()
+        } else {
+            format!("error {rc}")
+        };
         return Err(PyRuntimeError::new_err(msg));
     }
     let mut res = Vec::new();

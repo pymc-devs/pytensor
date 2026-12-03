@@ -33,7 +33,7 @@ from pytensor.tensor.linalg import (
 from pytensor.tensor.linalg.solvers.triangular import SolveTriangular
 
 
-pytest.importorskip("pytensor_llvm")
+pytensor_llvm = pytest.importorskip("pytensor_llvm")
 
 LLVM = get_mode("LLVM")
 NO_FALLBACK = LLVM.clone(link_kwargs={"numba_fallback": False})
@@ -223,16 +223,22 @@ class SmallError(ValueError):
 
 
 def test_assert_raises_its_exception_type():
-    # AssertionError is a fixed kind; SmallError one of the program's own classes (a
-    # ValueError, which must not be raised as such)
+    # AssertionError is a fixed kind; SmallError a ValueError the site names by its
+    # qualified name, recoverable as the function was compiled to treat it
     x = pt.vector("x")
     positive = Assert("x must be positive")(x, pt.all(x > 0))
     small = CheckAndRaise(SmallError, "x must be small")(x, pt.all(x < 10))
-    f = compare([x], [positive * 2, small * 2], [np.ones(3)])
-    with pytest.raises(AssertionError, match="x must be positive"):
+    mode = NO_FALLBACK.clone(link_kwargs={"recoverable_exceptions": (SmallError,)})
+    f = compare([x], [positive * 2, small * 2], [np.ones(3)], mode=mode)
+    with pytest.raises(AssertionError, match="x must be positive") as e:
         f(-np.ones(3))
-    with pytest.raises(SmallError, match="x must be small"):
+    assert not e.value.llvm_error.recoverable
+    with pytest.raises(SmallError, match="x must be small") as e:
         f(np.full(3, 20.0))
+    info = e.value.llvm_error
+    assert info.recoverable and info.kind == pytensor_llvm.runtime.ERR_VALUE
+    node = f.maker.linker.program.path_nodes(info.path)[-1]
+    assert isinstance(node.op, CheckAndRaise) and info.origin == str(node.op)
 
 
 def test_constants_keep_their_memory_order():
@@ -393,8 +399,13 @@ def test_linalg(dtype):
     f = pytensor.function([a], [solve(a, a[0]), det(a), *slogdet(a)], mode=NO_FALLBACK)
     x, d, sign, logdet = f(singular)
     assert np.isnan(x).all() and d == 0 and sign == 0 and logdet == -np.inf
-    with pytest.raises(Exception, match="singular matrix"):
-        pytensor.function([a], inv(a), mode=NO_FALLBACK)(singular)
+    # in a batch: recoverable, and the error says which matrix of the batch
+    batch = pt.tensor3("batch", dtype=dtype)
+    g = pytensor.function([batch], inv(batch), mode=NO_FALLBACK)
+    with pytest.raises(np.linalg.LinAlgError, match="singular matrix") as e:
+        g(np.stack([np.eye(2, dtype=dtype), singular]))
+    info = e.value.llvm_error
+    assert info.recoverable and info.path[-1][1] == 1
 
 
 def _layouts(v):
@@ -640,7 +651,9 @@ def test_fused_elemwise_indexed_increments():
     f = pytensor.function([x, y], outs(pt.as_tensor(const_idx)), mode=LLVM)
     assert "index out of bounds (write)" not in ir(f)
     f = pytensor.function([x, y], outs(pt.as_tensor(const_idx + 5)), mode=LLVM)
-    with pytest.raises(Exception, match=r"FusedElemwise\{.*\}: index out of bounds"):
+    with pytest.raises(
+        IndexError, match=r"(?s)index out of bounds.*happened in .*FusedElemwise\{"
+    ):
         f(rng.random(5), rng.random(10))
 
 

@@ -56,6 +56,29 @@ DTYPE_CODES = {
 }
 
 
+class PtStr(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_char_p), ("len", ctypes.c_size_t)]
+
+
+class PtErrorSite(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("exception", PtStr),
+        ("message", PtStr),
+        ("origin", PtStr),
+    ]
+
+
+class PtError(ctypes.Structure):
+    _fields_ = [
+        ("site", ctypes.POINTER(PtErrorSite)),
+        ("detail", PtStr),
+        ("path", ctypes.POINTER(ctypes.c_int64)),
+        ("path_len", ctypes.c_size_t),
+    ]
+
+
 class PtTypeInfo(ctypes.Structure):
     _fields_ = [
         ("dtype", ctypes.c_int32),
@@ -164,7 +187,7 @@ def _model():
 
 def test_api_table_and_introspection():
     a = api()
-    assert a.abi_version == pytensor_llvm.ABI_VERSION and a.api_version == 3
+    assert a.abi_version == pytensor_llvm.ABI_VERSION and a.api_version == 5
     f, _ = _model()
     fn = f.maker.linker.program.c_function()
     n_in = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p)(a.n_inputs)
@@ -228,13 +251,19 @@ def test_c_errors_are_reported(harness):
     out_np = np.empty(3)
     outs, _keep = as_ptarrays([out_np])
     err = ctypes.create_string_buffer(512)
-    assert harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512) != 0
-    assert b"mismatch" in err.value
-    # wrong provided output shape
+    rt = pytensor_llvm.runtime
+    # a failure of the computation: its site, and the step it failed in
+    rc = harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512)
+    assert rc == rt.ERR_VALUE
+    assert err.value.startswith(b"ValueError in Add: shape mismatch")
+    assert err.value.endswith(b"path 0/-1")
+    # wrong provided output shape: the arguments
     ins, _keep = as_ptarrays([np.zeros(3), np.zeros(3)])
     outs, _keep2 = as_ptarrays([np.empty(5)])
-    assert harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512) != 0
-    assert b"provided output" in err.value
+    rc = harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512)
+    assert rc == rt.ERR_ARGUMENT
+    assert err.value.startswith(b"ValueError in call: invalid arguments")
+    assert b"provided output" in err.value and err.value.endswith(b"path")
     ctypes.CFUNCTYPE(None, ctypes.c_void_p)(a.function_decref)(fn)
 
 
@@ -284,7 +313,8 @@ def test_c_boundary_checks(harness):
     ins, _k1 = as_ptarrays([xv])
     outs, _k2 = as_ptarrays([xv])
     rc, msg = run(ins, outs)
-    assert rc != 0 and b"overlaps the memory of input 0" in msg
+    assert rc == pytensor_llvm.runtime.ERR_ARGUMENT
+    assert b"overlaps the memory of input 0" in msg
     # misaligned data, negative length, NULL data, wrong ndim, wrong dtype
     raw = np.zeros(7 * 8 + 1, dtype=np.uint8)
     bad = [
@@ -303,7 +333,10 @@ def test_c_boundary_checks(harness):
         outs, _k = as_ptarrays([np.empty(6)])
         corrupt(ins[0])
         rc, msg = run(ins, outs)
-        assert rc != 0 and expected in msg, (expected, msg)
+        assert rc == pytensor_llvm.runtime.ERR_ARGUMENT and expected in msg, (
+            expected,
+            msg,
+        )
     # the same for outputs, provided or not
     for provided in (True, False):
         ins, _k = as_ptarrays([xv])
@@ -312,7 +345,8 @@ def test_c_boundary_checks(harness):
             outs[0].data = None
         outs[0].dtype = DTYPE_CODES["int64"]
         rc, msg = run(ins, outs)
-        assert rc != 0 and b"output 0: expected dtype float64" in msg, msg
+        assert rc == pytensor_llvm.runtime.ERR_ARGUMENT
+        assert b"output 0: expected dtype float64" in msg, msg
     # still works afterwards
     ins, _k1 = as_ptarrays([xv])
     out = np.empty(6)

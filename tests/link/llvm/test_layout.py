@@ -136,7 +136,7 @@ def test_non_contiguous_inputs(input_layout):
 
 
 def test_c_inputs_are_checked_by_the_c_api():
-    from tests.link.llvm.test_c_api import Api, PtArray, as_ptarrays
+    from tests.link.llvm.test_c_api import Api, PtArray, PtError, as_ptarrays
 
     x = pt.dvector("x")
     f = pytensor.function(
@@ -153,13 +153,14 @@ def test_c_inputs_are_checked_by_the_c_api():
         ctypes.POINTER(PtArray),
         ctypes.POINTER(PtArray),
     )(a.call)
-    err = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p)(a.last_error)
+    err = ctypes.CFUNCTYPE(ctypes.POINTER(PtError), ctypes.c_void_p)(a.last_error)
     st = new(fn)
     v = np.arange(10.0)
     out = np.empty(5)
     ins, _k1 = as_ptarrays([v[::2]])
     outs, _k2 = as_ptarrays([out])
-    assert call(st, ins, outs) != 0 and b"must be C-contiguous" in err(st)
+    assert call(st, ins, outs) != 0
+    assert b"must be C-contiguous" in err(st).contents.detail.data
     ins, _k1 = as_ptarrays([v[:5]])
     assert call(st, ins, outs) == 0
     np.testing.assert_allclose(out, np.exp(v[:5]))

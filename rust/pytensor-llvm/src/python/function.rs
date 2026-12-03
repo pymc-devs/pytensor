@@ -3,13 +3,17 @@
 use super::{descr, dtype_of, err};
 use crate::array::{OwnedArray, PtArrayRef};
 use crate::dtype::DType;
-use crate::function::{ArgType, CallError, Destination, Function as RFunction, Session};
-use crate::runtime::{ERR_ASSERTION, ERR_CUSTOM, ERR_INDEX, ERR_LINALG, ERR_VALUE};
+use crate::function::{ArgType, CallFailed, Destination, Function as RFunction, Session};
+use crate::runtime::error::{ErrorState, join};
+use crate::runtime::{
+    ERR_ARGUMENT, ERR_ASSERTION, ERR_INDEX, ERR_LINALG, ERR_VALUE, PT_RECOVERABLE,
+};
+use std::collections::HashMap;
 use numpy::npyffi::{NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, npy_intp};
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyList, PyTuple, PyType};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple, PyType};
 use std::sync::Arc;
 
 /// A numpy array of `array` (not copied: the numpy array holds its buffer).
@@ -52,8 +56,9 @@ fn wrap_output<'py>(py: Python<'py>, array: OwnedArray) -> PyResult<Bound<'py, P
 pub struct Function {
     f: Arc<RFunction>,
     keepalive: Vec<Py<PyAny>>,
-    /// the program's own exception classes: those of the codes from `ERR_CUSTOM` on
-    exceptions: Vec<Py<PyType>>,
+    /// the exception classes of the program's sites that aren't builtins, by their
+    /// qualified names (`PtErrorSite::exception`)
+    exceptions: HashMap<String, Py<PyType>>,
     /// the session of Python calls: one per function (one random state); concurrent
     /// calls from several threads take turns
     session: std::sync::Mutex<Option<Session>>,
@@ -66,8 +71,9 @@ impl Function {
     /// `outputs`: `(dtype, shape, provided)` per graph output (provided: written into
     /// memory the caller provides, else returned in a buffer). `keepalive` is kept as
     /// long as the function: what `address` and `config` belong to. `uses_pool`: may
-    /// the function run work on the runtime's thread pool? `exceptions`: the program's
-    /// own exception classes, those of the error codes from `ERR_CUSTOM` on.
+    /// the function run work on the runtime's thread pool? `exceptions`: the
+    /// exception classes of the program's sites that aren't builtins, by their
+    /// qualified names.
     #[new]
     fn new(
         address: usize,
@@ -76,7 +82,7 @@ impl Function {
         outputs: Vec<(Bound<'_, PyArrayDescr>, Vec<Option<u64>>, bool)>,
         keepalive: Vec<Py<PyAny>>,
         uses_pool: bool,
-        exceptions: Vec<Py<PyType>>,
+        exceptions: HashMap<String, Py<PyType>>,
     ) -> PyResult<Self> {
         let mut in_types = vec![];
         let mut contiguous = vec![];
@@ -180,7 +186,7 @@ impl Function {
                 headers.extend(arr.strides().iter().map(|&s| s as i64));
                 keep.push(a);
             }
-            let run = move |session: &mut Session| -> Result<Vec<OwnedArray>, CallError> {
+            let run = move |session: &mut Session| -> Result<Vec<OwnedArray>, CallFailed> {
                 let ins = parts.iter().enumerate().map(|(k, &(data, start, ndim))| {
                     let (shape, strides) = headers[start..start + 2 * ndim].split_at(ndim);
                     // SAFETY: the memory of a numpy array of the input's dtype
@@ -197,8 +203,8 @@ impl Function {
             };
             // without the GIL: other Python threads run meanwhile, and what the call
             // runs on other threads may need it (numba kernels in object mode)
-            py.detach(move || run(session))
-                .map_err(|e| self.call_error(py, e))
+            py.detach(|| run(&mut *session))
+                .map_err(|_| self.call_error(py, &session.ctx.error))
         })();
         drop(keep);
         drop(guard);
@@ -243,29 +249,59 @@ impl Function {
 }
 
 impl Function {
-    /// The exception of a failed call, for its error code (RuntimeError for a code
-    /// that is neither a fixed kind nor one of the program's).
-    fn call_error(&self, py: Python<'_>, e: CallError) -> PyErr {
-        let custom = usize::try_from(e.code - ERR_CUSTOM)
-            .ok()
-            .and_then(|k| self.exceptions.get(k));
-        match e.code {
-            ERR_VALUE => PyValueError::new_err(e.message),
-            ERR_INDEX => PyIndexError::new_err(e.message),
-            ERR_ASSERTION => PyAssertionError::new_err(e.message),
-            ERR_LINALG => match py
-                .import("numpy.linalg")
-                .and_then(|m| m.getattr("LinAlgError"))
-                .and_then(|c| Ok(c.cast_into::<PyType>()?))
-            {
-                Ok(class) => PyErr::from_type(class, e.message),
-                Err(err) => err,
-            },
-            _ => match custom {
-                Some(class) => PyErr::from_type(class.bind(py).clone(), e.message),
-                None => PyRuntimeError::new_err(e.message),
-            },
-        }
+    /// The exception of a failed call with the error `error`: of the site's class,
+    /// else of the builtin of its name, else the builtin of its kind. Its message is
+    /// the site's message and the detail. Its attribute `llvm_error` says where it
+    /// failed: `kind`, `recoverable`, `origin`, `message`, `detail`, and `path`, the
+    /// (step, iteration) of each level, outermost first.
+    fn call_error(&self, py: Python<'_>, error: &ErrorState) -> PyErr {
+        let Some(site) = error.site() else {
+            return PyRuntimeError::new_err("the call failed without an error");
+        };
+        let result = (|| -> PyResult<PyErr> {
+            let name = site.exception.as_str();
+            let mut class = self.exceptions.get(name).map(|c| c.bind(py).clone());
+            if class.is_none() && !name.contains('.') {
+                class = py
+                    .import("builtins")?
+                    .getattr(name)
+                    .ok()
+                    .and_then(|c| c.cast_into::<PyType>().ok())
+                    .filter(|c| {
+                        c.is_subclass_of::<pyo3::exceptions::PyException>()
+                            .unwrap_or(false)
+                    });
+            }
+            let class = match class {
+                Some(c) => c,
+                None => match site.kind {
+                    ERR_VALUE | ERR_ARGUMENT => py.get_type::<PyValueError>(),
+                    ERR_INDEX => py.get_type::<PyIndexError>(),
+                    ERR_ASSERTION => py.get_type::<PyAssertionError>(),
+                    ERR_LINALG => py
+                        .import("numpy.linalg")?
+                        .getattr("LinAlgError")?
+                        .cast_into::<PyType>()?,
+                    _ => py.get_type::<PyRuntimeError>(),
+                },
+            };
+            let e = PyErr::from_type(class, join(site.message.as_str(), &error.detail));
+            let info = PyDict::new(py);
+            info.set_item("kind", site.kind)?;
+            info.set_item("recoverable", site.flags & PT_RECOVERABLE != 0)?;
+            info.set_item("origin", site.origin.as_str())?;
+            info.set_item("message", site.message.as_str())?;
+            info.set_item("detail", &error.detail)?;
+            let path: Vec<(i64, i64)> = error.path.iter().map(|f| (f.step, f.iteration)).collect();
+            info.set_item("path", path)?;
+            let namespace = py
+                .import("types")?
+                .getattr("SimpleNamespace")?
+                .call((), Some(&info))?;
+            e.value(py).setattr("llvm_error", namespace)?;
+            Ok(e)
+        })();
+        result.unwrap_or_else(|e| e)
     }
 
     /// The session, waiting without the GIL if another thread has it.

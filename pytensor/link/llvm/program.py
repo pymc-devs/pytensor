@@ -28,7 +28,7 @@ import numpy as np
 
 from pytensor.graph.basic import Constant
 from pytensor.link.llvm.codegen.context import STACK_TEMPORARY_BYTES
-from pytensor.link.llvm.codegen.errors import ExceptionTable
+from pytensor.link.llvm.codegen.errors import ExceptionClasses
 from pytensor.link.llvm.codegen.graph import (
     PROFILE_CALLS,
     PROFILE_ITEMS,
@@ -51,9 +51,12 @@ from pytensor.scalar.basic import ScalarType
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from pytensor_llvm.ir import CompiledModule
     from pytensor_llvm.runtime import Function
 
+    from pytensor.graph.basic import Apply
     from pytensor.tensor.type import TensorType
 
 
@@ -90,6 +93,11 @@ class Options:
     #: Python code that emitted it, in a function named after its node (for remarks,
     #: perf, debuggers; also turned on by PYTENSOR_LLVM_DEBUG_INFO=1)
     debug_info: bool = False
+    #: the exception classes of `CheckAndRaise` nodes, with their subclasses, after
+    #: which the caller may reject the point it evaluated and go on: a sampler counts
+    #: a divergence. PyMC's logp sets `(ParameterValueError,)`. The error says so
+    #: (`PT_RECOVERABLE`, `llvm_error.recoverable`); linear algebra failures always do.
+    recoverable_exceptions: tuple[type[BaseException], ...] = ()
 
     @property
     def codegen(self) -> CodegenOptions:
@@ -101,6 +109,7 @@ class Options:
             debug_info=self.debug_info,
             linalg_parallel=self.linalg_parallel,
             numba_fallback=self.numba_fallback,
+            recoverable_exceptions=tuple(self.recoverable_exceptions),
         )
 
     def __post_init__(self):
@@ -311,6 +320,11 @@ class Program:
     uses_pool: bool
     #: the compiled function, callable from Python
     function: Function
+    #: the positions in `fgraph.inputs` / `fgraph.outputs` of the function's inputs
+    #: and outputs, in order: random generators (values without data) aren't
+    #: arguments of the function, from Python or C (set by `compile_program`)
+    input_positions: tuple[int, ...] = ()
+    output_positions: tuple[int, ...] = ()
     _dump: str
 
     def __init__(
@@ -351,7 +365,7 @@ class Program:
             ],
             [unit.compiled, unit.links.keepalive],
             uses_pool,
-            # The exception table is complete: everything is generated.
+            # The table of exception classes is complete: everything is generated.
             unit.exceptions.classes,
         )
         self.function.set_check_memory(check_memory)
@@ -377,6 +391,29 @@ class Program:
     @property
     def n_steps(self) -> int:
         return len(self.descriptions)
+
+    def path_nodes(self, path: Sequence[tuple[int, int]]) -> list[Apply] | None:
+        """The node of each level of the path of a failed call's error
+        (`llvm_error.path`: per level, the failing step and the iteration of its loop);
+        the last is the node it failed in. The first step is one of the program's, each
+        further one a step of the inner graph of the node before, a Scan's or an
+        OpFromGraph's, whose steps are its nodes in the order of `fgraph.toposort()`.
+        None if the path is empty or doesn't lead to a node:
+
+            nodes = program.path_nodes(exc.llvm_error.path)
+        """
+        nodes: list[Apply] = []
+        steps = [s.node for s in self.planned.steps]
+        for step, _ in path:
+            if nodes:
+                fgraph = getattr(nodes[-1].op, "fgraph", None)
+                if fgraph is None:
+                    return None
+                steps = fgraph.toposort()
+            if not 0 <= step < len(steps):
+                return None
+            nodes.append(steps[step])
+        return nodes or None
 
     def dump(self) -> str:
         """The program as text: tables of its values, with their types, memory and
@@ -695,6 +732,8 @@ def compile_program(fgraph, options: Options | None = None):
         for pos in ins
     ]
     prog = _build(planner, planned, contiguous)
+    prog.input_positions = tuple(ins)
+    prog.output_positions = tuple(outs)
     fn = prog.function
     # a scalar output comes back as the 0-d array it leaves in
     scalars = {pos for pos in outs if isinstance(fgraph.outputs[pos].type, ScalarType)}
@@ -712,6 +751,8 @@ def compile_program(fgraph, options: Options | None = None):
         if pos not in outs
     }
 
+    # TODO: Horrible little wrapper that needs to go.
+    # We need to do boxing and unboxing better
     def call(*args):
         res = fn(*[args[k] for k in ins])
         full = [None] * len(fgraph.outputs)
@@ -737,7 +778,7 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
     steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
     modes = _output_modes(steps, out_ids, types)
     t0 = time.perf_counter()
-    exceptions = ExceptionTable()
+    exceptions = ExceptionClasses()
     modules = {
         step: build_own_module(step, planner, opts.codegen, exceptions, stats)
         for step in steps

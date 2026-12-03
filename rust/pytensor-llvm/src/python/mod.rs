@@ -41,14 +41,16 @@ pub(crate) fn descr<'py>(py: Python<'py>, dt: DType) -> Bound<'py, PyArrayDescr>
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use crate::runtime::{
-        ERR_ASSERTION, ERR_CUSTOM, ERR_INDEX, ERR_LINALG, ERR_RUNTIME, ERR_VALUE,
+        ERR_ARGUMENT, ERR_ASSERTION, ERR_INDEX, ERR_LINALG, ERR_RUNTIME, ERR_VALUE,
+        PT_RECOVERABLE,
     };
     m.add("ERR_RUNTIME", ERR_RUNTIME)?;
     m.add("ERR_VALUE", ERR_VALUE)?;
     m.add("ERR_INDEX", ERR_INDEX)?;
     m.add("ERR_LINALG", ERR_LINALG)?;
     m.add("ERR_ASSERTION", ERR_ASSERTION)?;
-    m.add("ERR_CUSTOM", ERR_CUSTOM)?;
+    m.add("ERR_ARGUMENT", ERR_ARGUMENT)?;
+    m.add("PT_RECOVERABLE", PT_RECOVERABLE)?;
     let offsets = pyo3::types::PyDict::new(m.py());
     for (name, offset) in crate::runtime::PtRuntime::offsets() {
         offsets.set_item(name, offset)?;

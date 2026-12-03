@@ -594,8 +594,13 @@ of interval in the planner.
 
 ## 5. Errors
 
-On failure a function returns nonzero after setting the message
-(`ptl_rt_set_error(ctx, code, msg)`). It does not clean up its scratch: the mark of the
+On failure a function returns nonzero after reporting the error site it failed at
+(`ptl_rt_fail(ctx, site, detail, len)`): a constant of its module that names the kind of
+error, the exception class, the message and the node (`codegen/errors.py`). As the error
+passes up, each graph records its failing step in the error's path
+(`ptl_rt_error_frame`), and a Scan or Blockwise loop the iteration
+(`ptl_rt_error_iteration`). Python raises the site's class, and `raise_with_op` names the
+node the path leads to (`Program.path_nodes`). It does not clean up its scratch: the mark of the
 program's call releases it. The caller frees what the output slots of the steps run so
 far hold (they may hold buffers; `ReleaseTable`), so a function fills a slot's owner and
 flags as soon as it allocates (`rt_alloc_result` does).
@@ -904,7 +909,15 @@ iteration whose until flag is set and returns the flag as its last output.
 `program.c_function()` returns a new `PtFunction*` reference and
 `pytensor_llvm.runtime.c_api_table()` (also `program.c_api_table()`) the matching
 `PtFunctionApi`; the header is `pytensor_llvm.c_header()` (a `PtSession` per caller, provided or runtime-allocated
-outputs, `last_error`, no GIL; `seed(session, n)` since API version 2). The handle holds the function and the objects that own
+outputs, `last_error`, no GIL; `seed(session, n)` since API version 2). Since API
+version 5 a failed `call` returns 1, and `last_error` the error: its site (the kind of
+failure, `PT_ERR_*`, with `PT_ERR_ARGUMENT` for arguments that don't match the function;
+whether it is `PT_RECOVERABLE`; the exception class, message and node), a detail known
+only at run time, and the path of failing steps. A sampler rejects the point after a
+recoverable error and stops after the others.
+The arguments are the function's in `program.input_positions` /
+`program.output_positions` (positions in the graph's inputs and outputs: random
+generators aren't arguments). The handle holds the function and the objects that own
 its machine code, so it outlives the Python function. Memory provided for an output is
 written directly by the producing step when the output has a static shape, the step
 writes provided memory and the caller's strides are C-contiguous; otherwise the result

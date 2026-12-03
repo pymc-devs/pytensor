@@ -14,8 +14,12 @@
  *
  *     PtSession *s = api->session_new(fn);          // one per caller (e.g. per chain)
  *     for (...) {
- *         if (api->call(s, inputs, outputs) != 0)
- *             fprintf(stderr, "%s\n", api->last_error(s));
+ *         if (api->call(s, inputs, outputs) != 0) {
+ *             const PtError *e = api->last_error(s);
+ *             if (!(e->site->flags & PT_RECOVERABLE))
+ *                 fprintf(stderr, "%s in %s: %s\n", e->site->message.data,
+ *                         e->site->origin.data, e->detail.data);
+ *         }
  *     }
  *     api->session_free(s);
  *     api->function_decref(fn);
@@ -36,7 +40,7 @@ extern "C" {
 #endif
 
 #define PT_ABI_VERSION 1
-#define PT_API_VERSION 3
+#define PT_API_VERSION 5
 
 /* dtype codes */
 enum {
@@ -69,6 +73,68 @@ typedef struct {
     int32_t flags; /* 0 when passed; PT_OWNED: the caller holds a reference to owner */
 } PtArray;
 
+/*
+ * A string the API hands out. It is valid UTF-8 without NUL inside, and NUL-terminated:
+ * C callers use `data` as a C string, others the length. `data` is never NULL; a string
+ * with nothing to say is empty.
+ */
+typedef struct {
+    const char *data; /* data[len] == 0 */
+    size_t len;       /* in bytes, without the terminator */
+} PtStr;
+
+/*
+ * The kinds of error (PtErrorSite.kind). The exception a Python call raises is the
+ * site's class (PtErrorSite.exception) when Python knows it, else the kind's.
+ */
+#define PT_ERR_RUNTIME 1   /* an internal error: a bug, out of memory (RuntimeError) */
+#define PT_ERR_VALUE 2     /* invalid values in the computation (ValueError) */
+#define PT_ERR_INDEX 3     /* an index out of bounds (IndexError) */
+#define PT_ERR_LINALG 4    /* a singular matrix, no convergence (LinAlgError) */
+#define PT_ERR_ASSERTION 5 /* a failed assertion, e.g. CheckAndRaise (AssertionError) */
+#define PT_ERR_ARGUMENT 6  /* the arguments of `call` don't match the function: dtypes,
+                              ranks, static shapes, overlapping outputs (ValueError) */
+
+/* PtErrorSite.flags: the caller may reject the point it evaluated and go on, as a
+ * sampler counts a divergence. The session stays usable after any error; this says
+ * whether retrying makes sense. Linear algebra failures are recoverable, and the
+ * exceptions of CheckAndRaise nodes the function was compiled to treat so (the
+ * `recoverable_exceptions` option, e.g. PyMC's ParameterValueError). */
+#define PT_RECOVERABLE 1
+
+/* A place that can fail, with everything known about it before running. Sites are
+ * constants of the function's code: they live as long as the PtFunction. */
+typedef struct {
+    int32_t kind;    /* PT_ERR_VALUE, ... */
+    uint32_t flags;  /* PT_RECOVERABLE */
+    PtStr exception; /* the qualified name of the exception class, e.g.
+                        "pymc.logprob.utils.ParameterValueError", or the builtin's,
+                        e.g. "ValueError" */
+    PtStr message;   /* e.g. "Assertion failed", "shape mismatch on axis 0" */
+    PtStr origin;    /* the node, e.g. "Cholesky{lower=True}"; "call" for the
+                        arguments of `call` */
+} PtErrorSite;
+
+/* A level of the path to a failure. The first level is a step of the function; each
+ * further one a step of the inner graph of the node before, a Scan's body or an
+ * OpFromGraph's graph. */
+typedef struct {
+    int64_t step;      /* the failing step of this level */
+    int64_t iteration; /* the iteration of that step's loop that failed: a Scan's
+                          iteration, a Blockwise's batch index; -1 if none */
+} PtErrorFrame;
+
+/* The error of a failed call (`last_error`). It lives until the next call in the
+ * session. */
+typedef struct {
+    const PtErrorSite *site;
+    PtStr detail;              /* text known only at run time, e.g. why a matrix
+                                  decomposition failed; empty if there is none */
+    const PtErrorFrame *path;  /* the frame of each level, outermost first */
+    size_t path_len;           /* 0: the error is outside the function's steps, e.g.
+                                  in the arguments of `call` */
+} PtError;
+
 /* PtArray.flags. The C API only sets PT_OWNED; the others are for kernels. */
 #define PT_WANT_SCRATCH 1 /* in: the caller asks for scratch memory for an output */
 #define PT_OWNED 2        /* out: the caller holds one reference to owner */
@@ -99,7 +165,9 @@ typedef struct {
     void (*session_free)(PtSession *s);
 
     /*
-     * Run the function. Returns 0 on success; on failure see last_error(s).
+     * Run the function. Returns 0 on success, otherwise 1; what failed is
+     * last_error(s) (api_version >= 5; before, a PT_ERR_* code). Argument checks below
+     * fail at sites of kind PT_ERR_ARGUMENT.
      *
      * inputs[i]: data, shape and strides of input i, with the ndim and dtype that
      *   input_type reports. Checked: ndim, dtype, static shapes, non-negative lengths,
@@ -122,8 +190,9 @@ typedef struct {
      */
     int32_t (*call)(PtSession *s, const PtArray *inputs, PtArray *outputs);
 
-    /* Message of the last failed call in this session (valid until the next call). */
-    const char *(*last_error)(const PtSession *s);
+    /* The error of the last call in this session if it failed, else NULL (valid
+     * until the next call). Before api_version 5, a message string. */
+    const PtError *(*last_error)(const PtSession *s);
 
     void (*buffer_decref)(PtBuffer *buf);
 

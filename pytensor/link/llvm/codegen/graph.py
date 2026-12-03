@@ -70,11 +70,19 @@ class GraphFunction:
     produced_by: dict[ValueId, Output] = field(default_factory=dict)
     #: where each array constant is in the link table (value id -> entry)
     entries: dict[ValueId, int] = field(default_factory=dict)
+    #: does a failure record the failing step in the error's path? Only for graphs the
+    #: user built, whose steps are their nodes in the order of `fgraph.toposort()`: the
+    #: program, a Scan's body, an OpFromGraph's graph. A failure in the others, such as
+    #: a Blockwise's core, is one of the node running them.
+    error_frames: bool = True
     _calls: int = 0
 
     @classmethod
-    def bind(cls, cg: Codegen, planned: PlannedGraph, name: str) -> GraphFunction:
-        """Prepare the graph `planned` to be run from the function `cg` is building.
+    def bind(
+        cls, cg: Codegen, planned: PlannedGraph, name: str, error_frames: bool = True
+    ) -> GraphFunction:
+        """Prepare the graph `planned` to be run from the function `cg` is building;
+        `error_frames` as the field says.
 
         This emits code for the graph's constants at the current point, so call it
         before a loop that runs the graph, not inside the loop."""
@@ -87,7 +95,7 @@ class GraphFunction:
                 step.outputs, step.signature.outputs, strict=True
             )
         }
-        return cls(planned, name, constants, produced_by, entries)
+        return cls(planned, name, constants, produced_by, entries, error_frames)
 
     @property
     def nodes(self) -> list[Apply | None]:
@@ -100,6 +108,7 @@ class GraphFunction:
         inputs: Sequence[Array | ir.Value | None],
         outputs: Sequence[EmitterOutput | OutputDestination | None],
         profile: int | None = None,
+        iteration: ir.Value | None = None,
     ) -> None:
         """Emit the code that runs the graph, into the function `cg` is building.
 
@@ -137,7 +146,14 @@ class GraphFunction:
         here (`Codegen.frame`). Where in the frames each buffer is, the plan says
         (`PlannedGraph.memory`).
 
-        `profile`: the link table entry of the profile counters, if profiling."""
+        `profile`: the link table entry of the profile counters, if profiling.
+
+        `iteration`: the iteration (i64) of the loop that runs the graph, if one does,
+        such as a Scan's: the frame of the node running the loop takes it when a step
+        fails. A loop of a Blockwise over its core passes the batch index:
+
+            core.emit_call(cg, args, rows, iteration=batch_index)
+        """
         planned = self.planned
         b = cg.b
         destinations = [
@@ -207,6 +223,8 @@ class GraphFunction:
             memory=memory,
             release_after=release_after,
             profile=profile,
+            error_frames=self.error_frames,
+            iteration=iteration,
         )
 
         for k, (value_id, out) in enumerate(
@@ -446,6 +464,8 @@ def _emit_steps(
     memory: Mapping[ValueId, ir.Value] | None = None,
     release_after: Mapping[int, Sequence[ValueId]] | None = None,
     profile: int | None = None,
+    error_frames: bool = True,
+    iteration: ir.Value | None = None,
 ) -> None:
     """Emit the steps `steps` (`planner.Step`, in order) into the function
     being built in `cg`: each node's function is called (and inlined), or its kernel.
@@ -461,7 +481,9 @@ def _emit_steps(
     * `release_after`: {step: value ids}: the values whose memory the steps allocate,
       to free right after that step, because no later step reads them;
     * `profile`: the link entry of the profile cells (`PROFILE_*`): while profiling is
-      on, each step's wall time is added to its cell.
+      on, each step's wall time is added to its cell;
+    * `error_frames`, `iteration`: what a failing step records in the error's path
+      (`GraphFunction.error_frames`, `GraphFunction.emit_call`).
 
     The memory steps allocate into slots of our own that isn't freed after a step is
     freed when the enclosing `scratch_scope` ends, or here if a step fails
@@ -584,7 +606,12 @@ def _emit_steps(
                     b.sub(b.rt_clock_ns(), b.load(ir.i64, start)),
                 )
         with b.if_(b.ne(rc, 0)):
-            b.rt_error_context(ctx, " ".join(step.description.split())[:200])
+            if error_frames:
+                b.rt_error_frame(ctx, n)
+            if iteration is not None or not error_frames:
+                b.rt_error_iteration(
+                    ctx, b.i64(-1) if iteration is None else iteration, not error_frames
+                )
             releases.release_all()
             b.ret(rc)
 

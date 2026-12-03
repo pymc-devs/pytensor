@@ -51,7 +51,10 @@ use crate::abi::{OutputMode, PtArray};
 use crate::array::{OutSlot, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
 use crate::layout::Layout;
-use crate::runtime::{ERR_LINALG, ERR_RUNTIME, ERR_VALUE, PtCtx};
+use crate::runtime::PtCtx;
+use crate::runtime::error::{
+    PtErrorSite, SITE_INTERNAL, SITE_KERNEL_LINALG, SITE_KERNEL_VALUE, SITE_NUMBA,
+};
 use faer::{MatMut, MatRef};
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -84,12 +87,13 @@ macro_rules! element {
 }
 element!(f64 => Float64, f32 => Float32, i64 => Int64, i32 => Int32, i16 => Int16, i8 => Int8, u8 => Uint8, u16 => Uint16, u32 => Uint32, u64 => Uint64);
 
-/// A failed kernel call: the error code (`ERR_VALUE` etc.: the exception Python
-/// raises) and the message. From a `String` or `&str`: invalid arguments (`ERR_VALUE`),
-/// so that `?` and `.into()` work on the errors of the array views.
+/// A failed kernel call: the site, whose kind decides the exception Python raises, and
+/// the message, which becomes the error's detail. From a `String` or `&str`: invalid
+/// arguments (`ERR_VALUE`), so that `?` and `.into()` work on the errors of the array
+/// views.
 #[derive(Debug)]
 pub struct KernelError {
-    pub code: i32,
+    pub site: &'static PtErrorSite,
     pub message: String,
 }
 
@@ -97,7 +101,7 @@ impl KernelError {
     /// A linear algebra failure (LinAlgError): a singular matrix, no convergence.
     pub fn linalg(message: impl Into<String>) -> Self {
         KernelError {
-            code: ERR_LINALG,
+            site: &SITE_KERNEL_LINALG,
             message: message.into(),
         }
     }
@@ -105,7 +109,7 @@ impl KernelError {
     /// An internal error (RuntimeError): a bug, or a broken contract.
     pub fn runtime(message: impl Into<String>) -> Self {
         KernelError {
-            code: ERR_RUNTIME,
+            site: &SITE_INTERNAL,
             message: message.into(),
         }
     }
@@ -114,7 +118,7 @@ impl KernelError {
 impl From<String> for KernelError {
     fn from(message: String) -> Self {
         KernelError {
-            code: ERR_VALUE,
+            site: &SITE_KERNEL_VALUE,
             message,
         }
     }
@@ -224,7 +228,7 @@ pub unsafe extern "C" fn entry<K: Kernel>(
         });
     match result {
         Ok(()) => 0,
-        Err(e) => ctx.fail(e.code, &e.message),
+        Err(e) => ctx.fail(e.site, &e.message),
     }
 }
 
@@ -259,10 +263,7 @@ pub unsafe extern "C" fn numba_entry(
     if rc == 1 {
         0
     } else {
-        ctx.fail(
-            ERR_RUNTIME,
-            "the numba implementation raised an exception (printed above as unraisable)",
-        )
+        ctx.fail(&SITE_NUMBA, "")
     }
 }
 
@@ -1105,7 +1106,7 @@ mod tests {
             };
             match code {
                 0 => Ok(args[1]),
-                _ => Err(self.ctx.error.take().unwrap().1),
+                _ => Err(self.ctx.error.describe()),
             }
         }
     }

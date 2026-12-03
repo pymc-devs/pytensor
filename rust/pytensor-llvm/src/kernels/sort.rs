@@ -149,7 +149,8 @@ mod tests {
                 &Config::new(&kernel, 0) as *const Config as *const u8,
             )
         };
-        assert_eq!(code, crate::runtime::ERR_VALUE);
-        assert!(ctx.error.take().unwrap().1.contains("expected [2, 3]"));
+        assert_eq!(code, 1);
+        assert_eq!(ctx.error.site().unwrap().kind, crate::runtime::ERR_VALUE);
+        assert!(ctx.error.detail.contains("expected [2, 3]"));
     }
 }

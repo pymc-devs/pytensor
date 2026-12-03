@@ -591,7 +591,7 @@ def emit_scan(
                 cond = Captured(cg, cond_type)
                 results[-1] = cond
 
-            body.emit_call(cg, args, results)
+            body.emit_call(cg, args, results, iteration=i)
 
             if cond_type is not None:
                 value = cond.scalar()

@@ -1897,27 +1897,86 @@ impl Cx<'_> {
         Ok(r)
     }
 
-    fn rt_fail(&self, ctx: Value, message: &str, code: i32) -> PyResult<()> {
+    /// Declare (once) a runtime function of the error path: `cold`, so that the
+    /// blocks calling it are laid out away from the hot code and don't count for
+    /// inlining and unrolling, and `noinline`.
+    fn declare_cold(&self, name: &str, params: &[Ty]) -> (LLVMValueRef, LLVMTypeRef) {
+        let (f, fnty) = self.declare(name, params, &Ty::Void, false);
+        for a in ["cold", "noinline", "nounwind"] {
+            add_fn_attr(self.m, f, a);
+        }
+        (f, fnty)
+    }
+
+    fn error_site(
+        &self,
+        kind: i32,
+        flags: u32,
+        exception: &str,
+        message: &str,
+        origin: &str,
+    ) -> PyResult<Value> {
         self.open()?;
-        if ctx.ty != Ty::Ptr {
-            return err("ctx must be a ptr");
+        let m = self.m;
+        let i32t = self.lt(&Ty::Int(32));
+        let i64t = self.lt(&Ty::Int(64));
+        let mut fields = vec![
+            // SAFETY: integer constants of this module's context.
+            unsafe { c::LLVMConstInt(i32t, kind as u64, 0) },
+            // SAFETY: as above.
+            unsafe { c::LLVMConstInt(i32t, flags as u64, 0) },
+        ];
+        for text in [exception, message, origin] {
+            if text.contains('\0') {
+                return err("the strings of an error site can't contain NUL");
+            }
+            // SAFETY: a private constant global of this module holding the string and
+            // its terminator.
+            let g = unsafe {
+                let init = c::LLVMConstStringInContext2(
+                    m.ctx,
+                    text.as_ptr() as *const _,
+                    text.len(),
+                    0,
+                );
+                let g = c::LLVMAddGlobal(m.module, c::LLVMTypeOf(init), c"site_str".as_ptr());
+                c::LLVMSetInitializer(g, init);
+                c::LLVMSetGlobalConstant(g, 1);
+                c::LLVMSetLinkage(g, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+                c::LLVMSetUnnamedAddress(g, llvm_sys::LLVMUnnamedAddr::LLVMGlobalUnnamedAddr);
+                g
+            };
+            fields.push(g);
+            // SAFETY: an integer constant of this module's context.
+            fields.push(unsafe { c::LLVMConstInt(i64t, text.len() as u64, 0) });
         }
-        if code <= 0 {
-            return err("an error code must be positive");
+        // SAFETY: a private constant global with the layout of `PtErrorSite`: two i32,
+        // then three (pointer, length) pairs.
+        let g = unsafe {
+            let init = c::LLVMConstStructInContext(m.ctx, fields.as_mut_ptr(), fields.len() as u32, 0);
+            let g = c::LLVMAddGlobal(m.module, c::LLVMTypeOf(init), c"error_site".as_ptr());
+            c::LLVMSetInitializer(g, init);
+            c::LLVMSetGlobalConstant(g, 1);
+            c::LLVMSetLinkage(g, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+            g
+        };
+        Ok(self.konst(g, Ty::Ptr))
+    }
+
+    fn rt_fail(&self, ctx: Value, site: Value) -> PyResult<()> {
+        self.open()?;
+        if ctx.ty != Ty::Ptr || site.ty != Ty::Ptr {
+            return err("rt_fail(ctx: ptr, site: ptr)");
         }
-        let msg = self.cstr(message)?;
-        // SAFETY: an integer constant of this module's context.
-        let code = self.mk(
-            unsafe { c::LLVMConstInt(self.lt(&Ty::Int(32)), code as u64, 0) },
-            Ty::Int(32),
-        );
-        let (f, fnty) = self.declare(
-            "ptl_rt_set_error",
-            &[Ty::Ptr, Ty::Int(32), Ty::Ptr],
-            &Ty::Void,
-            false,
-        );
-        let mut raw = [self.v(&ctx)?, self.v(&code)?, self.v(&msg)?];
+        let (f, fnty) = self.declare_cold("ptl_rt_fail", &[Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Int(64)]);
+        // SAFETY: constants of this module's context.
+        let (null, zero) = unsafe {
+            (
+                c::LLVMConstNull(self.lt(&Ty::Ptr)),
+                c::LLVMConstInt(self.lt(&Ty::Int(64)), 0, 0),
+            )
+        };
+        let mut raw = [self.v(&ctx)?, self.v(&site)?, null, zero];
         self.call_raw(fnty, f, &mut raw, &Ty::Void);
         Ok(())
     }
@@ -2114,19 +2173,30 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn rt_error_context(&self, ctx: Value, context: &str) -> PyResult<()> {
+    fn rt_error_frame(&self, ctx: Value, step: i64) -> PyResult<()> {
         self.open()?;
         if ctx.ty != Ty::Ptr {
             return err("ctx must be a ptr");
         }
-        let msg = self.cstr(context)?;
-        let (f, fnty) = self.declare(
-            "ptl_rt_error_context",
-            &[Ty::Ptr, Ty::Ptr],
-            &Ty::Void,
-            false,
-        );
-        let mut raw = [self.v(&ctx)?, self.v(&msg)?];
+        let (f, fnty) = self.declare_cold("ptl_rt_error_frame", &[Ty::Ptr, Ty::Int(64)]);
+        // SAFETY: an integer constant of this module's context.
+        let step = unsafe { c::LLVMConstInt(self.lt(&Ty::Int(64)), step as u64, 1) };
+        let mut raw = [self.v(&ctx)?, step];
+        self.call_raw(fnty, f, &mut raw, &Ty::Void);
+        Ok(())
+    }
+
+    fn rt_error_iteration(&self, ctx: Value, iteration: Operand, drop_frames: bool) -> PyResult<()> {
+        self.open()?;
+        let iteration = self.i64_of("rt_error_iteration iteration", iteration)?;
+        if ctx.ty != Ty::Ptr {
+            return err("ctx must be a ptr");
+        }
+        let (f, fnty) =
+            self.declare_cold("ptl_rt_error_iteration", &[Ty::Ptr, Ty::Int(64), Ty::Int(32)]);
+        // SAFETY: an integer constant of this module's context.
+        let drop_frames = unsafe { c::LLVMConstInt(self.lt(&Ty::Int(32)), drop_frames as u64, 0) };
+        let mut raw = [self.v(&ctx)?, self.v(&iteration)?, drop_frames];
         self.call_raw(fnty, f, &mut raw, &Ty::Void);
         Ok(())
     }
@@ -2630,12 +2700,33 @@ impl Builder {
 
     // ------------------------------------------------------------ runtime
 
-    /// Report an error on `ctx` (the function should then return nonzero): `message`,
-    /// with the error code `code` (`ERR_RUNTIME` etc., or a code `codegen/errors.py`
-    /// added), which decides the exception the call raises.
-    #[pyo3(signature = (ctx, message, code = crate::runtime::ERR_RUNTIME))]
-    fn rt_fail(&self, py: Python<'_>, ctx: Value, message: &str, code: i32) -> PyResult<()> {
-        self.with(py, |cx| cx.rt_fail(ctx, message, code))
+    /// A pointer to a constant `PtErrorSite` of the module (`runtime/error.rs`): a
+    /// place that can fail, of the error kind `kind` (`ERR_VALUE` etc.) with `flags`
+    /// (`PT_RECOVERABLE`), the qualified name of its exception class, its message, and
+    /// the node it belongs to. The strings must not contain NUL. Make one per site and
+    /// module, and fail at it with `rt_fail`:
+    ///
+    /// ```python
+    /// site = b.error_site(ERR_VALUE, 0, "ValueError", "shapes don't match", "Add")
+    /// ```
+    #[pyo3(signature = (kind, flags, exception, message, origin))]
+    fn error_site(
+        &self,
+        py: Python<'_>,
+        kind: i32,
+        flags: u32,
+        exception: &str,
+        message: &str,
+        origin: &str,
+    ) -> PyResult<Value> {
+        self.with(py, |cx| cx.error_site(kind, flags, exception, message, origin))
+    }
+
+    /// Report a failure at the error site `site` on `ctx`; the function should then
+    /// return nonzero. The call is cold: the code around it is laid out for not
+    /// failing.
+    fn rt_fail(&self, py: Python<'_>, ctx: Value, site: Value) -> PyResult<()> {
+        self.with(py, |cx| cx.rt_fail(ctx, site))
     }
 
     /// A new buffer of `nbytes` (i64), 64-byte aligned. Writes the owning reference to
@@ -2707,9 +2798,25 @@ impl Builder {
         self.with(py, |cx| cx.rt_decref(ctx, buffer))
     }
 
-    /// Prefix the error reported on `ctx` with `context` ("context: message").
-    fn rt_error_context(&self, py: Python<'_>, ctx: Value, context: &str) -> PyResult<()> {
-        self.with(py, |cx| cx.rt_error_context(ctx, context))
+    /// The error reported on `ctx` passes up through a level of the program, which
+    /// failed at its step `step`: record it in the error's path.
+    fn rt_error_frame(&self, py: Python<'_>, ctx: Value, step: i64) -> PyResult<()> {
+        self.with(py, |cx| cx.rt_error_frame(ctx, step))
+    }
+
+    /// The error reported on `ctx` passes out of iteration `iteration` (i64) of a
+    /// loop; the next frame takes it. With `drop_frames`, the frames recorded so far
+    /// are dropped: they are steps of a graph that isn't one of the user's, such as a
+    /// Blockwise's core.
+    #[pyo3(signature = (ctx, iteration, drop_frames = false))]
+    fn rt_error_iteration(
+        &self,
+        py: Python<'_>,
+        ctx: Value,
+        iteration: Operand,
+        drop_frames: bool,
+    ) -> PyResult<()> {
+        self.with(py, |cx| cx.rt_error_iteration(ctx, iteration, drop_frames))
     }
 
     /// Nanoseconds on a monotonic clock (i64), for profiling.

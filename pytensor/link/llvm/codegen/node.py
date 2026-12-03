@@ -121,7 +121,14 @@ def node_function(
             unit, name, signature, exported, _debug_name(unit, node) or name
         )
         params = function.params
-        cg = Codegen(function.builder(), params[0], params[1], unit, name=name)
+        cg = Codegen(
+            function.builder(),
+            params[0],
+            params[1],
+            unit,
+            name=name,
+            origin=str(node.op),
+        )
         _call_own_module(cg, module, signature, params[2:])
         return NodeFunction(function, signature, unit.links)
 
@@ -141,6 +148,7 @@ def node_function(
         parallel=parallel,
         exported=exported,
         debug_name=_debug_name(unit, node),
+        origin=str(node.op),
     )
 
 
@@ -155,17 +163,18 @@ def function_of(
     exported: bool = False,
     inline: bool = True,
     debug_name: str | None = None,
+    origin: str = "",
 ) -> NodeFunction:
     """Build an LLVM function with `signature` in `unit` (a node's, or a whole graph's:
     graph.build_graph_function), for inputs of `input_types`, whose code `body(cg,
     inputs, destinations)` generates, given the inputs as emitters get them and where
     each output goes. The arguments are as for `node_function`; `inline`: always
-    inlined (unless exported)."""
+    inlined unless exported; `origin`: the node its error sites name."""
     function = _declare(unit, name, signature, exported, debug_name or name, inline)
     b = function.builder()
     params = iter(function.params)
     ctx, config = next(params), next(params)
-    cg = Codegen(b, ctx, config, unit, name=name, parallel=parallel)
+    cg = Codegen(b, ctx, config, unit, name=name, parallel=parallel, origin=origin)
     folded, writable = signature.folded_values, signature.writable
     scopes = _AliasScopes(b, name, input_types, signature, folded, writable)
     inputs = _inputs(cg, input_types, signature, folded, writable, params, scopes)

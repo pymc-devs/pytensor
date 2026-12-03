@@ -79,6 +79,8 @@ class Codegen:
     unit: KernelModule
     #: the name of the function being built (nested functions are named after it)
     name: str = ""
+    #: the node whose code is generated, for its error sites (`fail`)
+    origin: str = ""
     #: bytes of stack temporaries so far (`temp_memory`)
     stack_bytes: int = 0
     #: may loops run in parallel? None: as the options say. Off inside a parallel
@@ -111,10 +113,13 @@ class Codegen:
         return self.unit.module
 
     def fail(self, message: str | None, exc: type[BaseException] = ValueError) -> None:
-        """Report `message`, for the call to raise `exc` with (unless a called kernel
-        already reported an error: `message` None), and return 1."""
+        """Fail at the error site of `message` and `exc` in this node, and return 1.
+        `message` None: a called kernel already reported its error. For example, after
+        a call of a kernel, `cg.fail(None)` passes its error on, and
+        `cg.fail("Assertion failed", AssertionError)` fails at a site of its own."""
         if message is not None:
-            self.b.rt_fail(self.ctx, message, self.unit.exceptions.code(exc))
+            site = self.unit.error_site(self.b, exc, message, self.origin)
+            self.b.rt_fail(self.ctx, site)
         self.b.ret(1)
 
     def check(
@@ -157,12 +162,14 @@ class Codegen:
         `inputs` (a Blockwise's core op, a random variable's core draw) to be run like
         `graph_function`'s (`Planner.core_op`)."""
         body = self.unit.planner.core_op(inputs, outputs, in_layouts)
-        return self._graph_function(body, name)
+        return self._graph_function(body, name, error_frames=False)
 
-    def _graph_function(self, body: PlannedGraph, name: str) -> GraphFunction:
+    def _graph_function(
+        self, body: PlannedGraph, name: str, error_frames: bool = True
+    ) -> GraphFunction:
         from pytensor.link.llvm.codegen.graph import GraphFunction
 
-        return GraphFunction.bind(self, body, f"{self.name}_{name}")
+        return GraphFunction.bind(self, body, f"{self.name}_{name}", error_frames)
 
     def temp_memory(self, nbytes: ir.Value) -> ir.Value:
         """Temporary memory of `nbytes` (i64), 64-byte aligned, uninitialized.

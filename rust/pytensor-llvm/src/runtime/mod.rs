@@ -13,14 +13,16 @@
 //!     void  (*buffer_incref)(PtCtx *, PtBuffer *);
 //!     void  (*buffer_decref)(PtCtx *, PtBuffer *);
 //!     void *(*scratch)(PtCtx *, size_t bytes);    // 64-byte aligned, valid until the task ends
-//!     void  (*set_error)(PtCtx *, int32_t code, const char *msg);  // code: ERR_VALUE etc.
+//!     void  (*fail)(PtCtx *, const PtErrorSite *site, const char *detail, size_t len);
 //!     int64_t (*scratch_mark)(PtCtx *);
 //!     void  (*scratch_release)(PtCtx *, int64_t mark);
 //!     ...                                          // see `runtime_functions!`
 //!     void  (*scratch_free)(PtCtx *, void *p);   // give up one piece of scratch
-//!     void  (*error_context)(PtCtx *, const char *prefix);
+//!     void  (*error_frame)(PtCtx *, int64_t step);
 //!     uint64_t (*clock_ns)(void);
 //!     void  (*counter_add)(uint64_t *counter, uint64_t n);
+//!     ...
+//!     void  (*error_iteration)(PtCtx *, int64_t iteration, int32_t drop_frames);
 //! } PtRuntime;
 //! ```
 //!
@@ -32,13 +34,18 @@
 //! its temporaries, so LLVM sees where they end); whatever isn't freed goes at the next
 //! release of an earlier mark.
 
+pub mod error;
 pub mod math;
 pub mod parallel;
 pub mod random;
 
 use crate::abi::{ABI_VERSION, OwnedBuf, PT_OWNED, PT_SCRATCH, PT_WANT_SCRATCH, PtBuffer};
 use std::alloc::{Layout, alloc, dealloc};
-use std::ffi::{CStr, c_char};
+pub use error::{
+    ERR_ARGUMENT, ERR_ASSERTION, ERR_INDEX, ERR_LINALG, ERR_RUNTIME, ERR_VALUE, ErrorState,
+    PT_RECOVERABLE, PtErrorFrame, PtErrorSite, SITE_ALLOC,
+};
+use std::ffi::c_char;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -80,7 +87,9 @@ runtime_functions! {
     /// Scratch memory (64-byte aligned) until the task ends, or until a
     /// `scratch_release` of an earlier mark.
     scratch: fn(*mut PtCtx, usize) -> *mut u8 = rt_scratch;
-    set_error: fn(*mut PtCtx, i32, *const c_char) = rt_set_error;
+    /// Fail at the site (`crate::runtime::error`), with `len` bytes of detail (may
+    /// be null if `len` is 0).
+    fail: fn(*mut PtCtx, *const PtErrorSite, *const c_char, usize) = rt_fail;
     /// The current scratch position; `scratch_release` frees what was taken since.
     scratch_mark: fn(*mut PtCtx) -> i64 = rt_scratch_mark;
     scratch_release: fn(*mut PtCtx, i64) = rt_scratch_release;
@@ -101,9 +110,8 @@ runtime_functions! {
     /// memory already released are ignored. The memory is reused once everything
     /// taken after it is freed too (or released).
     scratch_free: fn(*mut PtCtx, *mut u8) = rt_scratch_free;
-    /// Prefix the error set on the context with `context` ("context: message"), e.g.
-    /// the task that failed.
-    error_context: fn(*mut PtCtx, *const c_char) = rt_error_context;
+    /// The error passes up through a level of the program, which failed at `step`.
+    error_frame: fn(*mut PtCtx, i64) = rt_error_frame;
     /// Nanoseconds on a monotonic clock (profiling).
     clock_ns: fn() -> u64 = rt_clock_ns;
     /// Add to a counter, atomically (profiling: calls may run concurrently).
@@ -121,6 +129,10 @@ runtime_functions! {
     /// reference to `owner` for `PT_OWNED`, the scratch memory at `data` for
     /// `PT_SCRATCH`, nothing else.
     release: fn(*mut PtCtx, *mut u8, *mut PtBuffer, i32) = rt_release;
+    /// The error passes out of an iteration of a loop: the next frame takes it. With
+    /// `drop_frames` nonzero, the frames recorded so far are dropped
+    /// (`ErrorState::iteration`).
+    error_iteration: fn(*mut PtCtx, i64, i32) = rt_error_iteration;
 }
 
 /// The process-wide runtime: the function table every context points to, and the
@@ -196,26 +208,6 @@ impl Runtime {
     }
 }
 
-// ------------------------------------------------------------------ error codes
-
-/// The error codes of failed calls, for the exception they raise in Python. 0 is
-/// success. Codes from `ERR_CUSTOM` on index the exception classes of the program
-/// (`codegen/errors.py`); the others are the fixed kinds below.
-///
-/// An internal error: a bug, or a broken contract (RuntimeError).
-pub const ERR_RUNTIME: i32 = 1;
-/// Invalid values or shapes of arguments (ValueError).
-pub const ERR_VALUE: i32 = 2;
-/// An index out of bounds (IndexError).
-pub const ERR_INDEX: i32 = 3;
-/// A linear algebra failure: a singular matrix, no convergence (LinAlgError).
-pub const ERR_LINALG: i32 = 4;
-/// A failed assertion (AssertionError).
-pub const ERR_ASSERTION: i32 = 5;
-/// The first code of a program's own exception classes: `ERR_CUSTOM + k` raises the
-/// k-th of them.
-pub const ERR_CUSTOM: i32 = 64;
-
 // ------------------------------------------------------------------ the call context
 
 /// The context of a call: per session (one per thread or chain, owned by the
@@ -225,7 +217,7 @@ pub const ERR_CUSTOM: i32 = 64;
 pub struct PtCtx {
     pub rt: *const PtRuntime,
     // runtime-private state below
-    pub error: Option<(i32, String)>,
+    pub error: ErrorState,
     scratch: Scratch,
     /// positions handed out by `scratch_mark` (tokens are indices)
     marks: Vec<ScratchMark>,
@@ -437,7 +429,7 @@ unsafe extern "C" fn rt_alloc(
         Some(buf) => (buf.data(), buf.into_raw()),
         None => {
             // SAFETY: the contract of the runtime functions.
-            unsafe { context(ctx) }.fail(1, &format!("could not allocate {bytes} bytes"));
+            unsafe { context(ctx) }.fail(&SITE_ALLOC, &format!("could not allocate {bytes} bytes"));
             (std::ptr::null_mut(), std::ptr::null_mut())
         }
     };
@@ -476,7 +468,7 @@ unsafe extern "C" fn rt_scratch(ctx: *mut PtCtx, bytes: usize) -> *mut u8 {
     // SAFETY: the contract of the runtime functions.
     let ctx = unsafe { context(ctx) };
     if bytes > isize::MAX as usize {
-        ctx.fail(1, &format!("could not allocate {bytes} bytes of scratch"));
+        ctx.fail(&SITE_ALLOC, &format!("could not allocate {bytes} bytes of scratch"));
         return std::ptr::null_mut();
     }
     ctx.scratch.get(bytes)
@@ -504,7 +496,7 @@ unsafe extern "C" fn rt_alloc_result(
         // SAFETY: the contract of the runtime functions.
         let ctx = unsafe { context(ctx) };
         if bytes > isize::MAX as usize || align > SCRATCH_ALIGN {
-            ctx.fail(1, &format!("could not allocate {bytes} bytes of scratch"));
+            ctx.fail(&SITE_ALLOC, &format!("could not allocate {bytes} bytes of scratch"));
             return std::ptr::null_mut();
         }
         let p = ctx.scratch.get(bytes);
@@ -536,26 +528,33 @@ unsafe extern "C" fn rt_scratch_free(ctx: *mut PtCtx, p: *mut u8) {
     unsafe { context(ctx) }.scratch_free(p)
 }
 
-unsafe extern "C" fn rt_set_error(ctx: *mut PtCtx, code: i32, msg: *const c_char) {
-    let message = if msg.is_null() {
-        String::new()
+unsafe extern "C" fn rt_fail(
+    ctx: *mut PtCtx,
+    site: *const PtErrorSite,
+    detail: *const c_char,
+    len: usize,
+) {
+    let detail = if detail.is_null() || len == 0 {
+        std::borrow::Cow::Borrowed("")
     } else {
-        // SAFETY: `msg` is a NUL-terminated string (the ABI contract).
-        unsafe { CStr::from_ptr(msg) }
-            .to_string_lossy()
-            .into_owned()
+        // SAFETY: `detail` points to `len` bytes (the ABI contract).
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(detail as *const u8, len) })
     };
-    // SAFETY: the contract of the runtime functions.
-    unsafe { context(ctx) }.error = Some((code, message));
+    // SAFETY: the contract of the runtime functions; `site` is a site of the calling
+    // code, which lives as long as the function the call runs.
+    unsafe { context(ctx) }.error.set(unsafe { &*site }, &detail);
 }
 
-unsafe extern "C" fn rt_error_context(ctx: *mut PtCtx, prefix: *const c_char) {
+unsafe extern "C" fn rt_error_frame(ctx: *mut PtCtx, step: i64) {
     // SAFETY: the contract of the runtime functions.
-    let ctx = unsafe { context(ctx) };
-    // SAFETY: `prefix` is a NUL-terminated string (the ABI contract).
-    let prefix = unsafe { CStr::from_ptr(prefix) }.to_string_lossy();
-    let (code, message) = ctx.error.take().unwrap_or((1, String::new()));
-    ctx.error = Some((code, format!("{prefix}: {message}")));
+    unsafe { context(ctx) }.error.frame(step)
+}
+
+unsafe extern "C" fn rt_error_iteration(ctx: *mut PtCtx, iteration: i64, drop_frames: i32) {
+    // SAFETY: the contract of the runtime functions.
+    unsafe { context(ctx) }
+        .error
+        .iteration(iteration, drop_frames != 0)
 }
 
 unsafe extern "C" fn rt_clock_ns() -> u64 {
@@ -586,7 +585,7 @@ impl PtCtx {
     pub fn new() -> Self {
         PtCtx {
             rt: &RUNTIME.functions,
-            error: None,
+            error: ErrorState::default(),
             scratch: Scratch::new(),
             marks: Vec::new(),
             rng: entropy_rng(),
@@ -688,10 +687,10 @@ impl PtCtx {
         unsafe { std::slice::from_raw_parts_mut(p, n) }
     }
 
-    /// Set the error of the call; returns `code`, for the kernel to return.
-    pub fn fail(&mut self, code: i32, msg: &str) -> i32 {
-        self.error = Some((code, msg.to_string()));
-        code
+    /// Fail at `site` with `detail`; returns 1, for the kernel to return.
+    pub fn fail(&mut self, site: &PtErrorSite, detail: &str) -> i32 {
+        self.error.set(site, detail);
+        1
     }
 
     /// The memory of an output of `bytes` (not initialized), of the kind its `flags`
@@ -706,7 +705,7 @@ impl PtCtx {
         // SAFETY: `self` is a valid context, `flags` and `owner` valid fields to fill.
         let p = unsafe { rt_alloc_result(self, bytes, SCRATCH_ALIGN, flags, owner) };
         if p.is_null() {
-            self.error = None;
+            self.error.clear();
             return None;
         }
         Some(p)

@@ -19,33 +19,16 @@ use crate::abi::{KernelFn, OwnedBuf, PT_OWNED, PtArray, c_strides, checked_nbyte
 use crate::array::{OwnedArray, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
 use crate::runtime::parallel::CallerWaits;
-use crate::runtime::{ERR_RUNTIME, ERR_VALUE, PtCtx, runtime};
+use crate::runtime::error::{PtErrorSite, SITE_ALLOC, SITE_ARGUMENT, SITE_INTERNAL};
+use crate::runtime::{PtCtx, runtime};
 use std::sync::atomic::Ordering;
 
 pub type R<T> = Result<T, String>;
 
-/// A failed call: the error code (`ERR_VALUE` etc.: the exception Python raises) and
-/// the message. From a `String`: invalid arguments (`ERR_VALUE`).
+/// A failed call. What failed is the error of the session's context,
+/// `session.ctx.error`, its path outermost first.
 #[derive(Debug)]
-pub struct CallError {
-    pub code: i32,
-    pub message: String,
-}
-
-impl From<String> for CallError {
-    fn from(message: String) -> Self {
-        CallError {
-            code: ERR_VALUE,
-            message,
-        }
-    }
-}
-
-impl From<&str> for CallError {
-    fn from(message: &str) -> Self {
-        message.to_string().into()
-    }
-}
+pub struct CallFailed;
 
 /// The type of an argument: dtype and static lengths (None where only known at run
 /// time).
@@ -248,8 +231,30 @@ impl Function {
         session: &'s mut Session,
         inputs: impl IntoIterator<Item = R<PtArrayRef<'c>>>,
         outputs: impl IntoIterator<Item = R<Destination<'c>>>,
-    ) -> Result<std::vec::Drain<'s, (usize, OwnedArray)>, CallError> {
+    ) -> Result<std::vec::Drain<'s, (usize, OwnedArray)>, CallFailed> {
         let s = session;
+        s.ctx.error.clear();
+        if let Err(message) = self.prepare(s, inputs, outputs) {
+            s.ctx.error.set(&SITE_ARGUMENT, &message);
+            return Err(CallFailed);
+        }
+        // SAFETY: the arguments of this call, checked by `prepare`; the arrays they
+        // describe are borrowed for `'c`, which lasts until we return.
+        let result = unsafe { self.run(s) };
+        if result.is_err() {
+            s.ctx.error.finish();
+        }
+        result?;
+        Ok(s.results.drain(..))
+    }
+
+    /// Check the arguments of a call and put them into `s`.
+    fn prepare<'c>(
+        &self,
+        s: &mut Session,
+        inputs: impl IntoIterator<Item = R<PtArrayRef<'c>>>,
+        outputs: impl IntoIterator<Item = R<Destination<'c>>>,
+    ) -> R<()> {
         s.args.clear();
         s.targets.clear();
         s.in_ranges.clear();
@@ -258,7 +263,7 @@ impl Function {
         for a in inputs {
             let k = s.args.len();
             if k == self.n_inputs() {
-                return Err(format!("expected {} inputs", self.n_inputs()).into());
+                return Err(format!("expected {} inputs", self.n_inputs()));
             }
             let a = a?;
             self.check_input(k, &a)?;
@@ -272,8 +277,7 @@ impl Function {
                     "expected {} inputs and {} outputs",
                     self.n_inputs(),
                     self.n_outputs()
-                )
-                .into());
+                ));
             }
             let target = self.target(s, o, d?)?;
             s.targets.push(target);
@@ -285,13 +289,9 @@ impl Function {
                 self.n_outputs(),
                 s.args.len(),
                 s.targets.len()
-            )
-            .into());
+            ));
         }
-        // SAFETY: the arguments of this call, checked above; the arrays they describe
-        // are borrowed for `'c`, which lasts until we return.
-        unsafe { self.run(s) }?;
-        Ok(s.results.drain(..))
+        Ok(())
     }
 
     /// Where output `o` goes, for `destination`.
@@ -344,7 +344,7 @@ impl Function {
     /// # Safety
     /// `s.args` holds the inputs and `s.targets` the outputs of a call (`call`), all of
     /// them checked, and the arrays they describe are borrowed until we return.
-    unsafe fn run(&self, s: &mut Session) -> Result<(), CallError> {
+    unsafe fn run(&self, s: &mut Session) -> Result<(), CallFailed> {
         let (n_in, n_out) = (self.n_inputs(), self.n_outputs());
         s.headers.clear();
         s.headers.resize(self.returned_header_size, 0);
@@ -374,10 +374,12 @@ impl Function {
                     target.array.data
                 } else {
                     let n = self.provided_bytes[o];
-                    let buf = s.ctx.alloc(n).ok_or_else(|| CallError {
-                        code: ERR_RUNTIME,
-                        message: format!("could not allocate {n} bytes"),
-                    })?;
+                    let Some(buf) = s.ctx.alloc(n) else {
+                        s.ctx
+                            .error
+                            .set(&SITE_ALLOC, &format!("could not allocate {n} bytes"));
+                        return Err(CallFailed);
+                    };
                     let data = buf.data();
                     staged = Some(buf);
                     data
@@ -434,22 +436,13 @@ impl Function {
         };
         let ctx = &mut s.ctx;
         ctx.scratch_release(mark);
-        let mut result = match rc {
-            0 => match leaked {
-                None => Ok(()),
-                Some(message) => Err(CallError {
-                    code: ERR_RUNTIME,
-                    message,
-                }),
-            },
-            _ => Err(ctx
-                .error
-                .take()
-                .map(|(code, message)| CallError { code, message })
-                .unwrap_or_else(|| CallError {
-                    code: ERR_RUNTIME,
-                    message: format!("error {rc}"),
-                })),
+        // What failed, as a site and its detail. A failure the kernel reported is
+        // already the context's error.
+        let kernel_failed = rc != 0 && ctx.error.is_set();
+        let mut result: Result<(), (&PtErrorSite, String)> = match (rc, leaked) {
+            (0, None) => Ok(()),
+            (0, Some(message)) => Err((&SITE_INTERNAL, message)),
+            _ => Err((&SITE_INTERNAL, format!("error {rc} without a message"))),
         };
         // every output: what it is in (also on failure, to release it)
         for (o, t) in self.outputs.iter().enumerate() {
@@ -464,8 +457,11 @@ impl Function {
             if result.is_err() || target.direct {
                 continue;
             }
+            let internal = |e: String| (&SITE_INTERNAL, format!("output {o}: {e}"));
             result = (|| {
-                let buf = buf.ok_or("the function returned no buffer")?;
+                let buf = buf
+                    .ok_or("the function returned no buffer".to_string())
+                    .map_err(internal)?;
                 let nd = t.ndim();
                 // SAFETY: the header's storage: nd lengths and nd strides, which the
                 // kernel wrote (returned) or we did (provided).
@@ -475,9 +471,10 @@ impl Function {
                         std::slice::from_raw_parts(raw.strides, nd).to_vec(),
                     )
                 };
-                let array = OwnedArray::in_buffer(buf, raw.data, shape, strides, t.dtype)?;
+                let array = OwnedArray::in_buffer(buf, raw.data, shape, strides, t.dtype)
+                    .map_err(internal)?;
                 if !self.provided[o] {
-                    t.check(array.shape())?;
+                    t.check(array.shape()).map_err(internal)?;
                 }
                 if target.array.data.is_null() {
                     s.results.push((o, array));
@@ -485,25 +482,31 @@ impl Function {
                 }
                 // SAFETY: the caller's memory, checked as an array to write and
                 // borrowed until we return (this function's contract).
-                let mut into = unsafe { PtArrayMut::from_raw(&target.array) }?;
+                let mut into = unsafe { PtArrayMut::from_raw(&target.array) }.map_err(internal)?;
                 if array.shape() != into.shape() {
-                    return Err(format!(
-                        "provided output {o}: shape mismatch: the result has shape {:?}, got {:?}",
-                        array.shape(),
-                        into.shape()
+                    // The caller's memory doesn't fit the result: an argument error,
+                    // found only now that the result's shape is known.
+                    return Err((
+                        &SITE_ARGUMENT,
+                        format!(
+                            "provided output {o}: shape mismatch: the result has shape \
+                             {:?}, got {:?}",
+                            array.shape(),
+                            into.shape()
+                        ),
                     ));
                 }
-                into.copy_from(&array.as_ref())
-            })()
-            .map_err(|e| CallError {
-                code: ERR_RUNTIME,
-                message: format!("output {o}: {e}"),
-            });
+                into.copy_from(&array.as_ref()).map_err(internal)
+            })();
         }
-        if result.is_err() {
-            s.results.clear();
+        let Err((site, detail)) = result else {
+            return Ok(());
+        };
+        s.results.clear();
+        if !kernel_failed {
+            s.ctx.error.set(site, &detail);
         }
-        result
+        Err(CallFailed)
     }
 }
 

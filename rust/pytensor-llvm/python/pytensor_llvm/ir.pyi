@@ -397,16 +397,35 @@ class Builder:
         """Free what an output holds, by its `data`, `owner` and `flags` (an i32): the
         reference to `owner` for `PT_OWNED`, the scratch memory at `data` for
         `PT_SCRATCH`."""
-    def rt_error_context(self, ctx: Value, context: str) -> None:
-        """Prefix the error reported on `ctx` with `context` ("context: message")."""
+    def rt_error_frame(self, ctx: Value, step: int) -> None:
+        """The error reported on `ctx` passes up through a level of the program, which
+        failed at its step `step`: record it in the error's path."""
+    def rt_error_iteration(
+        self, ctx: Value, iteration: Operand, drop_frames: bool = False
+    ) -> None:
+        """The error reported on `ctx` passes out of iteration `iteration` (i64) of a
+        loop; the next frame takes it. With `drop_frames`, the frames recorded so far
+        are dropped: they are steps of a graph that isn't one of the user's, such as a
+        Blockwise's core."""
     def rt_clock_ns(self) -> Value:
         """Nanoseconds on a monotonic clock (i64), for profiling."""
     def rt_counter_add(self, counter: Value, n: Operand) -> None:
         """Add `n` (i64) to the u64 at `counter`, atomically (profiling counters)."""
-    def rt_fail(self, ctx: Value, message: str, code: int = 1) -> None:
-        """Report an error on `ctx` (the function should then return nonzero):
-        `message`, with the error code `code` (`pytensor_llvm.runtime.ERR_VALUE` etc.),
-        which decides the exception the call raises."""
+    def error_site(
+        self, kind: int, flags: int, exception: str, message: str, origin: str
+    ) -> Value:
+        """A pointer to a constant `PtErrorSite` of the module: a place that can fail,
+        of the error kind `kind` (`pytensor_llvm.runtime.ERR_VALUE` etc.) with `flags`
+        (`PT_RECOVERABLE`), the qualified name of its exception class, its message, and
+        the node it belongs to. The strings must not contain NUL. Make one per site and
+        module, and fail at it with `rt_fail`:
+
+            site = b.error_site(ERR_VALUE, 0, "ValueError", "shapes don't match", "Add")
+        """
+    def rt_fail(self, ctx: Value, site: Value) -> None:
+        """Report a failure at the error site `site` on `ctx`; the function should then
+        return nonzero. The call is cold: the code around it is laid out for not
+        failing."""
     def rt_scratch(self, ctx: Value, nbytes: Operand, at_entry: bool = False) -> Value:
         """Scratch memory: `nbytes` (i64), 64-byte aligned, valid until `rt_scratch_free`
         or the release of an earlier mark. Null on failure, with the error set.

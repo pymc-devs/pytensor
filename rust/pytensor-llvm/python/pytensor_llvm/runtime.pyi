@@ -1,20 +1,21 @@
 """`pytensor_llvm.runtime`: compiled functions, Rust kernels, the C API (the kernels
 aren't typed yet)."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 
-#: Error codes of failed calls (`set_error`, `IRBuilder.rt_fail`): the exception the
-#: call raises. Codes from `ERR_CUSTOM` on are those of the program's own exception
-#: classes (`Function`'s `exceptions`).
+#: The kinds of error sites (`IRBuilder.error_site`), and the exception a call raises
+#: for a site whose own exception class isn't known.
 ERR_RUNTIME: int  # RuntimeError: an internal error
 ERR_VALUE: int  # ValueError
 ERR_INDEX: int  # IndexError
 ERR_LINALG: int  # numpy.linalg.LinAlgError
 ERR_ASSERTION: int  # AssertionError
-ERR_CUSTOM: int
+ERR_ARGUMENT: int  # ValueError: arguments that don't match the function
+#: The flag of error sites after which a caller may reject the point and go on.
+PT_RECOVERABLE: int
 
 #: The offset of each function in the runtime table (`ctx->rt`), by name.
 RUNTIME_OFFSETS: dict[str, int]
@@ -41,7 +42,7 @@ class Function:
         outputs: Sequence[tuple[np.dtype, Sequence[int | None], bool]],
         keepalive: Sequence[Any],
         uses_pool: bool,
-        exceptions: Sequence[type[BaseException]],
+        exceptions: Mapping[str, type[BaseException]],
     ) -> None:
         """`inputs`: `(dtype, shape, contiguous)` per graph input (shape: None where
         only known at run time; contiguous: the generated code assumes C-contiguous
@@ -49,8 +50,12 @@ class Function:
         written into memory the caller provides, else returned in a buffer).
         `keepalive` is kept as long as the function: what `address` and `config` belong
         to. `uses_pool`: may the function run work on the runtime's thread pool?
-        `exceptions`: the program's own exception classes, those of the error codes
-        from `ERR_CUSTOM` on."""
+        `exceptions`: the exception classes of the program's error sites that aren't
+        builtins, by their qualified names.
+
+        A failed call raises the exception of the site that failed, with the
+        attribute `llvm_error`: its `kind`, `recoverable`, `origin`, `message`,
+        `detail`, and `path`, the (step, iteration) of each level, outermost first."""
     def __call__(self, *args: Any) -> list[Any]: ...
     def seed(self, seed: int) -> None:
         """Restart the random state of Python calls from `seed`."""

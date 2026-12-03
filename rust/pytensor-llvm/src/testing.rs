@@ -275,10 +275,11 @@ pub fn call_in<K: Kernel>(
     };
     ctx.scratch_release(mark);
     let error = (code != 0).then(|| {
-        ctx.error.take().map_or_else(
-            || format!("code {code} and no message"),
-            |(_, message)| message,
-        )
+        if ctx.error.is_set() {
+            ctx.error.describe()
+        } else {
+            format!("code {code} and no message")
+        }
     });
     for (k, (input, before)) in inputs.iter().zip(&before).enumerate() {
         assert!(input.memory == *before, "the kernel wrote input {k}");

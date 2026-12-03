@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from pytensor.graph.basic import Apply
 from pytensor.link.llvm.codegen.array import Array, Slot
 from pytensor.link.llvm.codegen.context import Codegen
-from pytensor.link.llvm.codegen.errors import ExceptionTable
+from pytensor.link.llvm.codegen.errors import ExceptionClasses
 from pytensor.link.llvm.codegen.kernel_module import (
     KERNEL,
     NODE,
@@ -106,7 +106,7 @@ def build_kernel_wrapper(
         )
 
     if check_layouts:
-        cg = Codegen(b, ctx, config, unit, name=name)
+        cg = Codegen(b, ctx, config, unit, name=name, origin="call")
         cg.check(
             b.and_(
                 b.eq(n_inputs, b.i32(len(signature.inputs))),
@@ -243,7 +243,7 @@ def build_own_module(
     step: Step,
     planner: Planner,
     options: CodegenOptions,
-    exceptions: ExceptionTable,
+    exceptions: ExceptionClasses,
     stats: Stats | None = None,
 ) -> KernelModule:
     """Build the module of a step the planner compiles on its own (`Step.own_module`): its
@@ -254,8 +254,9 @@ def build_own_module(
     functions directly, with the parameters of the step's signature, and links them
     with it. The kernel is for callers outside generated code; a node function with
     ScalarType inputs or outputs has none (they don't cross the kernel ABI). For example, an Elemwise of the program without a Rust kernel becomes a
-    module `node_Elemwise` specialized for its inputs' layouts. Their error codes go
-    into the program's `exceptions`, what their code generation counts into `stats`."""
+    module `node_Elemwise` specialized for its inputs' layouts. The exception classes
+    of their error sites go into the program's `exceptions`, what their code
+    generation counts into `stats`."""
     if not step.own_module:
         raise TypeError(f"{step.description} isn't compiled on its own")
     node = step.node
