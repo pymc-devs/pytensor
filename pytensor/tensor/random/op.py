@@ -507,7 +507,7 @@ default_rng = DefaultGeneratorMakerOp()
 @_vectorize_node.register(RandomVariable)
 def vectorize_random_variable(
     op: RandomVariable, node: Apply, rng, size, *dist_params
-) -> Apply:
+) -> Sequence[Variable]:
     # If size was provided originally and a new size hasn't been provided,
     # We extend it to accommodate the new input batch dimensions.
     # Otherwise, we assume the new size already has the right values
@@ -527,7 +527,7 @@ def vectorize_random_variable(
             new_size_dims = new_size[:new_ndim]
             size = concatenate([new_size_dims, size])
 
-    return op.make_node(rng, size, *dist_params)
+    return op.make_node(rng, size, *dist_params).outputs
 
 
 class RandomVariableWithCoreShape(OpWithCoreShape):

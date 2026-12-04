@@ -243,7 +243,8 @@ def test_vectorize_node_default_signature():
     mat = tensor(shape=(5, None))
     node = my_test_op.make_node(vec, mat)
 
-    vect_node = _vectorize_node(node.op, node, mat, mat)
+    vect_outputs = _vectorize_node(node.op, node, mat, mat)
+    vect_node = vect_outputs[0].owner
     assert isinstance(vect_node.op, Blockwise) and isinstance(
         vect_node.op.core_op, MyTestOp
     )

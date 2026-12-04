@@ -678,7 +678,7 @@ tensor_from_scalar = TensorFromScalar()
 
 @_vectorize_node.register(TensorFromScalar)
 def vectorize_tensor_from_scalar(op, node, batch_x):
-    return identity(batch_x).owner
+    return [identity(batch_x)]
 
 
 class ScalarFromTensor(COp):
@@ -729,12 +729,11 @@ scalar_from_tensor = ScalarFromTensor()
 @_vectorize_node.register(ScalarFromTensor)
 def vectorize_scalar_from_tensor(op, node, batch_x):
     if batch_x.ndim == 0:
-        return scalar_from_tensor(batch_x).owner
+        return [scalar_from_tensor(batch_x)]
     if batch_x.owner is not None:
-        return batch_x.owner
+        return batch_x.owner.outputs
 
-    # Needed until we fix https://github.com/pymc-devs/pytensor/issues/902
-    return batch_x.copy().owner
+    return [batch_x]
 
 
 # to be removed as we get the epydoc routine-documenting thing going
@@ -1990,7 +1989,7 @@ def vectorize_make_vector(op: MakeVector, node, *batch_inputs):
 
     # Join along the last axis
     new_out = stack(batch_inputs, axis=-1)
-    return new_out.owner
+    return [new_out]
 
 
 def transfer(var, target):
@@ -2369,8 +2368,10 @@ def vectorize_split(op: Split, node, batch_x, batch_splits):
         return vectorize_node_fallback(op, node, batch_x, batch_splits)
 
     batch_ndim = batch_x.type.ndim - old_x.type.ndim
-    return Split(len_splits=op.len_splits, axis=op.axis + batch_ndim).make_node(
-        batch_x, batch_splits
+    return (
+        Split(len_splits=op.len_splits, axis=op.axis + batch_ndim)
+        .make_node(batch_x, batch_splits)
+        .outputs
     )
 
 
@@ -2710,7 +2711,7 @@ def vectorize_join(op: Join, node, *batch_inputs):
             batch_input.type.broadcastable[:batch_ndim] == batch_bcast
             for batch_input in batch_inputs[1:]
         ):
-            return Join(op.axis + batch_ndim)(*batch_inputs).owner
+            return [Join(op.axis + batch_ndim)(*batch_inputs)]
 
     return vectorize_node_fallback(op, node, *batch_inputs)
 
@@ -3846,12 +3847,14 @@ def vectorize_extract_diag(op: ExtractDiag, node, batch_x):
         (op.axis1, op.axis2), core_ndim, batch_ndim
     )
 
-    return diagonal(
-        batch_x,
-        offset=op.offset,
-        axis1=batch_axis1,
-        axis2=batch_axis2,
-    ).owner
+    return [
+        diagonal(
+            batch_x,
+            offset=op.offset,
+            axis1=batch_axis1,
+            axis2=batch_axis2,
+        )
+    ]
 
 
 def trace(a, offset=0, axis1=0, axis2=1):
