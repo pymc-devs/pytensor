@@ -19,7 +19,8 @@ inputs-to-outputs graph is transformed into a callable object.
 PyTensor defines the following modes by name:
 
 - ``'FAST_COMPILE'``: Apply just a few graph rewrites and only use Python implementations.
-- ``'FAST_RUN'``: Apply all rewrites, and use C implementations where possible.
+- ``'FAST_RUN'``: Apply the full set of rewrites for the configured linker.
+  The default ``linker=auto`` selects Numba. Setting ``linker=cvm`` selects the C virtual machine.
 - ``NUMBA``: Apply all relevant related rewrites and compile the whole graph using Numba.
 - ``JAX``: Apply all relevant rewrites and compile the whole graph using JAX.
 - ``PYTORCH`` Apply all relevant rewrites and compile the whole graph using PyTorch compile.
@@ -27,9 +28,8 @@ PyTensor defines the following modes by name:
 - ``'NanGuardMode``: :ref:`Nan detector <nanguardmode>`
 - ``'DEBUG_MODE'``: Deprecated. Use the string DebugMode.
 
-The default mode is typically ``FAST_RUN``, but it can be controlled via the
-configuration variable :attr:`config.mode`, which can be
-overridden by passing the keyword argument to :func:`pytensor.function`.
+When no mode is passed to :func:`pytensor.function`, PyTensor uses :attr:`config.mode`.
+Its default, ``'Mode'``, uses the configured optimizer and linker.
 
 For Numba, JAX, and PyTorch, we exclude rewrites that introduce C-only Ops,
 as well as BLAS optimizations, as those are done automatically by the respective backends.
