@@ -166,11 +166,11 @@ def vectorize_shape(op, node, batched_x):
     batch_ndims = batched_x.type.ndim - core_ndims
     batched_x_shape = shape(batched_x)
     if not batch_ndims:
-        return batched_x_shape.owner
+        return [batched_x_shape]
     else:
         batch_shape = batched_x_shape[:batch_ndims]
         core_shape = batched_x_shape[batch_ndims:]
-        return broadcast_to(core_shape, (*batch_shape, core_ndims)).owner
+        return [broadcast_to(core_shape, (*batch_shape, core_ndims))]
 
 
 def shape_tuple(x: TensorVariable) -> tuple[Variable, ...]:
@@ -609,7 +609,7 @@ def _vectorize_specify_shape(op, node, x, *shape):
             "Invalid number of shape arguments passed into vectorize node of SpecifyShape"
         )
 
-    return specify_shape(x, new_shape).owner
+    return [specify_shape(x, new_shape)]
 
 
 class Reshape(COp):
@@ -838,7 +838,7 @@ def _vectorize_reshape(op, node, x, shape):
     else:
         raise ValueError("Invalid shape length passed into vectorize node of Reshape")
 
-    return reshape(x, new_shape, ndim=len(tuple(new_shape))).owner
+    return [reshape(x, new_shape, ndim=len(tuple(new_shape)))]
 
 
 def reshape(

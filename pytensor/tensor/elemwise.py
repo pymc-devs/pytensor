@@ -1792,16 +1792,18 @@ _vectorize_node.register(Elemwise, _vectorize_not_needed)
 
 
 @_vectorize_node.register(DimShuffle)
-def vectorize_dimshuffle(op: DimShuffle, node: Apply, x: TensorVariable) -> Apply:
+def vectorize_dimshuffle(
+    op: DimShuffle, node: Apply, x: TensorVariable
+) -> Sequence[TensorVariable]:
     batched_ndims = x.type.ndim - node.inputs[0].type.ndim
     if not batched_ndims:
-        return node.op.make_node(x)
+        return node.op.make_node(x).outputs
     # e.g., ds(input_ndim=2, order=(1, "x", 0)) -> ds(input_ndim=4, order=(0, 1, 3, "x", 2))
     # e.g., ds(input_ndim=2, order=(1, "x")) -> ds(input_ndim=4, order=(0, 1, 3, "x"))
     new_order = list(range(batched_ndims)) + [
         "x" if (o == "x") else (o + batched_ndims) for o in op.new_order
     ]
-    return x.dimshuffle(new_order).owner
+    return [x.dimshuffle(new_order)]
 
 
 def get_normalized_batch_axes(
@@ -1828,12 +1830,14 @@ def get_normalized_batch_axes(
 
 
 @_vectorize_node.register(CAReduce)
-def vectorize_careduce(op: CAReduce, node: Apply, batch_x: TensorVariable) -> Apply:
+def vectorize_careduce(
+    op: CAReduce, node: Apply, batch_x: TensorVariable
+) -> Sequence[TensorVariable]:
     core_ndim = node.inputs[0].type.ndim
     batch_ndim = batch_x.type.ndim - core_ndim
 
     if not batch_ndim:
-        return node.op.make_node(batch_x)
+        return node.op.make_node(batch_x).outputs
 
     batch_axes = get_normalized_batch_axes(op.axis, core_ndim, batch_ndim)
-    return op.clone(axis=batch_axes).make_node(batch_x)
+    return op.clone(axis=batch_axes).make_node(batch_x).outputs

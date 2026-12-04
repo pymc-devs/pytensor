@@ -446,7 +446,7 @@ def vectorize_cum_op(op: CumOp, node: Apply, batch_x):
     [original_x] = node.inputs
     batch_ndim = batch_x.ndim - original_x.ndim
     # op.axis is already normalized and non-negative
-    return type(op)(axis=op.axis + batch_ndim, mode=op.mode).make_node(batch_x)
+    return type(op)(axis=op.axis + batch_ndim, mode=op.mode).make_node(batch_x).outputs
 
 
 def diff(x, n=1, axis=-1):

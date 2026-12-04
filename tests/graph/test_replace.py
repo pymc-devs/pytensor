@@ -4,7 +4,8 @@ import scipy.special
 
 import pytensor.tensor as pt
 from pytensor import config, function, shared
-from pytensor.graph.basic import equal_computations
+from pytensor.graph.basic import Apply, equal_computations
+from pytensor.graph.op import Op
 from pytensor.graph.replace import (
     _vectorize_node,
     clone_replace,
@@ -292,7 +293,7 @@ class TestVectorizeGraph:
 
         # Cases where either x or both of y1 and y2 are given replacements
         new_out = vectorize_graph(out, {x: new_x})
-        expected_new_out = pt.add(*_vectorize_node(node.op, node, new_x).outputs)
+        expected_new_out = pt.add(*_vectorize_node(node.op, node, new_x))
         assert equal_computations([new_out], [expected_new_out])
 
         new_out = vectorize_graph(out, {y1: new_y1, y2: new_y2})
@@ -306,9 +307,7 @@ class TestVectorizeGraph:
         # Special case where x is given a replacement as well as only one of y1 and y2
         # The graph combines the replaced variable with the other vectorized output
         new_out = vectorize_graph(out, {x: new_x, y1: new_y1})
-        expected_new_out = pt.add(
-            new_y1, _vectorize_node(node.op, node, new_x).outputs[1]
-        )
+        expected_new_out = pt.add(new_y1, _vectorize_node(node.op, node, new_x)[1])
         assert equal_computations([new_out], [expected_new_out])
 
     def test_multi_output_node_random_variable(self):
@@ -373,3 +372,28 @@ class TestVectorizeGraph:
             batch_out.eval({x: 3, y: 4}),
             np.zeros((2, 3, 4)),
         )
+
+    def test_vectorize_node_returning_apply_is_deprecated(self):
+        class OldStyleOp(Op):
+            def make_node(self, x):
+                return Apply(self, [x], [x.type()])
+
+            def perform(self, node, inputs, outputs):
+                outputs[0][0] = inputs[0]
+
+        @_vectorize_node.register(OldStyleOp)
+        def _vectorize_old_style_op(op, node, batched_x):
+            # Old API: return an Apply node instead of a list of variables
+            return op.make_node(batched_x)
+
+        old_style_op = OldStyleOp()
+        x = pt.scalar("x")
+        y = old_style_op(x)
+        new_x = pt.vector("new_x")
+
+        with pytest.warns(FutureWarning, match="Returning an Apply node"):
+            new_y = vectorize_graph(y, {x: new_x})
+
+        # The returned node is still used, for backwards compatibility
+        assert isinstance(new_y.owner.op, OldStyleOp)
+        assert equal_computations([new_y], [old_style_op(new_x)])
