@@ -139,19 +139,14 @@ def test_Cast(v, dtype):
     )
 
 
-@pytest.mark.parametrize(
-    "v, dtype",
-    [
-        ((pt.iscalar(), np.array(10, dtype="int32")), psb.float64),
-    ],
-)
-def test_reciprocal(v, dtype):
-    v, v_test = v
+def test_reciprocal():
+    v = pt.lscalar()
     g = psb.reciprocal(v)
     compare_numba_and_py(
         [v],
         [g],
-        [v_test],
+        [np.array(3, dtype="int64")],
+        assert_fn=np.testing.assert_equal,
     )
 
 

@@ -83,6 +83,12 @@ class TestComposite:
         fn = make_function(DualLinker().accept(g))
         assert fn(1.0, 2.0) == 1.5
 
+    def test_reciprocal_float64_python(self):
+        x = pt.dvector("x")
+        fn = pytensor.function([x], pt.reciprocal(x) + 1, mode=Mode("py", "fast_run"))
+        inputs = np.array([1e-200, 0.0, -0.0])
+        np.testing.assert_array_equal(fn(inputs), [1e200, np.inf, -np.inf])
+
     def test_shared_identity(self):
         x, y = floats("xy")
         c1 = Composite([x, y], [x + y])

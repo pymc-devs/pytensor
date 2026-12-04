@@ -389,12 +389,16 @@ def numba_funcify_Second(op, node, **kwargs):
 
 @register_scalar_funcify(Reciprocal)
 def numba_funcify_Reciprocal(op, node, **kwargs):
+    output_dtype = node.outputs[0].dtype
+    one = np.dtype(output_dtype).type(1)
+
     @numba_basic.numba_njit
     def reciprocal(x):
-        # This is how the C-backend implementation works
-        return np.divide(np.float32(1.0), x)
+        return np.divide(one, x)
 
-    return reciprocal, scalar_op_cache_key(op, cache_version=1)
+    return reciprocal, scalar_op_cache_key(
+        op, cache_version=2, output_dtype=output_dtype
+    )
 
 
 @register_scalar_funcify(Sigmoid)
