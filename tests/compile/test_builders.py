@@ -1,3 +1,4 @@
+import pickle
 from functools import partial
 
 import numpy as np
@@ -160,6 +161,22 @@ class TestOpFromGraph(unittest_tools.InferShapeTester):
         yv = np.ones((2, 2), dtype=config.floatX) * 3
         zv = np.ones((2, 2), dtype=config.floatX) * 5
         assert np.all(11.0 == fn(xv, yv, zv))
+
+    def test_pickle_after_differentiation(self):
+        x = scalar("x")
+        op = OpFromGraph([x], [x**2])
+        y = op(x)
+        tangent = pt.ones_like(x)
+        grad(y, x)
+        pushforward(y, x, tangent, use_op_pushforward=True)
+
+        restored_op = pickle.loads(pickle.dumps(op))
+        y = restored_op(x)
+        fn = function(
+            [x],
+            [y, grad(y, x), pushforward(y, x, tangent, use_op_pushforward=True)],
+        )
+        np.testing.assert_array_equal(fn(3), [9, 6, 6])
 
     @pytest.mark.parametrize(
         "cls_ofg", [OpFromGraph, partial(OpFromGraph, inline=True)]
