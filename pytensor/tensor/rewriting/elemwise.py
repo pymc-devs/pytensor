@@ -869,13 +869,15 @@ def local_useless_composite_outputs(fgraph, node):
         i for i, o_extern in enumerate(node.outputs) if fgraph.clients[o_extern]
     ]
     used_inner_outputs = [comp.outputs[i] for i in used_outputs_idxs]
-    comp_fgraph = FunctionGraph(
-        inputs=comp.inputs, outputs=used_inner_outputs, clone=False
-    )
+    if len(used_inner_outputs) == len(comp.outputs):
+        comp_fgraph = comp.fgraph
+    else:
+        comp_fgraph = FunctionGraph(
+            inputs=comp.inputs, outputs=used_inner_outputs, clone=False
+        )
+    clients = comp_fgraph.clients
     used_inputs_idxs = [
-        i
-        for i, i_intern in enumerate(comp_fgraph.inputs)
-        if comp_fgraph.clients[i_intern]
+        i for i, i_intern in enumerate(comp_fgraph.inputs) if clients.get(i_intern)
     ]
     used_inner_inputs = [comp.inputs[i] for i in used_inputs_idxs]
     if len(used_inner_inputs) < len(node.inputs) or len(used_inner_outputs) < len(

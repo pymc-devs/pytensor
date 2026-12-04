@@ -177,5 +177,8 @@ def is_eye_mul(x) -> None | tuple[TensorVariable, TensorVariable]:
 @node_rewriter([OpPattern(DimShuffle, is_left_expanded_matrix_transpose=True)])
 def useless_symmetric_transpose(fgraph, node):
     x = node.inputs[0]
+    rows, cols = x.type.shape[-2:]
+    if rows is not None and cols is not None and rows != cols:
+        return None
     if getattr(x.tag, "symmetric", False) or check_assumption(fgraph, x, SYMMETRIC):
         return [atleast_Nd(x, n=node.outputs[0].type.ndim)]
