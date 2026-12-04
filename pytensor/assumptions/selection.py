@@ -81,12 +81,12 @@ def _eye(key, op, feature, fgraph, node, input_states):
     """``eye(n, m, k)`` is a selection iff every column holds its one: ``m == 0``, or
     ``k <= 0`` and ``m - k <= n``."""
     n, m, k = node.inputs
-    if not isinstance(k, TensorConstant):
+    offset = k.unique_value if isinstance(k, TensorConstant) else None
+    if offset is None:
         return [FactState.UNKNOWN]
-    offset = k.data.item()
     if offset == 0 and n is m:
         return [FactState.TRUE]
-    rows, cols = node.outputs[0].type.shape
+    rows, cols = node.outputs[0].type.shape[-2:]
     if rows is None or cols is None:
         return [FactState.UNKNOWN]
     every_column_filled = cols == 0 or (offset <= 0 and cols - offset <= rows)
