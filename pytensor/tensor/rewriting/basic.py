@@ -1396,38 +1396,37 @@ def local_view_op(fgraph, node):
 @register_specialize
 @node_rewriter([Alloc])
 def local_merge_alloc(fgraph, node):
-    """
-    This rewriter takes care of the following cases:
+    """Merge nested Allocs, preserving shape checks for non-broadcastable axes::
 
-        Alloc(Alloc(m, x, 1, 1, 1), x, y, z, w) -> Alloc(m, x, y, z, w)
-        Alloc(Alloc(m, y, 1, 1), x, y, z, w) -> Alloc(m, x, y, z, w)
-        Alloc(Alloc(m, y1, 1, 1), x, y2, z, w) -> Alloc(m, x, assert(y1, y1==y2), z, w)
-
+    Alloc(Alloc(m, x, 1, 1, 1), x, y, z, w) -> Alloc(m, x, y, z, w)
+    Alloc(Alloc(m, y, 1, 1), x, y, z, w) -> Alloc(m, x, y, z, w)
+    Alloc(Alloc(m, y1, 1, 1), x, y2, z, w)
+        -> Alloc(m, x, Assert(y2, y1 == y2), z, w)
     """
-    if not (node.inputs[0].owner and isinstance(node.inputs[0].owner.op, Alloc)):
-        return False
-    inputs_outer = node.inputs
-    inputs_inner = node.inputs[0].owner.inputs
-    dims_outer = inputs_outer[1:]
-    dims_inner = inputs_inner[1:]
-    assert len(dims_inner) <= len(dims_outer)
-    # check if the pattern of broadcasting is matched, in the reversed ordering.
-    # The reverse ordering is needed when an Alloc add an implicit new
-    # broadcasted dimensions to its inputs[0]. Eg:
-    # Alloc(Alloc(m, y, 1, 1), x, y, z, w) -> Alloc(m, x, y, z, w)
-    for i, dim_inner in enumerate(reversed(dims_inner)):
-        dim_outer = dims_outer[-1 - i]
+    inner_alloc, *dims_outer = node.inputs
+    match inner_alloc.owner_op_and_inputs:
+        case (Alloc(), value, *dims_inner):
+            pass
+        case _:
+            return False
+
+    # Align dimensions from the right because the outer Alloc can add leading axes.
+    aligned_dims = zip(
+        reversed(dims_inner),
+        reversed(inner_alloc.type.shape),
+        reversed(dims_outer),
+        strict=False,
+    )
+    for offset, (dim_inner, static_size, dim_outer) in enumerate(aligned_dims):
+        if static_size == 1:
+            # The outer Alloc can broadcast a statically size-one axis.
+            continue
         if dim_inner == dim_outer:
             continue
-        if node.inputs[0].type.shape[-1 - i] == 1:
-            continue
-        dims_outer[-1 - i] = Assert(
-            "You have a shape error in your graph. To see a better"
-            " error message and a stack trace of where in your code"
-            " the error is created, use the PyTensor flags"
-            " optimizer=None or optimizer=fast_compile."
+        dims_outer[-1 - offset] = Assert(
+            f"Shape mismatch on axis {-1 - offset} of nested Allocs."
         )(dim_outer, eq(dim_outer, dim_inner))
-    return [alloc(inputs_inner[0], *dims_outer)]
+    return [alloc(value, *dims_outer)]
 
 
 @register_canonicalize
