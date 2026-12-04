@@ -61,9 +61,9 @@ def _eye_tridiagonal(key, op, feature, fgraph, node, input_states):
     square = eye_is_square(n, m)
     if square is not FactState.TRUE:
         return [square]
-    if not isinstance(k, TensorConstant):
+    offset = k.unique_value if isinstance(k, TensorConstant) else None
+    if offset is None:
         return [FactState.UNKNOWN]
-    offset = k.data.item()
     if abs(offset) <= 1:
         return [FactState.TRUE]
     return [eye_band_is_empty(node, offset)]

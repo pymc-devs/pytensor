@@ -398,6 +398,9 @@ def register_assumption(
     The decorated function is called as ``fn(key, op, feature, fgraph, node, input_states)``
     and must return a list of :class:`FactState` with one entry per node output.
 
+    With :class:`~pytensor.tensor.blockwise.Blockwise`, ``op`` can be the core Op
+    while ``node`` is the original Apply with leading batch axes.
+
     Parameters
     ----------
     key : AssumptionKey

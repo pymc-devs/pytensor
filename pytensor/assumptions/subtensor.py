@@ -10,7 +10,15 @@ from pytensor.assumptions.core import (
     register_assumption,
     true_if,
 )
+from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.subtensor import IncSubtensor
+
+
+def _indexed_ndim(node):
+    # A Blockwise core index list starts after the wrapper's batch axes.
+    if isinstance(node.op, Blockwise):
+        return len(node.op.inputs_sig[0])
+    return node.inputs[0].type.ndim
 
 
 def subtensor_propagates_matrix_property(
@@ -27,7 +35,7 @@ def subtensor_propagates_matrix_property(
     """
     if input_states[0] is not FactState.TRUE:
         return [FactState.UNKNOWN]
-    input_ndim = node.inputs[0].type.ndim
+    input_ndim = _indexed_ndim(node)
     if input_ndim < 2:
         return [FactState.UNKNOWN]
     idx_list = op.idx_list
@@ -56,7 +64,7 @@ def incsubtensor_propagates_matrix_property(
     An index that reaches into the core axes is left to the per-key rules (e.g.
     the diagonal-position write handled by ``indexes_diagonal``).
     """
-    base_ndim = node.inputs[0].type.ndim
+    base_ndim = _indexed_ndim(node)
     if base_ndim < 2:
         return [FactState.UNKNOWN]
     idx_list = op.idx_list

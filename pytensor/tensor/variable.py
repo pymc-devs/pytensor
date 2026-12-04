@@ -2,7 +2,6 @@ import copy
 import traceback as tb
 import warnings
 from collections.abc import Iterable
-from numbers import Number
 from typing import TypeVar
 
 import numpy as np
@@ -1013,7 +1012,7 @@ class TensorConstantSignature(tuple):
         return self._no_nan
 
 
-def get_unique_constant_value(x: TensorVariable) -> Number | None:
+def get_unique_constant_value(x: TensorVariable) -> np.ndarray | np.generic | None:
     """Return the unique value of a tensor, if there is one"""
     warnings.warn("get_unique_constant_value is deprecated.", FutureWarning)
     if isinstance(x, TensorConstant):
@@ -1047,7 +1046,7 @@ class TensorConstant(TensorVariable, Constant[_TensorTypeType]):
         return TensorConstantSignature((self.type, self.data))
 
     @property
-    def unique_value(self) -> Number | None:
+    def unique_value(self) -> np.ndarray | np.generic | None:
         """Return the unique value of a tensor, if there is one"""
         try:
             return self._unique_value
