@@ -450,15 +450,11 @@ def construct_function_ins_and_outs(
         for x, y in givens_pairs:
             if x in in_var_set:
                 raise RuntimeError(
-                    f"You are trying to replace variable '{x}' through the "
-                    "`givens` parameter, but this variable is an input to your "
-                    "function. Replacing inputs is currently forbidden because it "
-                    "has no effect. One way to modify an input `x` to a function "
-                    "evaluating f(x) is to define a new input `y` and use "
-                    "`pytensor.function([y], f(x), givens={x: g(y)})`. Another "
-                    "solution consists in using `pytensor.clone_replace`, e.g. like this: "
-                    "`pytensor.function([x], "
-                    "pytensor.clone_replace(f(x), replace={x: g(x)}))`."
+                    f"`givens` cannot replace '{x}' because it is a function input. "
+                    "Use a new input `y`, as in "
+                    "`pytensor.function([y], outputs, givens={x: g(y)})`. "
+                    "Or replace `x` in the outputs before compiling with "
+                    "`graph_replace` or `clone_replace` from `pytensor.graph.replace`."
                 )
 
     if not fgraph:
