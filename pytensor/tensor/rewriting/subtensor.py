@@ -2551,10 +2551,9 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
     # Bring v to its full natural shape so we can index the adv axis directly.
     natural_shape_v = [*slice_shapes[:adv_pos], n_write, *slice_shapes[adv_pos:]]
     v = alloc(v, *natural_shape_v)
-    # set_subtensor/inc_subtensor cast v to the buffer dtype internally; we need
-    # to do it explicitly so v[lookup] (and subsequent ops) match the output dtype.
+    # A set stores v cast to the buffer dtype; an inc stores base + v cast.
     out_dtype = node.outputs[0].type.dtype
-    if v.type.dtype != out_dtype:
+    if is_set and v.type.dtype != out_dtype:
         v = cast(v, out_dtype)
 
     write_coords = np.column_stack(write_arrs)  # (n_write, n_axes)
@@ -2624,7 +2623,7 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
             return [base_part]
 
         if covered.all():
-            out = base_part + index_adv(v, lookup)
+            out = cast(base_part + index_adv(v, lookup), out_dtype)
         else:
             covered_read = np.flatnonzero(covered)
             covered_write = lookup[covered]
@@ -2851,7 +2850,6 @@ def _sum_of_basic_write(fgraph, node):
     written = x[write_indices]
     if v.type.broadcastable != written.type.broadcastable:
         v = alloc(v, *get_simplified_shape(written, fgraph=fgraph))
-    v = cast(v, x_dtype)
 
     # Each integer index shifts the later axes of v one position to the left.
     dropped_axes = [
@@ -2860,7 +2858,10 @@ def _sum_of_basic_write(fgraph, node):
     v_axes = [
         axis - sum(dropped < axis for dropped in dropped_axes) for axis in sum_axes
     ]
-    sum_v = sum_op.clone(axis=v_axes)(v)
+    # A set stores v cast; an inc stores x + v cast, so v is summed in its own dtype
+    sum_v = (
+        sum_op.clone(axis=v_axes)(cast(v, x_dtype)) if is_set else v.sum(axis=v_axes)
+    )
     target = sum_op(x)[kept_indices]
     out = target.set(sum_v) if is_set else target.inc(sum_v)
     copy_stack_trace(old_out, out)

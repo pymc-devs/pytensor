@@ -2095,6 +2095,17 @@ class TestReadOfWriteConstantIndices:
         for stop_value in (0, 2):
             result.assert_eval(dx, dv, stop_value)
 
+    def test_inc_of_wider_float(self):
+        x, v = pt.vector("x", dtype="float32"), pt.vector("v", dtype="float64")
+        result = utt.RewriteTester(
+            [x, v],
+            [x[[0, 2]].inc(v)[[2, 0]]],
+            include=None,
+            custom_rewrite=local_advanced_read_of_write_constant_indices,
+        )
+        result.assert_graph(pt.cast(x[[2, 0]] + pt.alloc(v, 2)[[1, 0]], "float32"))
+        result.assert_eval(np.full(3, -(2.0**24), "float32"), np.full(2, 2.0**24 + 1))
+
     def test_inc_multi_axis_unique_const(self):
         """Multi-axis ``x[idx_a, idx_b].inc(v)[idx_a, idx_b]`` with
         unique-per-axis constant indices collapses to ``x[idx] + v``."""
@@ -2437,6 +2448,16 @@ class TestUnbuiltBasicWrite:
         # A float increment of integers truncates the sum, not the increment
         out = x[:, 1:3].inc(v).sum(axis=0, dtype="int8")
         self.rewrite([x, v], out).assert_graph(out)
+        # A wider float increment is added before it is rounded
+        x = pt.matrix("x", shape=(3, 4), dtype="float32")
+        values = [np.full((3, 4), -(2.0**24), "float32"), np.full((3, 2), 2.0**24 + 1)]
+        w = x[:, 1:3].inc(v)
+        result = self.rewrite([x, v], w.sum(axis=0), w[:, 2])
+        result.assert_graph(
+            x.sum(axis=0)[1:3].inc(v.sum(axis=0)),
+            pt.cast(x[:, 2] + v[:, 1], "float32"),
+        )
+        result.assert_eval(*values)
 
     def test_not_applied(self):
         x, v = pt.matrix("x", shape=(6, 9)), pt.matrix("v", shape=(6, 3))
