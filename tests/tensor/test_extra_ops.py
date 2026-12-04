@@ -1382,8 +1382,9 @@ def test_space_ops(op, dtype, start, stop, num_samples, endpoint, axis):
 
 def test_space_ops_symbolic_num():
     num = pt.lscalar("num")
-    start = np.array([1.0, 2.0])
-    stop = np.array([3.0, 4.0])
+    # Include negative endpoints to check that geomspace preserves their signs.
+    start = np.array([1.0, 2.0, -1.0])
+    stop = np.array([3.0, 4.0, -9.0])
     outputs = [
         op(start, stop, num=num, axis=-1)
         for op in (pt.linspace, pt.logspace, pt.geomspace)

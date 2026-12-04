@@ -1797,14 +1797,12 @@ def geomspace(
         axis=0,
         retstep=False,
     )
-    result = base**result
+    result = base**result * out_sign
 
     result = result[:1, ...].set(start)
     if endpoint:
         last = switch(gt(num, 1), -1, 1)
         result = result[last:, ...].set(stop)
-
-    result = result * out_sign
 
     if axis != 0:
         result = ptb.moveaxis(result, 0, axis)
