@@ -15,6 +15,19 @@ from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.utils import hash_from_code
 
 
+def upcast_discrete_reduction_dtype(dtype: str) -> str:
+    """Return the default output dtype for sum-like reductions."""
+    return {
+        "bool": "int64",
+        "int8": "int64",
+        "int16": "int64",
+        "int32": "int64",
+        "uint8": "uint64",
+        "uint16": "uint64",
+        "uint32": "uint64",
+    }.get(dtype, dtype)
+
+
 def as_tensor_variables(*inputs, resolve_dtypes=None):
     """Convert inputs together. See `pytensor.scalar.basic.as_variables`."""
     return as_variables(inputs, as_tensor_variable, resolve_dtypes)

@@ -137,22 +137,22 @@ is controlled by the value of the ``mode`` parameter.
 PyTensor defines the following modes by name:
 
 - ``'FAST_COMPILE'``: Apply just a few graph optimizations and only use Python implementations.
-- ``'FAST_RUN'``: Apply all optimizations and use C implementations where possible.
+- ``'FAST_RUN'``: Apply the full set of optimizations for the configured linker.
+  The default ``linker=auto`` selects Numba.
 - ``'DebugMode'``: Verify the correctness of all optimizations, and compare C and Python
     implementations. This mode can take much longer than the other modes, but can identify
     several kinds of problems.
 - ``'NanGuardMode'``: Same optimization as FAST_RUN, but :ref:`check if a node generate nans. <nanguardmode>`
 
-The default mode is typically ``FAST_RUN``, but it can be controlled via
-the configuration variable :attr:`config.mode`,
-which can be overridden by passing the keyword argument to
-:func:`pytensor.function <function.function>`.
+When no mode is passed to :func:`pytensor.function <function.function>`, PyTensor
+uses :attr:`config.mode`. Its default, ``'Mode'``, uses the configured optimizer
+and linker.
 
 ================= =============================================================== ===============================================================================
-short name        Full constructor                                                What does it do?
+short name        Mode selection                                                  What does it do?
 ================= =============================================================== ===============================================================================
 ``FAST_COMPILE``  ``compile.mode.Mode(linker='py', optimizer='fast_compile')``    Python implementations only, quick and cheap graph transformations
-``FAST_RUN``      ``compile.mode.Mode(linker='cvm', optimizer='fast_run')``       C implementations where available, all available graph transformations.
+``FAST_RUN``      ``compile.mode.get_mode('FAST_RUN')``                            Full optimization for the configured linker, which defaults to Numba.
 ``DebugMode``     ``compile.debugmode.DebugMode()``                               Both implementations where available, all available graph transformations.
 ================= =============================================================== ===============================================================================
 
@@ -170,7 +170,8 @@ A :class:`Mode` object is composed of two things: an optimizer and a linker. Som
 like `NanGuardMode` and `DebugMode`, add logic around the
 optimizer and linker. `DebugMode` uses its own linker.
 
-You can select which linker to use with the PyTensor flag :attr:`config.linker`.
+You can select which linker to use with the PyTensor flag :attr:`config.linker`,
+which defaults to ``auto`` and selects Numba.
 Here is a table to compare the different linkers.
 
 =============  =========  =================  =========  ===
@@ -178,7 +179,7 @@ linker         gc [#gc]_  Raise error by op  Overhead   Definition
 =============  =========  =================  =========  ===
 cvm            yes        yes                "++"       As c|py, but the runtime algo to execute the code is in c
 cvm_nogc       no         yes                "+"        As cvm, but without gc
-c|py [#cpy1]_  yes        yes                "+++"      Try C code. If none exists for an op, use Python
+c|py           yes        yes                "+++"      Try C code. If none exists for an op, use Python
 c|py_nogc      no         yes                "++"       As c|py, but without gc
 c              no         yes                "+"        Use only C code (if none available for an op, raise an error)
 py             yes        yes                "+++"      Use only Python code
@@ -191,7 +192,6 @@ DebugMode      no         yes                VERY HIGH  Make many checks on what
          Otherwise, their memory space used by the ops is kept between
          PyTensor function calls, in order not to
          reallocate memory, and lower the overhead (make it faster...).
-.. [#cpy1] Default
 
 
 For more detail, see :ref:`Mode<libdoc_compile_mode>` in the library.

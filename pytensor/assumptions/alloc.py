@@ -66,9 +66,11 @@ def eye_is_square(n, m) -> FactState:
     UNKNOWN while either remains symbolic."""
     if n is m:
         return FactState.TRUE
-    if isinstance(n, TensorConstant) and isinstance(m, TensorConstant):
-        return FactState.TRUE if n.data.item() == m.data.item() else FactState.FALSE
-    return FactState.UNKNOWN
+    rows = n.unique_value if isinstance(n, TensorConstant) else None
+    cols = m.unique_value if isinstance(m, TensorConstant) else None
+    if rows is None or cols is None:
+        return FactState.UNKNOWN
+    return FactState.TRUE if rows == cols else FactState.FALSE
 
 
 def eye_identity_rule(key, op, feature, fgraph, node, input_states) -> list[FactState]:
@@ -79,11 +81,12 @@ def eye_identity_rule(key, op, feature, fgraph, node, input_states) -> list[Fact
     and UNKNOWN while it is still symbolic.
     """
     n, m, k = node.inputs
-    if not isinstance(k, TensorConstant):
+    offset = k.unique_value if isinstance(k, TensorConstant) else None
+    if offset is None:
         return [FactState.UNKNOWN]
-    if k.data.item() == 0:
+    if offset == 0:
         return [eye_is_square(n, m)]
-    rows, cols = node.outputs[0].type.shape
+    rows, cols = node.outputs[0].type.shape[-2:]
     if rows is None or cols is None:
         return [FactState.UNKNOWN]
     return true_if(rows == cols == 0, else_false=True)
@@ -91,7 +94,7 @@ def eye_identity_rule(key, op, feature, fgraph, node, input_states) -> list[Fact
 
 def eye_band_is_empty(node, k: int) -> FactState:
     """Decide statically whether an :class:`Eye`'s ``k``-th diagonal is empty."""
-    rows, cols = node.outputs[0].type.shape
+    rows, cols = node.outputs[0].type.shape[-2:]
     if rows is None or cols is None:
         return FactState.UNKNOWN
     band_is_empty = rows == 0 or cols == 0 or k <= -rows or k >= cols
@@ -108,15 +111,15 @@ def eye_zero_or_identity_rule(
     neither symmetric nor diagonal.
     """
     n, m, k = node.inputs
-    if not isinstance(k, TensorConstant):
+    offset = k.unique_value if isinstance(k, TensorConstant) else None
+    if offset is None:
         return [FactState.UNKNOWN]
     square = eye_is_square(n, m)
     if square is FactState.FALSE:
         return [FactState.FALSE]
-    offset = k.data.item()
     if offset == 0:
         return [square]
-    return [eye_band_is_empty(node, offset)]
+    return [eye_band_is_empty(node, offset.item())]
 
 
 def alloc_diag_rule(rule):

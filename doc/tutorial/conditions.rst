@@ -8,12 +8,18 @@ IfElse vs Switch
 ================
 
 
-- Both ops build a condition over symbolic variables.
-- ``IfElse`` takes a *boolean* condition and two variables as inputs.
-- ``Switch`` takes a *tensor* as condition and two variables as inputs.
-  ``switch`` is an elementwise operation and is thus more general than ``ifelse``.
-- Whereas ``switch`` evaluates both *output* variables, ``ifelse`` is lazy and only
-  evaluates one variable with respect to the condition.
+``switch`` selects elementwise between two tensors and evaluates both branches.
+``ifelse`` uses a scalar condition to select an entire branch. Whether it skips
+computations in the other branch depends on the compilation mode.
+
+The ``vm`` and ``cvm`` linkers use a stack to request inputs as they are needed.
+They can skip shared computations whenever none of the selected branches needs them.
+
+Numba and JAX rely on a rewrite enabled in their standard compilation modes. The
+rewrite moves eligible computations into separate functions for each branch. At
+runtime, only the selected branch function runs. Computations that remain outside
+those functions, such as work shared by separate ``ifelse`` expressions, can still
+run eagerly. PyTorch and MLX evaluate both branches before selecting the result.
 
 **Example**
 
@@ -67,10 +73,6 @@ since it computes only one variable out of the two.
    $ python ifelse_switch.py
    time spent evaluating both values 0.6700 sec
    time spent evaluating one value 0.3500 sec
-
-Unless ``linker='vm'`` or ``linker='cvm'`` are used, ``ifelse`` will compute both
-variables and take the same computation time as ``switch``. Although the linker
-is not currently set by default to ``cvm``, it will be in the near future.
 
 There is no automatic rewrite replacing a ``switch`` with a
 broadcasted scalar to an ``ifelse``, as this is not always faster. See

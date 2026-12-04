@@ -41,7 +41,6 @@ def pytorch_typify_tensor(data, dtype=None, **kwargs):
         return torch.as_tensor(data, dtype=dtype)
 
 
-@pytorch_typify.register(slice)
 @pytorch_typify.register(NoneType)
 @pytorch_typify.register(np.number)
 def pytorch_typify_no_conversion_needed(data, **kwargs):

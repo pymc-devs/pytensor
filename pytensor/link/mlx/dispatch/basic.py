@@ -137,7 +137,6 @@ def mlx_typify_tensor(data, dtype=None, **kwargs):
     return _nan_safe_constant(np.asarray(data, order="C"), dtype=dtype)
 
 
-@mlx_typify.register(slice)
 @mlx_typify.register(NoneType)
 @mlx_typify.register(mx.array)
 def mlx_typify_no_conversion_needed(data, **kwargs):

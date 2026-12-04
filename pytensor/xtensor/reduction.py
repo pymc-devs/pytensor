@@ -16,7 +16,7 @@ REDUCE_DIM = str | Sequence[str] | EllipsisType | None
 
 
 class XReduce(XOp):
-    __slots__ = ("binary_op", "dims")
+    __props__ = ("binary_op", "dims")
 
     def __init__(self, binary_op, dims: Sequence[str]):
         super().__init__()

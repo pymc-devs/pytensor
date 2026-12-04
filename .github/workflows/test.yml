@@ -118,7 +118,7 @@ jobs:
             default-mode: "CVM"
             python-version: "3.13"
             os: "ubuntu-latest"
-          - part: ["jax link", "tests/link/jax"]
+          - part: ["jax link", "tests/link/jax pytensor/link/jax/ops.py"]
             install-jax: 1
             default-mode: "CVM"
             python-version: "3.14"

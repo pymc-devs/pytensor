@@ -869,6 +869,16 @@ class OpFromGraph(HasInnerFunction, Op):
 
         return ret
 
+    def __getstate__(self):
+        """Leave the generated derivative wrappers out of the pickle state."""
+        state = super().__getstate__()
+        cache_defaults = {"_lop_op_cache": {}, "_rop_op_cache": None}
+        # Python returns (instance_dict, slot_values) for subclasses with slots.
+        if isinstance(state, tuple):
+            dict_state, slot_state = state
+            return dict_state | cache_defaults, slot_state
+        return state | cache_defaults
+
     def clone(self):
         # The inner graph is immutable (a frozen ``FunctionGraph``), so there is
         # nothing to deep-clone -- mirror ``Composite.clone``.

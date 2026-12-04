@@ -23,6 +23,7 @@ from pytensor.tensor import TensorLike
 from pytensor.tensor.basic import (
     alloc,
     as_tensor_variable,
+    atleast_2d,
     cast,
     concatenate,
     constant,
@@ -1768,18 +1769,17 @@ def cov(m, y=None, rowvar=True, bias=False, ddof=None, fweights=None, aweights=N
 
     Parameters
     ==========
-    m : array_like
-        A 2-D array containing multiple variables and observations.
-        Each row of `m` represents a variable, and each column is
-        observations of all those variables.
-    y : array_like, optional
-        An additional set of variables and observations. `y` has the same form
-        as that of `m`.
+    m : TensorLike
+        A vector of observations for one variable, or a matrix of observations
+        for multiple variables.
+    y : TensorLike, optional
+        Additional variables measured on the same observations, given as a
+        vector or matrix.
     rowvar : bool, optional
         If `rowvar` is True (default), then each row represents a
         variable, with observations in the columns. Otherwise, the relationship
         is transposed: each column represents a variable, while the rows
-        contain observations.
+        contain observations. Vectors always represent one variable.
     bias : bool, optional
         Default normalization (False) is by ``(N - 1)``, where ``N`` is the
         number of observations given (unbiased estimate). If `bias` is True, then
@@ -1800,12 +1800,16 @@ def cov(m, y=None, rowvar=True, bias=False, ddof=None, fweights=None, aweights=N
     if aweights is not None:
         raise NotImplementedError("aweights are not implemented")
 
-    if not rowvar and m.shape[0] != 1:
-        m = m.T
+    m = as_tensor_variable(m)
+    if m.ndim not in (1, 2):
+        raise ValueError("m must be a vector or matrix")
+    m = atleast_2d(m if rowvar else m.T)
 
     if y is not None:
-        if not rowvar and y.shape[0] != 1:
-            y = y.T
+        y = as_tensor_variable(y)
+        if y.ndim not in (1, 2):
+            raise ValueError("y must be a vector or matrix")
+        y = atleast_2d(y if rowvar else y.T)
         m = concatenate((m, y), axis=0)
 
     if ddof is None:
@@ -1815,7 +1819,7 @@ def cov(m, y=None, rowvar=True, bias=False, ddof=None, fweights=None, aweights=N
             ddof = 0
 
     # Determine the normalization
-    fact = m.shape[1] - ddof
+    fact = maximum(m.shape[1] - ddof, 0)
 
     m -= m.mean(axis=1, keepdims=1)
     c = m.dot(m.T)

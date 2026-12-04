@@ -35,9 +35,9 @@ def _eye_lower(key, op, feature, fgraph, node, input_states):
     # Eye is lower triangular when its diagonal sits on or below the main one,
     # or when a diagonal above it misses the shape, leaving all zeros.
     k = node.inputs[2]
-    if not isinstance(k, TensorConstant):
+    offset = k.unique_value if isinstance(k, TensorConstant) else None
+    if offset is None:
         return [FactState.UNKNOWN]
-    offset = k.data.item()
     if offset <= 0:
         return [FactState.TRUE]
     return [eye_band_is_empty(node, offset)]
@@ -48,9 +48,9 @@ def _eye_upper(key, op, feature, fgraph, node, input_states):
     # Eye is upper triangular when its diagonal sits on or above the main one,
     # or when a diagonal below it misses the shape, leaving all zeros.
     k = node.inputs[2]
-    if not isinstance(k, TensorConstant):
+    offset = k.unique_value if isinstance(k, TensorConstant) else None
+    if offset is None:
         return [FactState.UNKNOWN]
-    offset = k.data.item()
     if offset >= 0:
         return [FactState.TRUE]
     return [eye_band_is_empty(node, offset)]

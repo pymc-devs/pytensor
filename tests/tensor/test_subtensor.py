@@ -1697,6 +1697,8 @@ def test_take_basic():
         ((4, 5, 6), np.array([[1, 2, 3], [1, 2, 3]]), 1, None),
         ((4, 5, 6), np.array([[1, 2, 3], [5, 6, 7]]), 1, "clip"),
         ((4, 5, 6), np.array([[1, 2, 3], [5, 6, 7]]), 1, "wrap"),
+        ((2, 3), np.array([-1, 7]), None, "clip"),
+        ((2, 3), np.array([-1, 7]), None, "wrap"),
     ],
 )
 def test_take_cases(a_shape, index, axis, mode):
@@ -3019,7 +3021,6 @@ class TestInferShape(utt.InferShapeTester):
 
     def test_advanced_subtensor_constant_slice(self):
         x = dmatrix("x")
-        # Use Python slice directly instead of as_symbolic(slice())
         constant_slice = slice(1, None, None)
         adv_indices = ptb.constant(np.zeros((2, 3)), dtype="int")
         y = advanced_subtensor(x, constant_slice, adv_indices)
@@ -3028,7 +3029,7 @@ class TestInferShape(utt.InferShapeTester):
 
 def test_basic_shape():
     test_shape = (5, 4)
-    test_indices = (slice(1, 3, None),)  # Python slice instead of make_slice()
+    test_indices = (slice(1, 3, None),)
     res = basic_shape(test_shape, test_indices)
     assert tuple(r.eval() for r in res) == (2,)
 

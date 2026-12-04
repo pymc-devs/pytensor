@@ -9,6 +9,7 @@ import pytensor.sparse.math
 import pytensor.tensor as pt
 from pytensor import sparse
 from pytensor.compile.io import In
+from pytensor.compile.mode import Mode
 from pytensor.configdefaults import config
 from pytensor.gradient import GradientError
 from pytensor.graph.basic import Apply
@@ -42,6 +43,8 @@ from pytensor.sparse.basic import (
     clean,
     construct_sparse_from_list,
     csc_from_dense,
+    csm_data,
+    csm_indices,
     csm_properties,
     csr_from_dense,
     dense_from_sparse,
@@ -560,6 +563,28 @@ class TestCsmProperties:
                 assert np.all(indices == spmat.indices)
                 assert np.all(indptr == spmat.indptr)
                 assert np.all(shape == spmat.shape)
+
+    def test_merge_sparse_constants(self):
+        explicit_zero = scipy_sparse.csr_matrix(([0.0], ([0], [0])), shape=(1, 1))
+        implicit_zero = scipy_sparse.csr_matrix((1, 1), dtype="float64")
+        first = scipy_sparse.csr_matrix([[1.0]])
+        second = scipy_sparse.csr_matrix([[1.0000005]])
+
+        f = pytensor.function(
+            [],
+            [
+                csm_indices(implicit_zero),
+                csm_indices(explicit_zero),
+                csm_data(first),
+                csm_data(second),
+            ],
+            mode=Mode(linker="py", optimizer="merge"),
+        )
+        implicit_indices, explicit_indices, first_data, second_data = f()
+        np.testing.assert_array_equal(implicit_indices, [])
+        np.testing.assert_array_equal(explicit_indices, [0])
+        np.testing.assert_array_equal(first_data, [1.0])
+        np.testing.assert_array_equal(second_data, [1.0000005])
 
 
 class TestCsm:

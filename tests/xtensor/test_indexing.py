@@ -58,6 +58,17 @@ def test_basic_indexing(labeled, indices):
     xr_assert_allclose(res, expected_res)
 
 
+def test_indexing_with_symbolic_slice_bounds():
+    x = xtensor(dims=("a", "b"), shape=(5, 3))
+    stop = tensor("stop", dtype="int64", shape=())
+    step = tensor("step", dtype="int64", shape=())
+    view = x[:stop:step, 1]
+    fn = xr_function([x, stop, step], view)
+    x_value = xr_arange_like(x)
+    xr_assert_allclose(fn(x_value, 4, 2), x_value[:4:2, 1])
+    xr_assert_allclose(fn(x_value, 1, -1), x_value[:1:-1, 1])
+
+
 def test_single_vector_indexing_on_existing_dim():
     x = xtensor(dims=("a", "b"), shape=(3, 5))
     idx = tensor("idx", dtype=int, shape=(4,))

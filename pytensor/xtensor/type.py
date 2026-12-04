@@ -587,7 +587,7 @@ class XTensorVariable(Variable[_XTensorTypeType, OptionalApplyType]):
             )
 
         x, *idxs = self.owner.inputs
-        return px.indexing.index_assignment(x, value, *idxs)
+        return px.indexing.IndexUpdate("set", self.owner.op.idx_list)(x, value, *idxs)
 
     def inc(self, value):
         """Return a copy of the variable indexed by self with the indexed values incremented by value.
@@ -640,7 +640,7 @@ class XTensorVariable(Variable[_XTensorTypeType, OptionalApplyType]):
             )
 
         x, *idxs = self.owner.inputs
-        return px.indexing.index_increment(x, value, *idxs)
+        return px.indexing.IndexUpdate("inc", self.owner.op.idx_list)(x, value, *idxs)
 
     def _head_tail_or_thin(
         self,
@@ -902,11 +902,11 @@ class XTensorVariable(Variable[_XTensorTypeType, OptionalApplyType]):
         """
         return px.shape.transpose(self, *dim, missing_dims=missing_dims)
 
-    def stack(self, dim, **dims):
+    def stack(self, dim=None, **dims):
         """Stack existing dimensions into a single new dimension."""
         return px.shape.stack(self, dim, **dims)
 
-    def unstack(self, dim, **dims):
+    def unstack(self, dim=None, **dims):
         """Unstack a dimension into multiple dimensions of a given size.
 
         Because XTensorVariables don't have coords, this operation requires the sizes of each unstacked dimension to be specified.

@@ -21,6 +21,7 @@ def test_none_Constant():
     assert o1.equals(NoneConst)
     assert NoneConst.equals(o2)
     assert o2.equals(NoneConst)
+    assert as_symbolic(None) is NoneConst
 
     # This trigger equals that returned the wrong answer in the past.
     import pickle
@@ -33,21 +34,3 @@ def test_none_Constant():
         kwargs = {"mode": "FAST_RUN"}
     f = pytensor.function([x], [y], **kwargs)
     pickle.loads(pickle.dumps(f))
-
-
-def test_as_symbolic():
-    # Remove this when xtensor is not using symbolic slices
-    from pytensor.tensor.type import iscalar
-    from pytensor.tensor.type_other import SliceConstant, slicetype
-
-    res = as_symbolic(None)
-    assert res is NoneConst
-
-    res = as_symbolic(slice(1, 2))
-    assert isinstance(res, SliceConstant)
-    assert res.type == slicetype
-    assert res.data == slice(1, 2)
-
-    i = iscalar()
-    res = as_symbolic(slice(i))
-    assert res.owner is not None

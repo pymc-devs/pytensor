@@ -2,7 +2,6 @@ import copy
 import traceback as tb
 import warnings
 from collections.abc import Iterable
-from numbers import Number
 from typing import TypeVar
 
 import numpy as np
@@ -930,10 +929,14 @@ class TensorConstantSignature(tuple):
         # come last because they are the most expensive checks.
         if self.has_nan:
             other.no_nan  # Ensure has_nan is computed.
+            if not other.has_nan or self.sum != other.sum:
+                return False
+            if d0.dtype.kind == "c":
+                return np.array_equal(
+                    d0.real, d1.real, equal_nan=True
+                ) and np.array_equal(d0.imag, d1.imag, equal_nan=True)
             return (
-                other.has_nan
-                and self.sum == other.sum
-                and (self.no_nan.mask == other.no_nan.mask).all()
+                (self.no_nan.mask == other.no_nan.mask).all()
                 and
                 # Note that the second test below (==) may crash e.g. for
                 # a single scalar NaN value, so we do not run it when all
@@ -1009,7 +1012,7 @@ class TensorConstantSignature(tuple):
         return self._no_nan
 
 
-def get_unique_constant_value(x: TensorVariable) -> Number | None:
+def get_unique_constant_value(x: TensorVariable) -> np.ndarray | np.generic | None:
     """Return the unique value of a tensor, if there is one"""
     warnings.warn("get_unique_constant_value is deprecated.", FutureWarning)
     if isinstance(x, TensorConstant):
@@ -1043,7 +1046,7 @@ class TensorConstant(TensorVariable, Constant[_TensorTypeType]):
         return TensorConstantSignature((self.type, self.data))
 
     @property
-    def unique_value(self) -> Number | None:
+    def unique_value(self) -> np.ndarray | np.generic | None:
         """Return the unique value of a tensor, if there is one"""
         try:
             return self._unique_value

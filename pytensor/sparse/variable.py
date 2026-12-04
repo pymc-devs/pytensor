@@ -438,13 +438,20 @@ class SparseVariable(_sparse_py_operators, TensorVariable):  # type: ignore[misc
 
 class SparseConstantSignature(tuple):
     def __eq__(self, other):
-        (a, b), (x, y) = self, other
+        if type(self) is not type(other):
+            return False
+        left_type, left = self
+        right_type, right = other
         return (
-            a == x
-            and (b.dtype == y.dtype)
-            and (type(b) is type(y))
-            and (b.shape == y.shape)
-            and (abs(b - y).sum() < 1e-6 * b.nnz)
+            left_type == right_type
+            and type(left) is type(right)
+            and left.shape == right.shape
+            and left.indices.dtype == right.indices.dtype
+            and left.indptr.dtype == right.indptr.dtype
+            and left.data.dtype == right.data.dtype
+            and np.array_equal(left.indices, right.indices)
+            and np.array_equal(left.indptr, right.indptr)
+            and np.array_equal(left.data, right.data)
         )
 
     def __ne__(self, other):

@@ -83,6 +83,12 @@ class TestComposite:
         fn = make_function(DualLinker().accept(g))
         assert fn(1.0, 2.0) == 1.5
 
+    def test_reciprocal_float64_python(self):
+        x = pt.dvector("x")
+        fn = pytensor.function([x], pt.reciprocal(x) + 1, mode=Mode("py", "fast_run"))
+        inputs = np.array([1e-200, 0.0, -0.0])
+        np.testing.assert_array_equal(fn(inputs), [1e200, np.inf, -np.inf])
+
     def test_shared_identity(self):
         x, y = floats("xy")
         c1 = Composite([x, y], [x + y])
@@ -485,6 +491,16 @@ def test_constant():
     c = constant(2, dtype="float32")
     assert c.name is None
     assert c.dtype == "float32"
+
+
+def test_complex_nan_constant_signature():
+    value = complex(np.nan, 1)
+    signature = constant(value).signature()
+    same_signature = constant(value).signature()
+    assert signature == same_signature
+    assert hash(signature) == hash(same_signature)
+    assert not (signature == constant(complex(np.nan, 2)).signature())
+    assert not (signature == constant(complex(1, np.nan)).signature())
 
 
 @pytensor.config.change_flags(cast_policy="numpy+floatX", floatX="float64")

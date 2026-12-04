@@ -46,10 +46,6 @@ Graph
 
    Alias for :func:`pytensor.compile.maker.function`
 
-.. autofunction:: pytensor.clone_replace(...)
-
-   Alias for :func:`pytensor.graph.basic.clone_replace`
-
 Control flow
 ============
 

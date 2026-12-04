@@ -111,6 +111,7 @@ from pytensor.tensor.rewriting.math import (
     is_1pexp,
     local_add_canonizer,
     local_careduce_of_dimshuffle,
+    local_div_by_one,
     local_div_switch_sink,
     local_grad_log_erfc_neg,
     local_greedy_distributor,
@@ -4151,9 +4152,8 @@ class TestIntDivByOne:
         ]
         assert len(divs) == 0
 
-    def test2(self):
-        # Simple test case for removing dividing by 1
-        y = tensor4("y")
+    def test_divide_by_scalar_one(self):
+        y = tensor4("y", dtype="int64")
         z = y // 1
         f = function([y], z, mode=self.mode)
         graph = f.maker.fgraph.toposort()
@@ -4165,10 +4165,9 @@ class TestIntDivByOne:
         ]
         assert len(divs) == 0
 
-    def test3(self):
-        # Simple test case for removing dividing by a tensor of ones
-        y = tensor4("y")
-        z = y // np.ones((2, 2, 2, 2))
+    def test_divide_by_ones(self):
+        y = tensor4("y", dtype="int64")
+        z = y // np.ones((2, 2, 2, 2), dtype="int64")
         f = function([y], z, mode=self.mode)
         graph = f.maker.fgraph.toposort()
         divs = [
@@ -4178,6 +4177,18 @@ class TestIntDivByOne:
             and isinstance(node.op.scalar_op, ps.IntDiv)
         ]
         assert len(divs) == 0
+
+    def test_keep_float_floor_division(self):
+        x = dscalar("x")
+        out = x // 1
+
+        result = RewriteTester(
+            [x], [out], include=None, custom_rewrite=local_div_by_one
+        )
+        # Floor division by one must stay in the graph for floating-point outputs.
+        result.assert_graph(out)
+        result.assert_eval(3.5)
+        result.assert_eval(-3.5)
 
 
 @pytest.mark.parametrize("t", [scalar, ivector, ftensor4])

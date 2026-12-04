@@ -223,6 +223,24 @@ class TestCumOp(utt.InferShapeTester):
             assert np.allclose(np.cumsum(a, axis=axis), s)
             assert np.allclose(np.cumprod(a, axis=axis), p)
 
+    @pytest.mark.parametrize("dtype", ["bool", "int8", "uint8", "float32"])
+    def test_dtype_promotion(self, dtype):
+        x = matrix(dtype=dtype)
+        a = np.array([[100, 100, 2], [0, 2, 0]], dtype=dtype)
+        expected_dtype = x.sum().dtype
+        outputs = [cumsum(x), cumprod(x), cumsum(x, axis=1), cumprod(x, axis=1)]
+        assert all(out.dtype == expected_dtype for out in outputs)
+
+        expected = [
+            np.cumsum(a, dtype=expected_dtype),
+            np.cumprod(a, dtype=expected_dtype),
+            np.cumsum(a, axis=1, dtype=expected_dtype),
+            np.cumprod(a, axis=1, dtype=expected_dtype),
+        ]
+        f = pytensor.function([x], outputs)
+        for actual, ref in zip(f(a), expected, strict=True):
+            np.testing.assert_array_equal(actual, ref, strict=True)
+
     def test_infer_shape(self):
         x = tensor3("x")
         a = np.random.random((3, 5, 2)).astype(config.floatX)
@@ -1098,6 +1116,11 @@ class TestRavelMultiIndex(utt.InferShapeTester):
             ravel_multi_index(((3, 4),), ((3, 4),))
 
 
+def test_broadcast_shape_no_inputs():
+    assert broadcast_shape() == ()
+    assert broadcast_shape(arrays_are_shapes=True) == ()
+
+
 def test_broadcast_shape_basic():
     def shape_tuple(x, use_bcast=True):
         if use_bcast:
@@ -1355,6 +1378,22 @@ def test_space_ops(op, dtype, start, stop, num_samples, endpoint, axis):
         atol=1e-6 if config.floatX.endswith("64") else 1e-4,
         rtol=1e-6 if config.floatX.endswith("64") else 1e-4,
     )
+
+
+def test_space_ops_symbolic_num():
+    num = pt.lscalar("num")
+    # Include negative endpoints to check that geomspace preserves their signs.
+    start = np.array([1.0, 2.0, -1.0])
+    stop = np.array([3.0, 4.0, -9.0])
+    outputs = [
+        op(start, stop, num=num, axis=-1)
+        for op in (pt.linspace, pt.logspace, pt.geomspace)
+    ]
+    fn = function([num], outputs)
+
+    for count in (0, 1, 3):
+        for actual, np_op in zip(fn(count), (np.linspace, np.logspace, np.geomspace)):
+            np.testing.assert_allclose(actual, np_op(start, stop, num=count, axis=-1))
 
 
 @pytest.mark.parametrize("dtype", [None, "int64"])

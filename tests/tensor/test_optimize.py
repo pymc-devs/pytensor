@@ -682,7 +682,7 @@ def test_optimize_grad_disconnected_non_numerical_inp(optimize_op):
                 disconnected_type(),
             ]
 
-    # We could try to use real types like NoneTypeT or SliceType, but this is more robust to future API changes
+    # A test-local type keeps this independent of PyTensor's built-in types.
     str_type = StrType()
     smile_or_frown = SmileOrFrown()
 
