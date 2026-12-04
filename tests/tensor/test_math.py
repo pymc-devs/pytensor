@@ -3049,6 +3049,24 @@ def test_cov():
             f(data, y_val), np.cov(data, rowvar=rowvar, y=y_val, bias=bias, ddof=ddof)
         )
 
+    x = vector("x")
+    y = vector("y")
+    data = np.array([1, 2, 3], dtype=config.floatX)
+    y_val = np.array([3, 2, 1], dtype=config.floatX)
+    f = function([x, y], [cov(x, rowvar=False), cov(x, y, rowvar=False)])
+    variance, covariance = f(data, y_val)
+
+    # A single vector represents one variable even with rowvar=False.
+    assert variance.ndim == 0
+    np.testing.assert_allclose(variance, np.cov(data, rowvar=False))
+
+    # The second vector adds a variable and its covariance with the first.
+    np.testing.assert_allclose(covariance, np.cov(data, y_val, rowvar=False))
+
+    # Zero observations with the default ddof=1 give an undefined variance.
+    empty_variance, _ = f(data[:0], y_val[:0])
+    assert np.isnan(empty_variance)
+
 
 def test_ptp():
     # Should return 0 for all scalar
