@@ -173,8 +173,13 @@ def _multi_svd_norm(
 
     """
     y = ptb.moveaxis(x, (row_axis, col_axis), (-2, -1))
-    result = reduce_op(svd(y, compute_uv=False), axis=-1)
+    result = reduce_op(svd(y, compute_uv=False), -1)
     return result
+
+
+def _max_norm(x, axis):
+    # A norm is non-negative: max over an empty axis is 0 (as in NumPy), not -inf
+    return ptm.maximum(ptm.max(x, axis=axis), 0)
 
 
 VALID_ORD = Literal["fro", "f", "nuc", "inf", "-inf", 0, 1, -1, 2, -2]
@@ -277,7 +282,9 @@ def norm(
         if ord is None or (ord in ["fro", "f"] and core_ndim == 2):
             ret = ptm.sqrt(ptm.sum((x.conj() * x).real, axis=axis, keepdims=keepdims))
         elif (ord == "inf") or (ord == np.inf):
-            ret = ptm.max(ptm.abs(x), axis=axis, keepdims=keepdims)
+            ret = _max_norm(ptm.abs(x), axis)
+            if keepdims:
+                ret = ptb.expand_dims(ret, axis)
         elif (ord == "-inf") or (ord == -np.inf):
             ret = ptm.min(ptm.abs(x), axis=axis, keepdims=keepdims)
         elif ord == 0:
@@ -305,7 +312,7 @@ def norm(
         elif (ord == "inf") or (ord == np.inf):
             if row_axis > col_axis:
                 row_axis -= 1
-            ret = ptm.max(ptm.sum(ptm.abs(x), axis=col_axis), axis=row_axis)
+            ret = _max_norm(ptm.sum(ptm.abs(x), axis=col_axis), row_axis)
 
         elif (ord == "-inf") or (ord == -np.inf):
             if row_axis > col_axis:
@@ -315,7 +322,7 @@ def norm(
         elif ord == 1:
             if col_axis > row_axis:
                 col_axis -= 1
-            ret = ptm.max(ptm.sum(ptm.abs(x), axis=row_axis), axis=col_axis)
+            ret = _max_norm(ptm.sum(ptm.abs(x), axis=row_axis), col_axis)
 
         elif ord == -1:
             if col_axis > row_axis:
@@ -323,7 +330,7 @@ def norm(
             ret = ptm.min(ptm.sum(ptm.abs(x), axis=row_axis), axis=col_axis)
 
         elif ord == 2:
-            ret = _multi_svd_norm(x, row_axis, col_axis, ptm.max)
+            ret = _multi_svd_norm(x, row_axis, col_axis, _max_norm)
 
         elif ord == -2:
             ret = _multi_svd_norm(x, row_axis, col_axis, ptm.min)

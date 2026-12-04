@@ -136,6 +136,23 @@ class TestNorm:
             assert result.shape == expected.shape
             utt.assert_allclose(result, expected)
 
+    @pytest.mark.parametrize("ord", [np.inf, 1, 2])
+    @pytest.mark.parametrize("axis", [None, 0, 1, (0, 1)])
+    @pytest.mark.parametrize("keepdims", [True, False])
+    def test_max_based_norm_empty_axis(self, ord, axis, keepdims):
+        x = matrix("x")
+        f = function([x], norm(x, ord=ord, axis=axis, keepdims=keepdims))
+        for shape in [(0, 3), (3, 0), (2, 3)]:
+            values = np.random.default_rng(utt.fetch_seed()).standard_normal(shape)
+            values = values.astype(config.floatX)
+            try:
+                expected = np.linalg.norm(values, ord=ord, axis=axis, keepdims=keepdims)
+            except ValueError:
+                continue
+            result = f(values)
+            assert result.shape == expected.shape
+            utt.assert_allclose(result, expected)
+
     @pytest.mark.parametrize(
         "ord",
         [None, np.inf, -np.inf, 1, -1, 2, -2],
