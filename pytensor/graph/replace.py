@@ -316,6 +316,7 @@ def vectorize_graph(
         vect_inputs = [vect_vars.get(inp, inp) for inp in node.inputs]
 
         vect_node_or_outputs = _vectorize_node(node.op, node, *vect_inputs)
+        vect_outputs: Sequence[Variable]
         if isinstance(vect_node_or_outputs, Apply):
             # Compatibility with the old API
             warnings.warn(
