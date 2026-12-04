@@ -230,6 +230,45 @@ class Blockwise(COp):
 
         super().__init__(**kwargs)
 
+    def _core_inputs(
+        self,
+        inputs: Sequence[TensorVariable],
+        *,
+        propagate_unbatched_core_inputs: bool = False,
+    ) -> tuple[list[TensorVariable], list[TensorVariable]]:
+        """The variables the core op is applied to for the batched `inputs`, and
+        the new variables among them that stand for the batched ones.
+
+        Each input becomes a new variable of its core type. With
+        `propagate_unbatched_core_inputs`, an input whose batch axes are all
+        broadcastable is used itself, without them, instead. For example, with
+        signature "(m),(m)->()", inputs of shapes (5, 3) and (1, 3) give a new
+        variable of shape (3,) and the second input squeezed to shape (3,).
+
+        Backends use the first list to build the core graph between these variables
+        and what the core op's `make_node` returns, which can differ from the core
+        node's inputs when `make_node` converts them."""
+        core_inputs = []
+        core_dummy_inputs = []
+        for i, (inp, sig) in enumerate(zip(inputs, self.inputs_sig, strict=True)):
+            if inp.type.ndim < len(sig):
+                raise ValueError(
+                    f"Input {i} {inp} has insufficient core dimensions for signature {self.signature}"
+                )
+            # ndim_supp = 0 case
+            inp_ndim = inp.type.ndim
+            batch_ndim = inp_ndim - len(sig)
+            core_shape = inp.type.shape[batch_ndim:]
+            if propagate_unbatched_core_inputs and all(
+                inp.type.broadcastable[:batch_ndim]
+            ):
+                core_inputs.append(_squeeze_left(inp, batch_ndim))
+            else:
+                dummy_inp = tensor(dtype=inp.type.dtype, shape=core_shape)
+                core_inputs.append(dummy_inp)
+                core_dummy_inputs.append(dummy_inp)
+        return core_inputs, core_dummy_inputs
+
     @overload
     def _create_dummy_core_node(
         self,
@@ -255,25 +294,9 @@ class Blockwise(COp):
         propagate_unbatched_core_inputs: bool = False,
         return_dummy_inputs: bool = False,
     ) -> Apply | tuple[Apply, list[TensorVariable]]:
-        core_inputs = []
-        core_dummy_inputs = []
-        for i, (inp, sig) in enumerate(zip(inputs, self.inputs_sig, strict=True)):
-            if inp.type.ndim < len(sig):
-                raise ValueError(
-                    f"Input {i} {inp} has insufficient core dimensions for signature {self.signature}"
-                )
-            # ndim_supp = 0 case
-            inp_ndim = inp.type.ndim
-            batch_ndim = inp_ndim - len(sig)
-            core_shape = inp.type.shape[batch_ndim:]
-            if propagate_unbatched_core_inputs and all(
-                inp.type.broadcastable[:batch_ndim]
-            ):
-                core_inputs.append(_squeeze_left(inp, batch_ndim))
-            else:
-                dummy_inp = tensor(dtype=inp.type.dtype, shape=core_shape)
-                core_inputs.append(dummy_inp)
-                core_dummy_inputs.append(dummy_inp)
+        core_inputs, core_dummy_inputs = self._core_inputs(
+            inputs, propagate_unbatched_core_inputs=propagate_unbatched_core_inputs
+        )
 
         core_node = self.core_op.make_node(*core_inputs)
 
