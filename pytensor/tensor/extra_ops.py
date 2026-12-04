@@ -1608,7 +1608,8 @@ def _linspace_core(
     step = delta / div
     samples = switch(gt(div, 0), samples * delta / div + start, samples * delta + start)
     if endpoint:
-        samples = switch(gt(num, 1), set_subtensor(samples[-1, ...], stop), samples)
+        last = switch(gt(num, 1), -1, 1)
+        samples = samples[last:, ...].set(stop)
 
     if axis != 0:
         samples = ptb.moveaxis(samples, 0, axis)
@@ -1798,9 +1799,10 @@ def geomspace(
     )
     result = base**result
 
-    result = switch(gt(num, 0), set_subtensor(result[0, ...], start), result)
+    result = result[:1, ...].set(start)
     if endpoint:
-        result = switch(gt(num, 1), set_subtensor(result[-1, ...], stop), result)
+        last = switch(gt(num, 1), -1, 1)
+        result = result[last:, ...].set(stop)
 
     result = result * out_sign
 
