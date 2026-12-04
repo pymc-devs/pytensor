@@ -39,6 +39,18 @@ def test_jax_Dimshuffle():
     x = pt_elemwise.DimShuffle(input_ndim=2, new_order=(0,))(a_pt)
     compare_jax_and_py([a_pt], [x], [np.c_[[1.0, 2.0, 3.0, 4.0]].astype(config.floatX)])
 
+    # Multiple augmented dimensions
+    a_pt = tensor(dtype=config.floatX, shape=(None, None))
+    x = pt_elemwise.DimShuffle(input_ndim=2, new_order=("x", 0, "x", 1, "x"))(a_pt)
+    compare_jax_and_py([a_pt], [x], [np.arange(6).reshape(2, 3).astype(config.floatX)])
+
+    # Drop, transpose and augment
+    a_pt = tensor(dtype=config.floatX, shape=(1, None, 1, None))
+    x = pt_elemwise.DimShuffle(input_ndim=4, new_order=("x", 3, 1))(a_pt)
+    compare_jax_and_py(
+        [a_pt], [x], [np.arange(8).reshape(1, 2, 1, 4).astype(config.floatX)]
+    )
+
 
 def test_jax_CAReduce():
     a_pt = vector("a")

@@ -74,15 +74,22 @@ def jax_funcify_CAReduce(op, **kwargs):
 
 @jax_funcify.register(DimShuffle)
 def jax_funcify_DimShuffle(op, **kwargs):
+    # The transposition moves the dropped dimensions to the end, so they can
+    # be removed with `squeeze` (and new dimensions added with `expand_dims`)
+    # instead of a `reshape`, as suggested in
+    # https://jax.readthedocs.io/en/latest/_autosummary/jax.lax.reshape.html
+    drop = tuple(range(len(op.shuffle), op.input_ndim))
+
     def dimshuffle(x):
         res = jnp.transpose(x, op._transposition)
 
-        shape = list(res.shape[: len(op.shuffle)])
+        if op.drop:
+            res = jax.lax.squeeze(res, drop)
 
-        for augm in op.augment:
-            shape.insert(augm, 1)
+        if op.augment:
+            res = jax.lax.expand_dims(res, op.augment)
 
-        return jnp.reshape(res, shape)
+        return res
 
     return dimshuffle
 
