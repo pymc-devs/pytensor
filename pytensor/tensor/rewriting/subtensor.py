@@ -2551,10 +2551,9 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
     # Bring v to its full natural shape so we can index the adv axis directly.
     natural_shape_v = [*slice_shapes[:adv_pos], n_write, *slice_shapes[adv_pos:]]
     v = alloc(v, *natural_shape_v)
-    # set_subtensor/inc_subtensor cast v to the buffer dtype internally; we need
-    # to do it explicitly so v[lookup] (and subsequent ops) match the output dtype.
+    # A set stores v cast to the buffer dtype. An increment casts after adding.
     out_dtype = node.outputs[0].type.dtype
-    if v.type.dtype != out_dtype:
+    if is_set and v.type.dtype != out_dtype:
         v = cast(v, out_dtype)
 
     write_coords = np.column_stack(write_arrs)  # (n_write, n_axes)
@@ -2624,7 +2623,7 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
             return [base_part]
 
         if covered.all():
-            out = base_part + index_adv(v, lookup)
+            out = cast(base_part + index_adv(v, lookup), out_dtype)
         else:
             covered_read = np.flatnonzero(covered)
             covered_write = lookup[covered]

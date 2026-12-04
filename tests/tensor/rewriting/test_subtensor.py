@@ -2095,6 +2095,17 @@ class TestReadOfWriteConstantIndices:
         for stop_value in (0, 2):
             result.assert_eval(dx, dv, stop_value)
 
+    def test_inc_of_wider_float(self):
+        x, v = pt.vector("x", dtype="float32"), pt.vector("v", dtype="float64")
+        result = utt.RewriteTester(
+            [x, v],
+            [x[[0, 2]].inc(v)[[2, 0]]],
+            include=None,
+            custom_rewrite=local_advanced_read_of_write_constant_indices,
+        )
+        result.assert_graph(pt.cast(x[[2, 0]] + pt.alloc(v, 2)[[1, 0]], "float32"))
+        result.assert_eval(np.full(3, -(2.0**24), "float32"), np.full(2, 2.0**24 + 1))
+
     def test_inc_multi_axis_unique_const(self):
         """Multi-axis ``x[idx_a, idx_b].inc(v)[idx_a, idx_b]`` with
         unique-per-axis constant indices collapses to ``x[idx] + v``."""
