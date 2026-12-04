@@ -1615,12 +1615,16 @@ def local_add_of_sparse_write(fgraph, node):
 def local_useless_subtensor(fgraph, node):
     """Remove `Subtensor` if it takes the full input."""
 
+    x = node.inputs[0]
     if not node.op.idx_list:
-        return [node.inputs[0]]
+        return [x]
+
+    if node.outputs[0].ndim != x.ndim:
+        return None
 
     # The more elaborate optimization needs ShapeOpt and fgraph.shape_feature
     if not hasattr(fgraph, "shape_feature"):
-        return
+        return None
 
     shape_feature = fgraph.shape_feature
 
@@ -1631,20 +1635,19 @@ def local_useless_subtensor(fgraph, node):
         only_process_constants=True,
     )
     for pos, idx in enumerate(cdata):
-        if not isinstance(idx, slice):
-            # If idx is not a slice, this means we remove this dimension
-            # from the output, so the subtensor is not useless
-            return False
         if idx.start is not None and idx.start != 0:
             # If the start of the slice is different from 0, or is a
             # variable, then we assume the subtensor is not useless
-            return False
+            return None
         if idx.step is not None and idx.step != 1:
             # If we are going backwards, or skipping elements, then this
             # is not a useless subtensor
-            return False
+            return None
 
-        length_pos = shape_feature.get_shape(node.inputs[0], pos)
+        if idx.stop is None:
+            continue
+
+        length_pos = shape_feature.get_shape(x, pos)
 
         if isinstance(idx.stop, int | np.integer):
             length_pos_data = sys.maxsize
@@ -1656,7 +1659,7 @@ def local_useless_subtensor(fgraph, node):
                 pass
 
             if idx.stop < length_pos_data:
-                return False
+                return None
         elif isinstance(idx.stop, Variable):
             length_pos_shape_i = idx.stop
             # length_pos is a tensor variable, but length_pos_shape_i
@@ -1670,7 +1673,7 @@ def local_useless_subtensor(fgraph, node):
                 length_pos = length_pos.owner.inputs[0]
             else:
                 # We did not find underlying variables of the same type
-                return False
+                return None
 
             # The type can be different: int32 vs int64. length_pos
             # should always be int64 as that is what the shape
@@ -1686,13 +1689,11 @@ def local_useless_subtensor(fgraph, node):
 
             # length_pos_shape_i cannot be None
             if length_pos_shape_i != length_pos:
-                return False
-        elif idx.stop is None:
-            continue
+                return None
         else:
-            return False
+            return None
 
-    return [node.inputs[0]]
+    return [x]
 
 
 @register_canonicalize

@@ -286,8 +286,16 @@ def dot_diag_to_elemwise(fgraph, node):
     a, b = node.inputs
     old_out = node.outputs[0]
 
-    a_is_diag = check_assumption(fgraph, a, DIAGONAL)
-    b_is_diag = check_assumption(fgraph, b, DIAGONAL)
+    def is_diagonal(var):
+        if var.ndim < 2:
+            return False
+        rows, cols = var.type.shape[-2:]
+        if rows is not None and cols is not None and rows != cols:
+            return False
+        return check_assumption(fgraph, var, DIAGONAL)
+
+    a_is_diag = is_diagonal(a)
+    b_is_diag = is_diagonal(b)
 
     if a_is_diag and b_is_diag:
         a_diag = diagonal(a, axis1=-2, axis2=-1)
