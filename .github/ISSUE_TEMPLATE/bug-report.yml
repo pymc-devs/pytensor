@@ -43,12 +43,17 @@ body:
   attributes:
     label: "Error message:"
     description: >
-      Please include the full error message below.
+      Paste the full traceback in a fenced code block. For a long traceback,
+      wrap the code block in a collapsible section as shown below.
     placeholder: |
       <details>
-      << Full traceback starting from `Traceback: ...` >>
+      <summary>Full traceback</summary>
+
+      ```text
+      Paste the full traceback here.
+      ```
+
       </details>
-    render: shell
 
 - type: textarea
   attributes:
@@ -59,11 +64,16 @@ body:
       Operating system:
       How did you install pytensor: (conda/pip)
       Specific config for the issue if any
-      (you may use `python -c "import pytensor; print(pytensor.config)"` 
-      to get it and enclose in `<details>` `</details>`)
+      (you may use `python -c "import pytensor; print(pytensor.config)"`
+      to get it and put the output in a collapsible section as shown below)
     placeholder: |
       <details>
-      configuration information
+      <summary>PyTensor configuration</summary>
+
+      ```text
+      Paste the configuration here.
+      ```
+
       </details>
   validations:
     required: true
