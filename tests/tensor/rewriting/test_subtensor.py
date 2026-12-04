@@ -2425,6 +2425,17 @@ class TestSumOfBasicWrite:
         out = x[:, 1:3].inc(v).sum(axis=0, dtype="int8")
         self.rewrite([x, v], out).assert_graph(out)
 
+    def test_inc_narrower_buffer(self):
+        x = pt.matrix("x", shape=(3, 4), dtype="float32")
+        v = pt.matrix("v", shape=(3, 2), dtype="float64")
+        out = x[:, 1:3].inc(v).sum(axis=0)
+        result = self.rewrite([x, v], out)
+        result.assert_graph(out)
+        result.assert_eval(
+            np.full((3, 4), -(2.0**24), dtype=x.dtype),
+            np.full((3, 2), 2.0**24 + 1, dtype=v.dtype),
+        )
+
     def test_not_applied(self):
         x, v = pt.matrix("x", shape=(6, 9)), pt.matrix("v", shape=(6, 3))
         for out in [

@@ -2837,14 +2837,14 @@ def local_sum_of_basic_write(fgraph, node):
     if is_set and not (isinstance(x, Constant) or isinstance(x.owner_op, Alloc)):
         # Summing the base can compute totals that the set immediately overwrites.
         return None
-    if (
-        not is_set
-        and x_dtype in discrete_dtypes
-        and (old_out.type.dtype != x_dtype or v.type.dtype not in discrete_dtypes)
-    ):
-        # An integer store wraps around before the sum widens it, and truncates
-        # x + v, not v
-        return None
+    if not is_set:
+        if x_dtype in discrete_dtypes and old_out.type.dtype != x_dtype:
+            # An integer store wraps around before the sum widens it.
+            return None
+        v_dtype = v.type.dtype
+        if v_dtype != x_dtype and not np.can_cast(v_dtype, x_dtype, casting="safe"):
+            # The original increment adds in the promoted dtype before casting.
+            return None
 
     # Reduce the values as broadcast over the original written region.
     written = x[write_indices]
