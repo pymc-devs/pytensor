@@ -2802,9 +2802,10 @@ def local_sum_of_basic_write(fgraph, node):
 
     Each reduced slice lies entirely inside or outside the write. Moving the
     write after the sum can avoid building the full updated array. Other
-    consumers may still need that array. A constant base can be folded by
-    ``local_careduce_of_alloc``. The smaller write also lets read-of-write
-    rewrites and ``local_add_of_sparse_write`` simplify the result further.
+    consumers may still need that array. A set is limited to constant or
+    ``Alloc`` bases, whose sum may simplify. The smaller write also lets
+    read-of-write rewrites and ``local_add_of_sparse_write`` simplify the result
+    further.
     """
     match node.inputs[0].owner_op_and_inputs:
         case (IncSubtensor() as write_op, x, v, *idx_vars):
@@ -2833,6 +2834,9 @@ def local_sum_of_basic_write(fgraph, node):
     [old_out] = node.outputs
     x_dtype = x.type.dtype
     is_set = write_op.set_instead_of_inc
+    if is_set and not (isinstance(x, Constant) or isinstance(x.owner_op, Alloc)):
+        # Summing the base can compute totals that the set immediately overwrites.
+        return None
     if (
         not is_set
         and x_dtype in discrete_dtypes

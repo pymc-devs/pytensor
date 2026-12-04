@@ -2390,17 +2390,18 @@ class TestSumOfBasicWrite:
         result = self.rewrite([x, v], x[:, 4:7].inc(v).sum(axis=0))
         result.assert_graph(x.sum(axis=0)[4:7].inc(v.sum(axis=0)))
         result.assert_eval(*values)
-        result = self.rewrite([x, v], x[:, 4:7].set(v).sum(axis=0))
-        result.assert_graph(x.sum(axis=0)[4:7].set(v.sum(axis=0)))
+        base = pt.alloc(x[0, 0], 6, 9)
+        result = self.rewrite([x, v], base[:, 4:7].set(v).sum(axis=0))
+        result.assert_graph(base.sum(axis=0)[4:7].set(v.sum(axis=0)))
         result.assert_eval(*values)
 
     def test_scalar_index_and_broadcast(self):
         x = pt.tensor3("x", shape=(2, 7, 5))
         v = pt.vector("v", shape=(5,))
         i = pt.lscalar("i")
-        result = self.rewrite([x, v, i], x[:, i].set(v).sum(axis=(0, 2)))
+        result = self.rewrite([x, v, i], x[:, i].inc(v).sum(axis=(0, 2)))
         result.assert_graph(
-            x.sum(axis=(0, 2))[i].set(pt.alloc(v, 2, 5).sum(axis=(0, 1)))
+            x.sum(axis=(0, 2))[i].inc(pt.alloc(v, 2, 5).sum(axis=(0, 1)))
         )
         result.assert_eval(np.arange(70.0).reshape(2, 7, 5), np.arange(5.0), 3)
 
@@ -2408,9 +2409,10 @@ class TestSumOfBasicWrite:
         x = pt.matrix("x", shape=(3, 4), dtype="int8")
         v = pt.matrix("v", shape=(3, 2), dtype="float64")
         values = [np.full((3, 4), 100, dtype="int8"), np.full((3, 2), 2.7)]
-        result = self.rewrite([x, v], x[:, 1:3].set(v).sum(axis=0, dtype="float32"))
+        base = pt.alloc(x[0, 0], 3, 4)
+        result = self.rewrite([x, v], base[:, 1:3].set(v).sum(axis=0, dtype="float32"))
         result.assert_graph(
-            x.sum(axis=0, dtype="float32")[1:3].set(
+            base.sum(axis=0, dtype="float32")[1:3].set(
                 pt.cast(v, "int8").sum(axis=0, dtype="float32")
             )
         )
@@ -2426,6 +2428,7 @@ class TestSumOfBasicWrite:
     def test_not_applied(self):
         x, v = pt.matrix("x", shape=(6, 9)), pt.matrix("v", shape=(6, 3))
         for out in [
+            x[:, 4:7].set(v).sum(axis=0),  # the base is neither constant nor Alloc
             x[:, 4:7].inc(v).sum(axis=1),  # an axis the write takes part of
             x[:, 4:7].inc(v).sum(),
             x[:, :].inc(x).sum(axis=0),  # the write takes everything
