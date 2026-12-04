@@ -119,6 +119,7 @@ from pytensor.tensor.subtensor import (
 )
 from pytensor.tensor.type import (
     complex_dtypes,
+    discrete_dtypes,
     uint_dtypes,
     values_eq_approx_remove_inf,
     values_eq_approx_remove_inf_nan,
@@ -2637,8 +2638,10 @@ def local_mul_to_sqr(fgraph, node):
 @register_canonicalize
 @node_rewriter([true_div, int_div])
 def local_div_by_one(fgraph, node):
-    """x / 1 -> x"""
+    """Remove true division by one and floor division by one of integer inputs."""
     numerator, denominator = node.inputs
+    if node.op == int_div and numerator.dtype not in discrete_dtypes:
+        return
     if isinstance(denominator, TensorConstant) and denominator.unique_value == 1:
         new_out = broadcast_like_elemwise(
             numerator, node, fgraph=fgraph, stack_trace=True
