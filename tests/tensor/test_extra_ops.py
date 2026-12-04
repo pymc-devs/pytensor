@@ -1380,6 +1380,21 @@ def test_space_ops(op, dtype, start, stop, num_samples, endpoint, axis):
     )
 
 
+def test_space_ops_symbolic_num():
+    num = pt.lscalar("num")
+    start = np.array([1.0, 2.0])
+    stop = np.array([3.0, 4.0])
+    outputs = [
+        op(start, stop, num=num, axis=-1)
+        for op in (pt.linspace, pt.logspace, pt.geomspace)
+    ]
+    fn = function([num], outputs)
+
+    for count in (0, 1, 3):
+        for actual, np_op in zip(fn(count), (np.linspace, np.logspace, np.geomspace)):
+            np.testing.assert_allclose(actual, np_op(start, stop, num=count, axis=-1))
+
+
 @pytest.mark.parametrize("dtype", [None, "int64"])
 def test_linspace_retstep(dtype):
     samples, step = pt.linspace(0, 1, num=3, retstep=True, dtype=dtype)
