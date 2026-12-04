@@ -1,6 +1,7 @@
 import sys
 import warnings
 from itertools import zip_longest
+from math import prod
 
 import numpy as np
 
@@ -2679,8 +2680,8 @@ def local_basic_read_of_write_constant_indices(fgraph, node):
     misses the write on any one. Each axis needs constant scalars or unit-step
     slices on both sides, or the very same index.
 
-    For a partial overlap or a fully covered increment, this rewrite can
-    increase computation if another read or sum keeps the original write alive.
+    A partial overlap or a fully covered increment needs a single consumer.
+    ``local_reads_of_shared_basic_write`` can handle several small reads.
 
     Companion rewrites:
 
@@ -2689,6 +2690,12 @@ def local_basic_read_of_write_constant_indices(fgraph, node):
     - ``local_advanced_read_of_write_constant_indices`` is the counterpart for
       advanced indices.
     """
+    result = _basic_read_of_write(fgraph, node)
+    return None if result is None else [result[0]]
+
+
+def _basic_read_of_write(fgraph, node, *, allow_shared=False):
+    """Return the replacement and the shape of its patch, if it makes one."""
     match node.inputs[0].owner_op_and_inputs:
         case (IncSubtensor() as write_op, x, v, *write_idx_vars):
             pass
@@ -2724,7 +2731,7 @@ def local_basic_read_of_write_constant_indices(fgraph, node):
             # One disjoint axis means the entire read misses the write.
             out = x[read_indices]
             copy_stack_trace(node.outputs[0], out)
-            return [out]
+            return out, None
         if not (w0 <= r0 and (w1 is None or (r1 is not None and r1 <= w1))):
             covered = False
 
@@ -2749,17 +2756,12 @@ def local_basic_read_of_write_constant_indices(fgraph, node):
 
     covered_set = covered and write_op.set_instead_of_inc
     if not covered_set:
+        if not allow_shared and len(fgraph.clients[node.inputs[0]]) > 1:
+            return None
         if takes_all(read_indices) or takes_all(write_indices):
             # A full read offers no smaller region to compute. For a full write,
             # local_useless_inc_subtensor removes the update and
             # local_subtensor_of_batch_dims can push the read through the add.
-            return None
-        # Give other reads and sums a chance to simplify. They may still
-        # keep the original write alive if their rewrites don't apply.
-        if not all(
-            isinstance(client.op, Subtensor | Sum)
-            for client, _ in fgraph.clients[node.inputs[0]]
-        ):
             return None
 
     out_type = node.outputs[0].type
@@ -2776,18 +2778,64 @@ def local_basic_read_of_write_constant_indices(fgraph, node):
 
     if covered_set:
         out = cast(v, out_type.dtype)
+        patch_shape = None
     else:
         base_part = x[read_indices]
         copy_stack_trace(node.outputs[0], base_part)
         if covered:
             # The store rounds the promoted sum once: see local_read_of_write_same_indices
             out = cast(base_part + v, out_type.dtype)
+            patch_shape = base_part.type.shape
         else:
             # Patch just the overlapping part of the read region.
             target = base_part[tuple(target_index)]
             out = target.set(v) if write_op.set_instead_of_inc else target.inc(v)
+            patch_shape = target.type.shape
     copy_stack_trace(node.outputs[0], out)
-    return [out]
+    return out, patch_shape
+
+
+@register_specialize("shape_unsafe")
+@node_rewriter([IncSubtensor])
+def local_reads_of_shared_basic_write(fgraph, node):
+    """Replace small basic reads together so their slices can lift through Alloc."""
+    clients = fgraph.clients[node.outputs[0]]
+    if len(clients) < 2 or any(
+        index != 0 or not isinstance(read.op, Subtensor) for read, index in clients
+    ):
+        return None
+
+    x, _, *idx_vars = node.inputs
+    buffer_shape = x.type.shape
+    if not isinstance(x.owner_op, Alloc) or None in buffer_shape:
+        return None
+    write_indices = indices_from_subtensor(idx_vars, node.op.idx_list)
+    written_shape = x[write_indices].type.shape
+    if None in written_shape:
+        return None
+
+    buffer_budget = prod(buffer_shape)
+    patch_budget = prod(written_shape)
+    replacements = {}
+    for read, _ in clients:
+        result = _basic_read_of_write(fgraph, read, allow_shared=True)
+        if result is None:
+            return None
+        out, patch_shape = result
+        if patch_shape is None:
+            # Cheap reads can simplify independently before checking the others.
+            return None
+        [old_out] = read.outputs
+        read_shape = old_out.type.shape
+        if None in read_shape or None in patch_shape:
+            return None
+        # Charge for each replacement buffer and count repeated patches twice.
+        buffer_budget -= prod(read_shape)
+        patch_budget -= prod(patch_shape)
+        if buffer_budget <= 0 or patch_budget < 0:
+            return None
+        replacements[old_out] = out
+    return replacements
 
 
 @register_specialize("shape_unsafe")
@@ -2801,8 +2849,8 @@ def local_sum_of_basic_write(fgraph, node):
         x[:, 1:3].inc(v).sum(axis=0) -> x.sum(axis=0)[1:3].inc(v.sum(axis=0))
 
     Each reduced slice lies entirely inside or outside the write. Moving the
-    write after the sum can avoid building the full updated array. Other
-    consumers may still need that array. A set is limited to constant or
+    write after the sum can avoid building the full updated array. An increment
+    requires the sum to be its sole consumer. A set is limited to constant or
     ``Alloc`` bases, whose sum may simplify. The smaller write also lets
     read-of-write rewrites and ``local_add_of_sparse_write`` simplify the result
     further.
@@ -2812,6 +2860,10 @@ def local_sum_of_basic_write(fgraph, node):
             pass
         case _:
             return None
+    is_set = write_op.set_instead_of_inc
+    if not is_set and len(fgraph.clients[node.inputs[0]]) > 1:
+        return None
+
     sum_op = node.op
     sum_axes = sum_op.axis
     # Sum normalizes an explicit list of all axes to None. A full reduction
@@ -2833,7 +2885,6 @@ def local_sum_of_basic_write(fgraph, node):
 
     [old_out] = node.outputs
     x_dtype = x.type.dtype
-    is_set = write_op.set_instead_of_inc
     if is_set and not (isinstance(x, Constant) or isinstance(x.owner_op, Alloc)):
         # Summing the base can compute totals that the set immediately overwrites.
         return None

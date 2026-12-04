@@ -173,5 +173,5 @@ def test_inplace_rewrite_benchmark(benchmark):
         inplace.rewrite(fg_clone)
         return sum(bool(node.op.destroy_map) for node in fg_clone.apply_nodes)
 
-    assert rewrite_func() == 148
+    assert rewrite_func() == 146
     benchmark.pedantic(rewrite_func, rounds=3, iterations=1)

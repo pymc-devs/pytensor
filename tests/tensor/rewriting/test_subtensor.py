@@ -29,6 +29,7 @@ from pytensor.tensor.rewriting.subtensor import (
     local_inc_subtensor_remove_broadcastable_index,
     local_join_subtensors,
     local_read_of_write_same_indices,
+    local_reads_of_shared_basic_write,
     local_sum_of_basic_write,
     local_useless_slice,
     local_write_of_write_same_indices,
@@ -2304,6 +2305,32 @@ class TestBasicReadOfWriteConstantIndices:
             result.assert_graph(expected)
             result.assert_eval(np.arange(54.0).reshape(6, 9), np.ones((6, 3)))
 
+    def test_shared_partial_reads(self):
+        x = pt.zeros(100)
+        v = pt.vector("v", shape=(20,))
+        written = x[10:30].inc(v)
+        result = utt.RewriteTester(
+            [v],
+            [written[:20], written[20:40]],
+            include=None,
+            custom_rewrite=local_reads_of_shared_basic_write,
+        )
+        result.assert_graph(x[:20][10:].inc(v[:10]), x[20:40][:10].inc(v[10:]))
+        result.assert_eval(np.arange(20, dtype=v.dtype))
+
+        for outputs in [
+            [written[:25], written[15:40]],  # overlapping patches repeat writes
+            [written[:20], written[20:]],  # the replacements fill the whole buffer
+            [written[:20], written[20:40], written.sum()],  # the sum uses the buffer
+        ]:
+            result = utt.RewriteTester(
+                [v],
+                outputs,
+                include=None,
+                custom_rewrite=local_reads_of_shared_basic_write,
+            )
+            result.assert_graph(*outputs)
+
     def test_mixed_axes(self):
         x = pt.tensor3("x", shape=(4, 5, 6))
         v = pt.matrix("v", shape=(2, 6))
@@ -2445,6 +2472,16 @@ class TestSumOfBasicWrite:
             x[:, :].inc(x).sum(axis=0),  # the write takes everything
         ]:
             self.rewrite([x, v], out).assert_graph(out)
+
+        written = x[:, 4:7].inc(v)
+        out = written.sum(axis=0)
+        result = utt.RewriteTester(
+            [x, v],
+            [written, out],
+            include=None,
+            custom_rewrite=local_sum_of_basic_write,
+        )
+        result.assert_graph(written, out)
 
 
 class TestWriteOfWriteSameIndices:
