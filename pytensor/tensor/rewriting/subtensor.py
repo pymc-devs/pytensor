@@ -17,7 +17,7 @@ from pytensor.graph.rewriting.basic import (
     node_rewriter,
 )
 from pytensor.raise_op import Assert
-from pytensor.scalar import Add, ScalarConstant, ScalarMinimum, Sub
+from pytensor.scalar import Add, ScalarConstant, ScalarMinimum, Sub, discrete_dtypes
 from pytensor.scalar import constant as scalar_constant
 from pytensor.tensor.basic import (
     Alloc,
@@ -44,6 +44,7 @@ from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.extra_ops import broadcast_to, squeeze
 from pytensor.tensor.math import (
+    Sum,
     add,
     and_,
     eq,
@@ -2304,6 +2305,8 @@ def local_read_of_write_same_indices(fgraph, node):
 
     - ``local_advanced_read_of_write_constant_indices`` handles the multi-axis
       case when read and write indices differ but are both constant.
+    - ``local_basic_read_of_write_constant_indices`` does the same for basic
+      indices.
     - ``local_write_of_write_same_indices`` collapses nested write chains.
     """
     if isinstance(node.op, Subtensor):
@@ -2471,6 +2474,8 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
 
     - ``local_read_of_write_same_indices`` handles the identity-check case
       (symbolic indices allowed) for basic and advanced subtensors.
+    - ``local_basic_read_of_write_constant_indices`` is the counterpart for
+      basic indices.
     - ``local_write_of_write_same_indices`` collapses nested write chains.
     """
     inner = node.inputs[0]
@@ -2546,10 +2551,9 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
     # Bring v to its full natural shape so we can index the adv axis directly.
     natural_shape_v = [*slice_shapes[:adv_pos], n_write, *slice_shapes[adv_pos:]]
     v = alloc(v, *natural_shape_v)
-    # set_subtensor/inc_subtensor cast v to the buffer dtype internally; we need
-    # to do it explicitly so v[lookup] (and subsequent ops) match the output dtype.
+    # A set stores v cast to the buffer dtype; an inc stores base + v cast.
     out_dtype = node.outputs[0].type.dtype
-    if v.type.dtype != out_dtype:
+    if is_set and v.type.dtype != out_dtype:
         v = cast(v, out_dtype)
 
     write_coords = np.column_stack(write_arrs)  # (n_write, n_axes)
@@ -2619,7 +2623,7 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
             return [base_part]
 
         if covered.all():
-            out = base_part + index_adv(v, lookup)
+            out = cast(base_part + index_adv(v, lookup), out_dtype)
         else:
             covered_read = np.flatnonzero(covered)
             covered_write = lookup[covered]
@@ -2629,6 +2633,268 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
 
     copy_stack_trace(node.outputs[0], out)
     return [out]
+
+
+def _basic_index_span(idx, dim_length):
+    """``(start, stop, is_scalar)`` of a constant unit-step basic index, else ``None``.
+
+    Negative entries need a static ``dim_length``. Without one ``stop`` may be
+    ``None`` or exceed the axis, with the usual slice clipping left to runtime.
+    """
+    try:
+        idx = as_index_literal(idx)
+    except (TypeError, NotScalarConstantError):
+        return None
+    if not isinstance(idx, slice):
+        if idx < 0 and dim_length is not None:
+            idx += dim_length
+        if idx < 0 or (dim_length is not None and idx >= dim_length):
+            return None
+        return int(idx), int(idx) + 1, True
+    if idx.step not in (None, 1):
+        return None
+    if dim_length is not None:
+        start, stop, _ = idx.indices(dim_length)
+        return start, stop, False
+    if (idx.start or 0) < 0 or (idx.stop or 0) < 0:
+        return None
+    return int(idx.start or 0), idx.stop, False
+
+
+def _basic_read_of_write(fgraph, node, free_only):
+    """``node`` (a basic read of a basic write) without the write, or ``None``.
+
+    ``free_only`` keeps to the reads that cost nothing: a miss, or a fully
+    covered read of a set.
+    """
+    match node.inputs[0].owner_op_and_inputs:
+        case (IncSubtensor() as write_op, x, v, *write_idx_vars):
+            pass
+        case _:
+            return None
+    read_indices = indices_from_subtensor(node.inputs[1:], node.op.idx_list)
+    write_indices = indices_from_subtensor(write_idx_vars, write_op.idx_list)
+
+    v_index = []  # Select the part of v that the read sees.
+    target_index = []  # Select where to put those values in x[read_indices].
+    expand_axes = []  # Axes kept by the read and dropped by the write.
+    covered = True
+    whole = slice(None)
+    for (r, w), dim_length in zip(
+        zip_longest(read_indices, write_indices, fillvalue=whole), x.type.shape
+    ):
+        # Matching slices keep the whole axis in both regions. Scalars drop it.
+        if r == w:
+            if isinstance(r, slice):
+                v_index.append(whole)
+                target_index.append(whole)
+            continue
+
+        # Put differing indices in x's coordinates so we can intersect them.
+        r_span = _basic_index_span(r, dim_length)
+        w_span = _basic_index_span(w, dim_length)
+        if r_span is None or w_span is None:
+            return None
+        (r0, r1, r_scalar), (w0, w1, w_scalar) = r_span, w_span
+        lo = max(r0, w0)
+        hi = min((s for s in (r1, w1) if s is not None), default=None)
+        if hi is not None and hi <= lo:
+            # One disjoint axis means the entire read misses the write.
+            out = x[read_indices]
+            copy_stack_trace(node.outputs[0], out)
+            return out
+        if not (w0 <= r0 and (w1 is None or (r1 is not None and r1 <= w1))):
+            covered = False
+
+        # Express [lo, hi) relative to either region's start. An open stop
+        # takes the rest of the region when the overlap reaches its end.
+        def overlap(start, stop):
+            return slice(lo - start or None, None if hi == stop else hi - start)
+
+        # Each region only needs an index for axes its own index retained.
+        if not w_scalar:
+            v_index.append(r0 - w0 if r_scalar else overlap(w0, w1))
+        if not r_scalar:
+            if w_scalar:
+                expand_axes.append(len(target_index))
+            target_index.append(w0 - r0 if w_scalar else overlap(r0, r1))
+
+    def takes_all(indices):
+        return all(
+            isinstance(i, slice) and _basic_index_span(i, n) == (0, n, False)
+            for i, n in zip(indices, x.type.shape)
+        )
+
+    covered_set = covered and write_op.set_instead_of_inc
+    if not covered_set:
+        if free_only:
+            return None
+        if takes_all(read_indices) or takes_all(write_indices):
+            # A full read offers no smaller region to compute. For a full write,
+            # local_useless_inc_subtensor removes the update and
+            # local_subtensor_of_batch_dims can push the read through the add.
+            return None
+
+    out_type = node.outputs[0].type
+    # Broadcast v over the original written region before taking its overlap.
+    written = x[write_indices]
+    if v.type.broadcastable != written.type.broadcastable:
+        v = alloc(v, *get_simplified_shape(written, fgraph=fgraph))
+    if any(idx != whole for idx in v_index):
+        v = v[tuple(v_index)]
+
+    if covered and expand_axes:
+        # Restore the axes kept by the read and dropped by the write.
+        v = expand_dims(v, expand_axes)
+
+    if covered_set:
+        out = cast(v, out_type.dtype)
+    else:
+        base_part = x[read_indices]
+        copy_stack_trace(node.outputs[0], base_part)
+        if covered:
+            # The store rounds the promoted sum once: see local_read_of_write_same_indices
+            out = cast(base_part + v, out_type.dtype)
+        else:
+            # Patch just the overlapping part of the read region.
+            target = base_part[tuple(target_index)]
+            out = target.set(v) if write_op.set_instead_of_inc else target.inc(v)
+    copy_stack_trace(node.outputs[0], out)
+    return out
+
+
+@register_canonicalize("shape_unsafe")
+@register_specialize("shape_unsafe")
+@node_rewriter([Subtensor])
+def local_basic_read_of_write_constant_indices(fgraph, node):
+    """Basic read of a basic write that misses it or reads what was set.
+
+    .. code::
+
+        x[1:3].set(v)[2]     -> v[1]
+        x[1:3].set(v)[5:]    -> x[5:]
+
+    Basic indexing is a Cartesian product, so coverage is decided per axis:
+    the read is fully written if it is on every axis, and untouched if it
+    misses the write on any one. Each axis needs constant scalars or unit-step
+    slices on both sides, or the very same index.
+
+    Companion rewrites:
+
+    - ``local_read_of_write_same_indices`` handles identical (also symbolic)
+      indices.
+    - ``local_advanced_read_of_write_constant_indices`` is the counterpart for
+      advanced indices.
+    - ``local_unbuilt_basic_write`` handles the reads that compute something.
+    """
+    out = _basic_read_of_write(fgraph, node, free_only=True)
+    return None if out is None else [out]
+
+
+def _sum_of_basic_write(fgraph, node):
+    """``node`` (a Sum of a basic write over axes it takes whole) without the write, or ``None``.
+
+    .. code::
+
+        zeros[:, 1:3].set(v).sum(axis=0) -> zeros.sum(axis=0)[1:3].set(v.sum(axis=0))
+        x[:, 1:3].inc(v).sum(axis=0)     -> x.sum(axis=0)[1:3].inc(v.sum(axis=0))
+
+    Each reduced slice lies entirely inside or outside the write. Moving the
+    write after the sum avoids building the full updated array. A set needs a
+    constant base, whose sum ``local_careduce_of_alloc`` folds. The smaller write also
+    lets read-of-write rewrites and ``local_add_of_sparse_write`` simplify the
+    result further.
+    """
+    match node.inputs[0].owner_op_and_inputs:
+        case (IncSubtensor() as write_op, x, v, *idx_vars):
+            pass
+        case _:
+            return None
+    sum_op = node.op
+    sum_axes = sum_op.axis
+    # Sum normalizes an explicit list of all axes to None. A full reduction
+    # leaves no axis for the smaller write.
+    if sum_axes is None:
+        return None
+
+    write_indices = indices_from_subtensor(idx_vars, write_op.idx_list)
+    whole = slice(None)
+    # Omitted indices are full slices, so only check explicitly indexed axes.
+    if any(write_indices[a] != whole for a in sum_axes if a < len(write_indices)):
+        return None
+    kept_indices = tuple(
+        idx for axis, idx in enumerate(write_indices) if axis not in sum_axes
+    )
+    if all(idx == whole for idx in kept_indices):
+        # local_useless_inc_subtensor handles full-buffer writes.
+        return None
+
+    [old_out] = node.outputs
+    x_dtype = x.type.dtype
+    is_set = write_op.set_instead_of_inc
+    if is_set and not (
+        isinstance(x, Constant) or (x.owner and isinstance(x.owner.op, Alloc))
+    ):
+        # sum(x) would also sum what the set overwrites, unless it folds
+        return None
+    if (
+        not is_set
+        and x_dtype in discrete_dtypes
+        and (old_out.type.dtype != x_dtype or v.type.dtype not in discrete_dtypes)
+    ):
+        # An integer store wraps around before the sum widens it, and truncates
+        # x + v, not v
+        return None
+
+    # Reduce the values as broadcast over the original written region.
+    written = x[write_indices]
+    if v.type.broadcastable != written.type.broadcastable:
+        v = alloc(v, *get_simplified_shape(written, fgraph=fgraph))
+
+    # Each integer index shifts the later axes of v one position to the left.
+    dropped_axes = [
+        axis for axis, idx in enumerate(write_indices) if not isinstance(idx, slice)
+    ]
+    v_axes = [
+        axis - sum(dropped < axis for dropped in dropped_axes) for axis in sum_axes
+    ]
+    # A set stores v cast; an inc stores x + v cast, so v is summed in its own dtype
+    sum_v = (
+        sum_op.clone(axis=v_axes)(cast(v, x_dtype)) if is_set else v.sum(axis=v_axes)
+    )
+    target = sum_op(x)[kept_indices]
+    out = target.set(sum_v) if is_set else target.inc(sum_v)
+    copy_stack_trace(old_out, out)
+    return out
+
+
+@register_specialize("shape_unsafe")
+@node_rewriter([IncSubtensor])
+def local_unbuilt_basic_write(fgraph, node):
+    """Basic write that only feeds basic reads and sums, which can do without it.
+
+    .. code::
+
+        w = x[:, 1:3].inc(v)
+        w[:, 2]        -> x[:, 2] + v[:, 1]
+        w[:, 2:6]      -> x[:, 2:6][:, :1].inc(v[:, 1:])
+        w.sum(axis=0)  -> x.sum(axis=0)[1:3].inc(v.sum(axis=0))
+
+    All clients are replaced together or none is, so the written array is
+    never built next to its replacements.
+    """
+    replacements = {}
+    for client, _ in fgraph.clients[node.outputs[0]]:
+        if isinstance(client.op, Subtensor):
+            out = _basic_read_of_write(fgraph, client, free_only=False)
+        elif isinstance(client.op, Sum):
+            out = _sum_of_basic_write(fgraph, client)
+        else:
+            return None
+        if out is None:
+            return None
+        replacements[client.outputs[0]] = out
+    return replacements or None
 
 
 @register_canonicalize
