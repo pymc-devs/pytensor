@@ -221,7 +221,9 @@ class Blockwise(COp):
         self.gufunc_spec = gufunc_spec
         if destroy_map is not None:
             self.destroy_map = destroy_map
-        if self.destroy_map != core_op.destroy_map:
+        if self.destroy_map != core_op.destroy_map and (
+            self.destroy_map or core_op.destroy_map
+        ):
             # Note: Should be fine for destroy_map of Blockwise to be more extensive than that of core_op
             # But we are not using that anywhere yet, so this check is fine for now
             raise ValueError(

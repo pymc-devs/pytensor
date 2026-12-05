@@ -707,10 +707,7 @@ class MergeOptimizer(GraphRewriter):
         def has_direct_destroyer(var):
             """Whether any direct client destroys `var` (view-chain destroyers not seen)."""
             return any(
-                i in destroyed_idxs
-                for client, i in fgraph.clients[var]
-                if client.op.destroy_map
-                for destroyed_idxs in client.op.destroy_map.values()
+                i in client.op.destroyed_inputs for client, i in fgraph.clients[var]
             )
 
         sched = fgraph.merge_feature.scheduled

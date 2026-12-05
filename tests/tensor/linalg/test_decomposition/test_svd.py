@@ -4,12 +4,31 @@ import numpy as np
 import pytest
 
 import pytensor
-from pytensor import function
+from pytensor import In, Mode, function
 from pytensor.configdefaults import config
 from pytensor.tensor.basic import as_tensor_variable
 from pytensor.tensor.linalg import SVD, svd
 from pytensor.tensor.type import matrix, tensor
 from tests import unittest_tools as utt
+
+
+@pytest.mark.parametrize("compute_uv", [True, False])
+def test_svd_python_overwrite_uses_scratch(compute_uv):
+    x = matrix(dtype="float64")
+    outputs = svd(x, full_matrices=False, compute_uv=compute_uv)
+    fn = function([In(x, mutable=True)], outputs, mode=Mode("py", "fast_run"))
+    original = np.array([[3.0, -1.0, 2.0], [4.0, 1.0, 1.0]], order="F")
+    a = original.copy(order="F")
+    result = fn(a)
+
+    assert not np.array_equal(a, original)
+    if compute_uv:
+        u, s, vt = result
+        np.testing.assert_allclose((u * s) @ vt, original)
+        assert not any(np.shares_memory(out, a) for out in result)
+    else:
+        np.testing.assert_allclose(result, np.linalg.svd(original, compute_uv=False))
+        assert not np.shares_memory(result, a)
 
 
 class TestSvd(utt.InferShapeTester):

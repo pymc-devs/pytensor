@@ -106,14 +106,14 @@ def numba_funcify_Blockwise(op: BlockwiseWithCoreShape, node, **kwargs):
         # If the core op cannot be cached, the Blockwise wrapper cannot be cached either
         blockwise_key = None
     else:
-        blockwise_cache_version = 3
+        blockwise_cache_version = 4
         blockwise_key = "_".join(
             map(
                 str,
                 (
                     type(op),
                     type(blockwise_op),
-                    tuple(blockwise_op.destroy_map.items()),
+                    blockwise_op.destroyed_inputs,
                     blockwise_op.signature,
                     input_bc_patterns,
                     core_op_key,

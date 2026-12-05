@@ -149,22 +149,14 @@ class Eigh(Op):
                 f"Invalid driver: {driver!r}. Must be one of 'evr', 'evd'."
             )
 
-        if overwrite_a and overwrite_b:
-            raise ValueError(
-                "overwrite_a and overwrite_b are mutually exclusive: pytensor "
-                "tracks at most one destroyed input per output."
-            )
-
         self.lower = lower
         self.overwrite_a = overwrite_a
         self.overwrite_b = overwrite_b
         self.driver = driver
 
-        # Output 1 (eigenvectors) is the one that lands in the destroyed buffer.
-        if self.overwrite_a:
-            self.destroy_map = {1: [0]}
-        elif self.overwrite_b:
-            self.destroy_map = {1: [1]}
+        self.destroy_map = ((0,) if overwrite_a else ()) + ((1,) if overwrite_b else ())
+        if overwrite_a and driver == "evd":
+            self.view_map = {1: [0]}
 
     def make_node(self, a, b=None):
         a = as_tensor_variable(a)
@@ -180,17 +172,26 @@ class Eigh(Op):
             isinstance(b, Variable) and isinstance(b.type, NoneTypeT)
         )
 
+        op = self
         if has_b:
             b = as_tensor_variable(b)
             inputs = [a, b]
+            # The generalized problem always uses divide-and-conquer. Its
+            # eigenvectors can occupy A's storage, just like in the evd case.
+            if self.overwrite_a and self.driver == "evr":
+                op = type(self)(**(self._props_dict() | {"driver": "evd"}))
         else:
+            if self.overwrite_b:
+                raise ValueError(
+                    "overwrite_b=True requires the generalized form with a second input"
+                )
             inputs = [a]
 
         input_dtypes = [x.type.dtype for x in inputs]
         w = tensor(dtype=linalg_real_output_dtype(*input_dtypes), shape=(M,))
         v = tensor(dtype=linalg_output_dtype(*input_dtypes), shape=(M, N))
 
-        return Apply(self, inputs, [w, v])
+        return Apply(op, inputs, [w, v])
 
     def perform(self, node, inputs, outputs):
         (w, v) = outputs
@@ -212,15 +213,9 @@ class Eigh(Op):
             )
 
     def inplace_on_inputs(self, allowed_inplace_inputs: list[int]) -> "Op":
-        # overwrite_a and overwrite_b are mutually exclusive; prefer overwrite_a
-        # arbitrarily (memory savings are identical)
         new_props = self._props_dict()  # type: ignore
-        if 0 in allowed_inplace_inputs:
-            new_props["overwrite_a"] = True
-        elif 1 in allowed_inplace_inputs:
-            new_props["overwrite_b"] = True
-        else:
-            return self
+        new_props["overwrite_a"] = 0 in allowed_inplace_inputs
+        new_props["overwrite_b"] = 1 in allowed_inplace_inputs
         return type(self)(**new_props)
 
     def infer_shape(self, node, shapes):
@@ -378,19 +373,11 @@ class Eigvalsh(Op):
 
     def __init__(self, lower=True, overwrite_a=False, overwrite_b=False):
         assert lower in [True, False]
-        if overwrite_a and overwrite_b:
-            raise ValueError(
-                "overwrite_a and overwrite_b are mutually exclusive: pytensor "
-                "tracks at most one destroyed input per output. "
-            )
         self.lower = lower
         self.overwrite_a = overwrite_a
         self.overwrite_b = overwrite_b
 
-        if overwrite_a:
-            self.destroy_map = {0: [0]}
-        elif overwrite_b:
-            self.destroy_map = {0: [1]}
+        self.destroy_map = ((0,) if overwrite_a else ()) + ((1,) if overwrite_b else ())
 
     def make_node(self, a, b=None):
         a = as_tensor_variable(a)
@@ -469,15 +456,9 @@ class Eigvalsh(Op):
             ]
 
     def inplace_on_inputs(self, allowed_inplace_inputs: list[int]) -> "Op":
-        # overwrite_a and overwrite_b are mutually exclusive (PyTensor tracks at most one destroyed
-        # input per output). When both can be destroyed, we prefer overwrite_a.
         new_props = self._props_dict()  # type: ignore
-        if 0 in allowed_inplace_inputs:
-            new_props["overwrite_a"] = True
-        elif 1 in allowed_inplace_inputs:
-            new_props["overwrite_b"] = True
-        else:
-            return self
+        new_props["overwrite_a"] = 0 in allowed_inplace_inputs
+        new_props["overwrite_b"] = 1 in allowed_inplace_inputs
         return type(self)(**new_props)
 
 
