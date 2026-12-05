@@ -114,7 +114,7 @@ def as_symbolic_slice(x, **kwargs):
     return SliceConstant(slicetype, x)
 
 
-NoneSliceConst = Constant(slicetype, slice(None), name="slice(None)")
+NoneSliceConst = SliceConstant(slicetype, slice(None), name="slice(None)")
 
 
 class NoneTypeT(Generic):

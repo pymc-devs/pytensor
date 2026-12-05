@@ -6,7 +6,7 @@ from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.graph.op import Op
 from pytensor.link.c.op import COp
 from pytensor.tensor.type import lscalar
-from pytensor.tensor.type_other import SliceType
+from pytensor.tensor.type_other import SliceConstant, SliceType
 from pytensor.tensor.variable import TensorVariable
 from pytensor.typed_list.type import TypedListType
 
@@ -83,7 +83,7 @@ class GetItem(COp):
         assert isinstance(x.type, TypedListType)
         if not isinstance(index, Variable):
             if isinstance(index, slice):
-                index = Constant(SliceType(), index)
+                index = SliceConstant(SliceType(), index)
                 return Apply(self, [x, index], [x.type()])
             else:
                 index = pt.constant(index, ndim=0, dtype="int64")
