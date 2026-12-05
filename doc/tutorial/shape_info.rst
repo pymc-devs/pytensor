@@ -39,9 +39,10 @@ Specifying Exact Shape
 
 You can create variables with static shape information as follows:
 
-.. code-block:: python
-
-    pytensor.tensor.tensor("float64", shape=(4, 3, 2))
+>>> import pytensor.tensor as pt
+>>> x = pt.tensor(dtype="float64", shape=(4, 3, 2))
+>>> x.type.shape
+(4, 3, 2)
 
 
 You can also pass shape information directly to some :class:`Op`\s, like ``RandomVariables``
