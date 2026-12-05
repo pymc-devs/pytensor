@@ -1,10 +1,16 @@
 import numpy as np
 
-from pytensor import scalar as ps
 from pytensor.graph.basic import Apply
 from pytensor.graph.op import Op
 from pytensor.tensor.basic import as_tensor_variable
-from pytensor.tensor.type import dmatrix, dvector, iscalar, matrix
+from pytensor.tensor.type import iscalar, tensor, vector
+
+
+def _numpy_linalg_dtype(*dtypes):
+    # NumPy's linear algebra promotes integer and boolean inputs to float64.
+    return np.result_type(
+        *(np.float64 if np.dtype(dtype).kind in "biu" else dtype for dtype in dtypes)
+    ).name
 
 
 class Lstsq(Op):
@@ -14,14 +20,16 @@ class Lstsq(Op):
         x = as_tensor_variable(x)
         y = as_tensor_variable(y)
         rcond = as_tensor_variable(rcond)
+        dtype = _numpy_linalg_dtype(x.dtype, y.dtype)
+        real_dtype = np.finfo(dtype).dtype.name
         return Apply(
             self,
             [x, y, rcond],
             [
-                dmatrix(),
-                dvector(),
+                tensor(dtype=dtype, shape=(None,) * y.ndim),
+                vector(dtype=real_dtype),
                 iscalar(),
-                dvector(),
+                vector(dtype=real_dtype),
             ],
         )
 
@@ -29,7 +37,7 @@ class Lstsq(Op):
         zz = np.linalg.lstsq(inputs[0], inputs[1], inputs[2])
         outputs[0][0] = zz[0]
         outputs[1][0] = zz[1]
-        outputs[2][0] = np.asarray(zz[2])
+        outputs[2][0] = np.asarray(zz[2], dtype=node.outputs[2].dtype)
         outputs[3][0] = zz[3]
 
 
@@ -51,8 +59,10 @@ class TensorSolve(Op):
     def make_node(self, a, b):
         a = as_tensor_variable(a)
         b = as_tensor_variable(b)
-        out_dtype = ps.upcast(a.dtype, b.dtype)
-        x = matrix(dtype=out_dtype)
+        out_dtype = _numpy_linalg_dtype(a.dtype, b.dtype)
+        # Match the trailing-dimension slice used by numpy.linalg.tensorsolve.
+        out_ndim = len(a.type.shape[b.ndim - a.ndim :])
+        x = tensor(dtype=out_dtype, shape=(None,) * out_ndim)
         return Apply(self, [a, b], [x])
 
     def perform(self, node, inputs, outputs):

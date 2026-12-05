@@ -55,6 +55,31 @@ def test_tensorsolve():
     assert n_z.dtype == Z.dtype
 
 
+@pytest.mark.parametrize(
+    "a_dtype,b_dtype",
+    [("float32", "float32"), ("int64", "int64"), ("complex64", "int8")],
+)
+@pytest.mark.parametrize("solver", ["tensorsolve", "lstsq"])
+def test_vector_solution_metadata(solver, a_dtype, b_dtype):
+    a = np.array([[3, 1], [1, 2]], dtype=a_dtype)
+    b = np.array([9, 8], dtype=b_dtype)
+    a_var = matrix(dtype=a_dtype)
+    b_var = vector(dtype=b_dtype)
+
+    if solver == "tensorsolve":
+        solution = tensorsolve(a_var, b_var)
+        expected = np.linalg.tensorsolve(a, b)
+    else:
+        solution, _, _, singular_values = lstsq(a_var, b_var, -1.0)
+        expected, _, _, expected_singular_values = np.linalg.lstsq(a, b, rcond=-1.0)
+        assert singular_values.dtype == expected_singular_values.dtype.name
+
+    assert solution.ndim == expected.ndim
+    assert solution.dtype == expected.dtype.name
+    f = function([a_var, b_var], solution + 1)
+    np.testing.assert_allclose(f(a, b), expected + 1)
+
+
 class TestLstsq:
     def test_correct_solution(self):
         x = lmatrix()
