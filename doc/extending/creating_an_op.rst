@@ -801,7 +801,7 @@ You can omit the :meth:`pushforward` method. Try to implement the testing appara
 
 
 :func:`wrap_py`
--------------
+---------------
 
 :func:`wrap_py` is a Python decorator that converts a Python function into a
 basic PyTensor :class:`~pytensor.graph.op.Op` that will call the supplied function during execution.
@@ -841,7 +841,7 @@ It takes an optional :meth:`infer_shape` parameter that must have this signature
 
 
 :func:`wrap_py` Example
-^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^
 
 .. testcode:: asop
 

@@ -17,6 +17,7 @@ dependencies:
   - sphinx-design
   - sphinx-sitemap
   - pygments
+  - pytest
   - pydot
   - ipython
   - myst-nb
