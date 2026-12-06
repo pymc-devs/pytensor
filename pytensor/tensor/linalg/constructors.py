@@ -99,20 +99,21 @@ def block_diag(*matrices: TensorVariable):
     --------
     Create a block diagonal matrix from two 2x2 matrices:
 
-    ..code-block:: python
+    .. code-block:: python
 
         import numpy as np
+        import pytensor.tensor as pt
         from pytensor.tensor.linalg import block_diag
 
         A = pt.as_tensor_variable(np.array([[1, 2], [3, 4]]))
         B = pt.as_tensor_variable(np.array([[5, 6], [7, 8]]))
 
-        result = block_diagonal(A, B, name='X')
+        result = block_diag(A, B)
         print(result.eval())
-        Out: array([[1, 2, 0, 0],
-                     [3, 4, 0, 0],
-                     [0, 0, 5, 6],
-                     [0, 0, 7, 8]])
+        # [[1 2 0 0]
+        #  [3 4 0 0]
+        #  [0 0 5 6]
+        #  [0 0 7 8]]
     """
     if len(matrices) == 1:
         return matrices[0]

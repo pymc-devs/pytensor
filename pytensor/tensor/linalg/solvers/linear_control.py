@@ -219,7 +219,7 @@ def solve_discrete_lyapunov(
     method: str, one of ``"direct"`` or ``"bilinear"``
         Solver method used, . ``"direct"`` solves the problem directly via matrix inversion.  This has a pure
         PyTensor implementation and can thus be cross-compiled to supported backends, and should be preferred when
-         ``N`` is not large. The direct method scales poorly with the size of ``N``, and the bilinear can be
+        ``N`` is not large. The direct method scales poorly with the size of ``N``, and the bilinear can be
         used in these cases.
 
     Returns
@@ -365,7 +365,7 @@ def solve_discrete_are(
     ----------
     .. [1]  P. van Dooren , "A Generalized Eigenvalue Approach For Solving
        Riccati Equations.", SIAM Journal on Scientific and Statistical
-       Computing, Vol.2(2), :doi:`10.1137/0902010`
+       Computing, Vol.2(2), https://doi.org/10.1137/0902010
 
     .. [2] A.J. Laub, "A Schur Method for Solving Algebraic Riccati
        Equations.", Massachusetts Institute of Technology. Laboratory for
@@ -373,7 +373,7 @@ def solve_discrete_are(
        http://hdl.handle.net/1721.1/1301
 
     .. [3] P. Benner, "Symplectic Balancing of Hamiltonian Matrices", 2001,
-       SIAM J. Sci. Comput., 2001, Vol.22(5), :doi:`10.1137/S1064827500367993`
+       SIAM J. Sci. Comput., 2001, Vol.22(5), https://doi.org/10.1137/S1064827500367993
     """
     A, B, Q, R = map(as_tensor_variable, (A, B, Q, R))
     is_complex = any(

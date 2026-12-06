@@ -692,9 +692,9 @@ reference
 .. automodule:: pytensor.scan
 
 .. autofunction:: pytensor.map
-.. autofunction:: pytensor.reduce
-.. autofunction:: pytensor.foldl
-.. autofunction:: pytensor.foldr
+.. autofunction:: pytensor.scan.reduce
+.. autofunction:: pytensor.scan.foldl
+.. autofunction:: pytensor.scan.foldr
 .. autofunction:: pytensor.scan
    :noindex:
 .. autofunction:: pytensor.scan.scan_checkpoints

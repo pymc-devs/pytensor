@@ -236,7 +236,7 @@ However, PyTensor may sometimes fail to prune dead branches or fuse common expre
 such as Scan and OpFromGraph, that would be more easily avoidable in a direct implentation of the pushforward.
 
 When this is a concern, it is possible to force `pushforward` to use the specialized `Op.pushforward` methods by passing
-`use_op_pushforward=True`. Note that this will fail if the graph contains `Op`s that don't implement this method.
+`use_op_pushforward=True`. Note that this will fail if the graph contains `Op`\s that don't implement this method.
 
 
 >>> JV = pytensor.gradient.pushforward(y, W, V, use_op_pushforward=True)

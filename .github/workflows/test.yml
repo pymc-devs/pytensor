@@ -292,14 +292,35 @@ jobs:
           export PYTENSOR_FLAGS=on_opt_error=raise,on_shape_error=raise,gcc__cxxflags=-pipe
           python -m pytest --runslow --benchmark-only
 
+  docs:
+    name: "Docs"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          micromamba-version: "1.5.10-0" # until https://github.com/mamba-org/setup-micromamba/issues/225 is resolved
+          environment-file: doc/environment.yml
+          init-shell: bash
+          cache-environment: true
+          post-cleanup: "all"
+      - name: Build the docs, failing on any warning
+        shell: micromamba-shell {0}
+        run: |
+          cd doc && python -m sphinx -T -W --keep-going -b html . ../build/docs/html
+
   all-checks:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     name: "All tests"
-    needs: [changes, style, test]
+    needs: [changes, style, test, docs]
     steps:
       - name: Check build matrix status
-        if: ${{ needs.changes.outputs.changes == 'true' && (needs.style.result != 'success' || needs.test.result != 'success') }}
+        if: ${{ (needs.changes.outputs.changes == 'true' && (needs.style.result != 'success' || needs.test.result != 'success')) || needs.docs.result != 'success' }}
         run: exit 1
 
   upload-coverage:

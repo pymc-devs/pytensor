@@ -27,10 +27,10 @@ Pickler = pickle.Pickler
 class StripPickler(Pickler):
     """Subclass of `Pickler` that strips unnecessary attributes from PyTensor objects.
 
-    Example
-    -------
+    Examples
+    --------
 
-    ..code-block:: python
+    .. code-block:: python
 
         fn_args = {
             "inputs": inputs,

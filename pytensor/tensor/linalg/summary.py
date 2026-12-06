@@ -196,10 +196,12 @@ def norm(
 
     ord: float, str or int, optional
         Order of norm. If `ord` is a str, it must be one of the following:
-            - 'fro' or 'f' : Frobenius norm
-            - 'nuc' : nuclear norm
-            - 'inf' : Infinity norm
-            - '-inf' : Negative infinity norm
+
+        - 'fro' or 'f' : Frobenius norm
+        - 'nuc' : nuclear norm
+        - 'inf' : Infinity norm
+        - '-inf' : Negative infinity norm
+
         If an integer, order can be one of -2, -1, 0, 1, or 2.
         Otherwise `ord` must be a float.
 

@@ -1,35 +1,35 @@
 
 .. _op_contract:
 
-=============
-:class:`Op`\s
-=============
+================================
+:class:`~pytensor.graph.op.Op`\s
+================================
 
-An :class:`Op` is a :ref:`graph object <graphstructures>` that defines and performs computations in a graph.
+An :class:`~pytensor.graph.op.Op` is a :ref:`graph object <graphstructures>` that defines and performs computations in a graph.
 
 It has to define the following methods.
 
 .. function:: make_node(*inputs)
 
-  This method is responsible for creating output :class:`Variable`\s of a
-  suitable symbolic `Type` to serve as the outputs of this :Class:`Op`'s
-  application.  The :class:`Variable`\s found in ``*inputs`` must be operated on
+  This method is responsible for creating output :class:`~pytensor.graph.basic.Variable`\s of a
+  suitable symbolic `Type` to serve as the outputs of this :class:`~pytensor.graph.op.Op`'s
+  application.  The :class:`~pytensor.graph.basic.Variable`\s found in ``*inputs`` must be operated on
   using PyTensor's symbolic language to compute the symbolic output
-  :class:`Variable`\s. This method should put these outputs into an :class:`Apply`
-  instance, and return the :class:`Apply` instance.
+  :class:`~pytensor.graph.basic.Variable`\s. This method should put these outputs into an :class:`~pytensor.graph.basic.Apply`
+  instance, and return the :class:`~pytensor.graph.basic.Apply` instance.
 
-  This method creates an :class:`Apply` node representing the application of
+  This method creates an :class:`~pytensor.graph.basic.Apply` node representing the application of
   the `Op` on the inputs provided. If the `Op` cannot be applied to these
   inputs, it must raise an appropriate exception.
 
-  The inputs of the :class:`Apply` instance returned by this call must be
+  The inputs of the :class:`~pytensor.graph.basic.Apply` instance returned by this call must be
   ordered correctly: a subsequent ``self.make_node(*apply.inputs)``
   must produce something equivalent to the first ``apply``.
 
 .. function:: perform(node, inputs, output_storage)
 
-  This method computes the function associated to this :class:`Op`. ``node`` is
-  an :class:`Apply` node created by the :class:`Op`'s :meth:`Op.make_node` method. ``inputs``
+  This method computes the function associated to this :class:`~pytensor.graph.op.Op`. ``node`` is
+  an :class:`~pytensor.graph.basic.Apply` node created by the :class:`~pytensor.graph.op.Op`'s :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` method. ``inputs``
   is a list of references to data to operate on using non-symbolic
   statements, (i.e., statements in Python, NumPy). ``output_storage``
   is a list of storage cells where the variables of the computation
@@ -37,10 +37,10 @@ It has to define the following methods.
 
   More specifically:
 
-    - ``node``: This is a reference to an :class:`Apply` node which was previously
-      obtained via the :meth:`Op.make_node` method. It is typically not
-      used in simple :class:`Op`\s, but it contains symbolic information that
-      could be required for complex :class:`Op`\s.
+    - ``node``: This is a reference to an :class:`~pytensor.graph.basic.Apply` node which was previously
+      obtained via the :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` method. It is typically not
+      used in simple :class:`~pytensor.graph.op.Op`\s, but it contains symbolic information that
+      could be required for complex :class:`~pytensor.graph.op.Op`\s.
 
     - ``inputs``: This is a list of data from which the values stored in ``output_storage``
       are to be computed using non-symbolic language.
@@ -48,7 +48,7 @@ It has to define the following methods.
     - ``output_storage``: This is a list of storage cells where the output is to be stored.
       A storage cell is a one-element list. It is forbidden to change
       the length of the list(s) contained in ``output_storage``.
-      There is one storage cell for each output of the :class:`Op`.
+      There is one storage cell for each output of the :class:`~pytensor.graph.op.Op`.
 
       The data put in ``output_storage`` must match the type of the
       symbolic output. This is a situation where the ``node`` argument
@@ -57,7 +57,7 @@ It has to define the following methods.
       A function :class:`Mode` may allow ``output_storage`` elements to persist
       between evaluations, or it may reset ``output_storage`` cells to
       hold a value of ``None``.  It can also pre-allocate some memory
-      for the :class:`Op` to use.  This feature can allow :meth:`Op.perform` to reuse
+      for the :class:`~pytensor.graph.op.Op` to use.  This feature can allow :meth:`Op.perform <pytensor.graph.op.Op.perform>` to reuse
       memory between calls, for example. If there is something
       preallocated in the ``output_storage``, it will be of the good
       dtype, but can have the wrong shape and have any stride pattern.
@@ -69,20 +69,20 @@ It has to define the following methods.
 
   You must be careful about aliasing outputs to inputs, and making
   modifications to any of the inputs. See :ref:`Views and inplace
-  operations <views_and_inplace>` before writing a :meth:`Op.perform`
+  operations <views_and_inplace>` before writing a :meth:`Op.perform <pytensor.graph.op.Op.perform>`
   implementation that does either of these things.
 
 
 .. function:: __eq__(other)
 
-  ``other`` is also an :class:`Op`.
+  ``other`` is also an :class:`~pytensor.graph.op.Op`.
 
   Returning ``True`` here is a promise to the rewrite system
-  that the other :class:`Op` will produce exactly the same graph effects
-  (e.g. from its :meth:`Op.perform`) as this one, given identical inputs. This means it
+  that the other :class:`~pytensor.graph.op.Op` will produce exactly the same graph effects
+  (e.g. from its :meth:`Op.perform <pytensor.graph.op.Op.perform>`) as this one, given identical inputs. This means it
   will produce the same output values, it will destroy the same
-  inputs (same :attr:`Op.destroy_map`), and will alias outputs to the same
-  inputs (same :attr:`Op.view_map`). For more details, see
+  inputs (same :attr:`Op.destroy_map <pytensor.graph.op.Op.destroy_map>`), and will alias outputs to the same
+  inputs (same :attr:`Op.view_map <pytensor.graph.op.Op.view_map>`). For more details, see
   :ref:`views_and_inplace`.
 
   .. note::
@@ -92,16 +92,16 @@ It has to define the following methods.
 
 .. function:: __hash__()
 
-  If two :class:`Op` instances compare equal, then they **must** return the
+  If two :class:`~pytensor.graph.op.Op` instances compare equal, then they **must** return the
   same hash value.
 
   Equally important, this hash value must not change during the
-  lifetime of self.  :class:`Op` instances should be immutable in this
+  lifetime of self.  :class:`~pytensor.graph.op.Op` instances should be immutable in this
   sense.
 
 .. note::
 
-    If you set :attr:`Op.__props__`, this will be automatically generated.
+    If you set :attr:`Op.__props__ <pytensor.graph.op.Op.__props__>`, this will be automatically generated.
 
 .. op_optional:
 
@@ -127,7 +127,7 @@ Optional methods or attributes
   If this member variable is an integer, then the default
   implementation of ``__call__`` will return
   ``node.outputs[self.default_output]``, where ``node`` was returned
-  by :meth:`Op.make_node`.  Otherwise, the entire list of outputs will be
+  by :meth:`Op.make_node <pytensor.graph.op.Op.make_node>`.  Otherwise, the entire list of outputs will be
   returned, unless it is of length 1, where the single element will be
   returned by itself.
 
@@ -135,9 +135,9 @@ Optional methods or attributes
 
    This function must return a thunk, that is a zero-arguments
    function that encapsulates the computation to be performed by this
-   :class:`Op` on the arguments of the node.
+   :class:`~pytensor.graph.op.Op` on the arguments of the node.
 
-   :param node: :class:`Apply` instance
+   :param node: :class:`~pytensor.graph.basic.Apply` instance
      The node for which a thunk is requested.
    :param storage_map: dict of lists
      This maps variables to a one-element lists holding the variable's
@@ -168,18 +168,18 @@ Optional methods or attributes
    :meth:`make_node` with the supplied arguments and returns the
    result indexed by `default_output`.  This can be overridden by
    subclasses to do anything else, but must return either an PyTensor
-   :class:`Variable` or a list of :class:`Variable`\s.
+   :class:`~pytensor.graph.basic.Variable` or a list of :class:`~pytensor.graph.basic.Variable`\s.
 
    If you feel the need to override `__call__` to change the graph
    based on the arguments, you should instead create a function that
-   will use your :class:`Op` and build the graphs that you want and call that
-   instead of the :class:`Op` instance directly.
+   will use your :class:`~pytensor.graph.op.Op` and build the graphs that you want and call that
+   instead of the :class:`~pytensor.graph.op.Op` instance directly.
 
 .. function:: infer_shape(fgraph, node, shapes)
 
    This function is needed for shape rewrites. ``shapes`` is a
-   list with one tuple for each input of the :class:`Apply` node (which corresponds
-   to the inputs of the :class:`Op`).  Each tuple contains as many elements as the
+   list with one tuple for each input of the :class:`~pytensor.graph.basic.Apply` node (which corresponds
+   to the inputs of the :class:`~pytensor.graph.op.Op`).  Each tuple contains as many elements as the
    number of dimensions of the corresponding input. The value of each element
    is the shape (number of items) along the corresponding dimension of that
    specific input.
@@ -205,8 +205,8 @@ Optional methods or attributes
 .. function:: __str__()
 
    This allows you to specify a more informative string representation of your
-   :class:`Op`. If an `Op` has parameters, it is highly recommended to have the
-   ``__str__`` method include the name of the :class:`Op` and the :Class:`Op`'s parameters'
+   :class:`~pytensor.graph.op.Op`. If an `Op` has parameters, it is highly recommended to have the
+   ``__str__`` method include the name of the :class:`~pytensor.graph.op.Op` and the :class:`~pytensor.graph.op.Op`'s parameters'
    values.
 
    .. note::
@@ -219,10 +219,10 @@ Optional methods or attributes
    Default: Return ``True``
 
    By default when rewrites are enabled, we remove during
-   function compilation :class:`Apply` nodes whose inputs are all constants.
-   We replace the :class:`Apply` node with an PyTensor constant variable.
-   This way, the :class:`Apply` node is not executed at each function
-   call. If you want to force the execution of an :class:`Op` during the
+   function compilation :class:`~pytensor.graph.basic.Apply` nodes whose inputs are all constants.
+   We replace the :class:`~pytensor.graph.basic.Apply` node with an PyTensor constant variable.
+   This way, the :class:`~pytensor.graph.basic.Apply` node is not executed at each function
+   call. If you want to force the execution of an :class:`~pytensor.graph.op.Op` during the
    function call, make do_constant_folding return False.
 
    Keep graph-dependent decisions about rewrite ordering, consumers, and
@@ -237,15 +237,15 @@ Optional methods or attributes
    Undefined by default.
 
    If you define this function then it will be used instead of C code
-   or :meth:`Op.perform` to do the computation while debugging (currently
+   or :meth:`Op.perform <pytensor.graph.op.Op.perform>` to do the computation while debugging (currently
    DebugMode, but others may also use it in the future).  It has the
-   same signature and contract as :meth:`Op.perform`.
+   same signature and contract as :meth:`Op.perform <pytensor.graph.op.Op.perform>`.
 
-   This enables :class:`Op`\s that cause trouble with DebugMode with their
+   This enables :class:`~pytensor.graph.op.Op`\s that cause trouble with DebugMode with their
    normal behaviour to adopt a different one when run under that
-   mode. If your :class:`Op` doesn't have any problems, don't implement this.
+   mode. If your :class:`~pytensor.graph.op.Op` doesn't have any problems, don't implement this.
 
-If you want your :class:`Op` to work with :func:`pytensor.gradient.grad` you also
+If you want your :class:`~pytensor.graph.op.Op` to work with :func:`pytensor.gradient.grad` you also
 need to implement the functions described below.
 
 Automatic Differentiation
@@ -265,9 +265,9 @@ and :func:`pytensor.gradient.pushforward`.
   :math:`\bar{y}` are the cotangent (row) vectors (upstream gradients).
 
   Both ``inputs``, ``outputs``, and ``cotangents`` are lists of symbolic PyTensor
-  :class:`Variable`\s and those must be operated on using PyTensor's symbolic
-  language. The :meth:`Op.pullback` method must return a list containing one
-  :class:`Variable` for each input. Each returned :class:`Variable` represents
+  :class:`~pytensor.graph.basic.Variable`\s and those must be operated on using PyTensor's symbolic
+  language. The :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` method must return a list containing one
+  :class:`~pytensor.graph.basic.Variable` for each input. Each returned :class:`~pytensor.graph.basic.Variable` represents
   the cotangent with respect to that input computed based on the symbolic
   cotangents with respect to each output.
 
@@ -282,29 +282,29 @@ and :func:`pytensor.gradient.pushforward`.
 
   If an element of ``cotangents`` is of type
   :class:`pytensor.gradient.DisconnectedType`, it means that the cost is not a
-  function of this output. If any of the :class:`Op`'s inputs participate in
-  the computation of only disconnected outputs, then :meth:`Op.pullback` should
+  function of this output. If any of the :class:`~pytensor.graph.op.Op`'s inputs participate in
+  the computation of only disconnected outputs, then :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` should
   return :class:`DisconnectedType` variables for those inputs.
 
-  If :meth:`Op.pullback` is not defined, then PyTensor assumes it has been
+  If :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` is not defined, then PyTensor assumes it has been
   forgotten.  Symbolic differentiation will fail on a graph that
-  includes this :class:`Op`.
+  includes this :class:`~pytensor.graph.op.Op`.
 
-  If an :class:`Op` has a single vector-valued output ``y`` and a single
-  vector-valued input ``x``, then :meth:`Op.pullback` will be passed ``x``,
+  If an :class:`~pytensor.graph.op.Op` has a single vector-valued output ``y`` and a single
+  vector-valued input ``x``, then :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` will be passed ``x``,
   ``y``, and a cotangent vector ``z``. Define ``J`` to be the Jacobian of ``y``
   with respect to ``x``. The method should return ``dot(z, J)``. When
-  :func:`pytensor.grad` calls :meth:`Op.pullback`, it will set ``z`` to be the
-  gradient of the cost ``C`` with respect to ``y``. If this :class:`Op` is the only
-  :class:`Op` that acts on ``x``, then ``dot(z, J)`` is the gradient of C with
-  respect to ``x``. If there are other :class:`Op`\s that act on ``x``,
+  :func:`pytensor.grad` calls :meth:`Op.pullback <pytensor.graph.op.Op.pullback>`, it will set ``z`` to be the
+  gradient of the cost ``C`` with respect to ``y``. If this :class:`~pytensor.graph.op.Op` is the only
+  :class:`~pytensor.graph.op.Op` that acts on ``x``, then ``dot(z, J)`` is the gradient of C with
+  respect to ``x``. If there are other :class:`~pytensor.graph.op.Op`\s that act on ``x``,
   :func:`pytensor.grad` will add up the terms of ``x``'s gradient contributed
-  by each :meth:`Op.pullback`.
+  by each :meth:`Op.pullback <pytensor.graph.op.Op.pullback>`.
 
   In practice, it is probably not a good idea to explicitly construct
   the Jacobian, which might be very large and very sparse. However,
   the returned value should be equal to the vector-Jacobian product.
-  Note that an :class:`Op`'s inputs and outputs may include scalars,
+  Note that an :class:`~pytensor.graph.op.Op`'s inputs and outputs may include scalars,
   matrices, sparse arrays, or higher-dimensional tensors — not just vectors.
   The VJP contract still applies: conceptually, each of these can be viewed
   as a vector that has been reshaped into a tensor. The returned cotangent
@@ -313,17 +313,17 @@ and :func:`pytensor.gradient.pushforward`.
   output.
 
   PyTensor currently imposes the following constraints on the values
-  returned by the :meth:`Op.pullback` method:
+  returned by the :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` method:
 
-  1) They must be :class:`Variable` instances.
+  1) They must be :class:`~pytensor.graph.basic.Variable` instances.
   2) When they are types that have dtypes, they must never have an integer dtype.
 
-  The output cotangents passed *to* :meth:`Op.pullback` will also obey these
+  The output cotangents passed *to* :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` will also obey these
   constraints.
 
   Integers are a tricky subject. Integers are the main reason for
   having :class:`DisconnectedType`, :class:`NullType` or zero gradient. When you have an
-  integer as an argument to your :meth:`Op.pullback` method, recall the definition of
+  integer as an argument to your :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` method, recall the definition of
   a derivative to help you decide what value to return:
 
   :math:`\frac{d f}{d x} = \lim_{\epsilon \rightarrow 0} (f(x+\epsilon)-f(x))/\epsilon`.
@@ -363,7 +363,7 @@ and :func:`pytensor.gradient.pushforward`.
 
   1) :math:`f(x,y)` is a dot product between :math:`x` and :math:`y`. :math:`x` and :math:`y` are integers.
      Since the output is also an integer, :math:`f` is a step function.
-     Its gradient is zero almost everywhere, so :meth:`Op.pullback` should return
+     Its gradient is zero almost everywhere, so :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` should return
      zeros in the shape of :math:`x` and :math:`y`.
   2) :math:`f(x,y)` is a dot product between :math:`x` and :math:`y`. :math:`x`
      is floating point and :math:`y` is an integer.  In this case the output is
@@ -376,7 +376,7 @@ and :func:`pytensor.gradient.pushforward`.
      along a fractional axis?  The gradient with respect to :math:`x` is 0,
      because :math:`f(x+\epsilon, y) = f(x)` almost everywhere.
   4) :math:`f(x,y)` is a vector with :math:`y` elements, each of which taking on
-     the value :math:`x` The :meth:`Op.pullback` method should return
+     the value :math:`x` The :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` method should return
      :class:`DisconnectedType` for :math:`y`, because the elements of :math:`f`
      don't depend on :math:`y`. Only the shape of :math:`f` depends on
      :math:`y`. You probably also want to implement a connection_pattern method to encode this.
@@ -404,7 +404,7 @@ and :func:`pytensor.gradient.pushforward`.
   differentiated.
 
   The method must return the same number of outputs as there are outputs of
-  the :class:`Op`. For each output, the result is the Jacobian of that output
+  the :class:`~pytensor.graph.op.Op`. For each output, the result is the Jacobian of that output
   with respect to the inputs, right-multiplied by the tangent vector. Return
   a variable of type :class:`DisconnectedType` for outputs that are disconnected
   from all inputs.
@@ -420,7 +420,7 @@ and :func:`pytensor.gradient.pushforward`.
   ``outputs[output_idx]``.
 
   The ``node`` parameter is needed to determine the number of inputs. Some
-  :class:`Op`\s such as :class:`Subtensor` take a variable number of inputs.
+  :class:`~pytensor.graph.op.Op`\s such as :class:`Subtensor` take a variable number of inputs.
 
   If no connection_pattern is specified, :func:`pytensor.gradient.grad` will
   assume that all inputs have some elements connected to some
@@ -429,19 +429,19 @@ and :func:`pytensor.gradient.pushforward`.
   This method conveys two pieces of information that are otherwise
   not part of the PyTensor graph:
 
-  1) Which of the :class:`Op`'s inputs are truly ancestors of each of the
-     :class:`Op`'s outputs. Suppose an :class:`Op` has two inputs, :math:`x` and :math:`y`, and
+  1) Which of the :class:`~pytensor.graph.op.Op`'s inputs are truly ancestors of each of the
+     :class:`~pytensor.graph.op.Op`'s outputs. Suppose an :class:`~pytensor.graph.op.Op` has two inputs, :math:`x` and :math:`y`, and
      outputs :math:`f(x)` and :math:`g(y)`. :math:`y` is not really an ancestor of :math:`f`, but
      it appears to be so in the PyTensor graph.
   2) Whether the actual elements of each input/output are relevant to a
      computation.
-     For example, the shape :class:`Op` does not read its input's elements,
+     For example, the shape :class:`~pytensor.graph.op.Op` does not read its input's elements,
      only its shape metadata. :math:`\frac{d shape(x)}{dx}` should thus raise
      a disconnected input exception (if these exceptions are enabled).
-     As another example, the elements of the :class:`Alloc` :class:`Op`'s outputs
-     are not affected by the shape arguments to the :class:`Alloc` :class:`Op`.
+     As another example, the elements of the :class:`Alloc` :class:`~pytensor.graph.op.Op`'s outputs
+     are not affected by the shape arguments to the :class:`Alloc` :class:`~pytensor.graph.op.Op`.
 
-  Failing to implement this function for an :class:`Op` that needs it can
+  Failing to implement this function for an :class:`~pytensor.graph.op.Op` that needs it can
   result in two types of incorrect behavior:
 
   1) :func:`pytensor.gradient.grad` erroneously raising a ``TypeError`` reporting that

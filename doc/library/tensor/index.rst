@@ -23,12 +23,10 @@ symbolic expressions using calls that look just like numpy calls, such as
     utils
     elemwise
     extra_ops
-    io
     linalg
     slinalg
     nlinalg
     fft
-    conv
     math_opt
     basic_opt
     functional

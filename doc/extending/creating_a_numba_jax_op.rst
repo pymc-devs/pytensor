@@ -1,18 +1,20 @@
+.. _creating_a_numba_jax_op:
+
 Adding JAX, Numba and Pytorch support for `Op`\s
 ================================================
 
 PyTensor is able to convert its graphs into JAX, Numba and Pytorch compiled functions. In order to do
-this, each :class:`Op` in an PyTensor graph must have an equivalent JAX/Numba/Pytorch implementation function.
+this, each :class:`~pytensor.graph.op.Op` in an PyTensor graph must have an equivalent JAX/Numba/Pytorch implementation function.
 
-This tutorial will explain how JAX, Numba and Pytorch implementations are created for an :class:`Op`.
+This tutorial will explain how JAX, Numba and Pytorch implementations are created for an :class:`~pytensor.graph.op.Op`.
 
-Step 1: Identify the PyTensor :class:`Op` you'd like to implement
------------------------------------------------------------------
+Step 1: Identify the PyTensor :class:`~pytensor.graph.op.Op` you'd like to implement
+------------------------------------------------------------------------------------
 
-Find the source for the PyTensor :class:`Op` you'd like to be supported and
+Find the source for the PyTensor :class:`~pytensor.graph.op.Op` you'd like to be supported and
 identify the function signature and return values. These can be determined by
-looking at the :meth:`Op.make_node` implementation. In general, one needs to be familiar
-with PyTensor :class:`Op`\s in order to provide a conversion implementation, so first read
+looking at the :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` implementation. In general, one needs to be familiar
+with PyTensor :class:`~pytensor.graph.op.Op`\s in order to provide a conversion implementation, so first read
 :ref:`creating_an_op` if you are not familiar.
 
 For example, you want to extend support for :class:`CumsumOp`\:
@@ -28,8 +30,8 @@ For example, you want to extend support for :class:`CumsumOp`\:
             return obj
 
 
-:class:`CumsumOp` turns out to be a variant of :class:`CumOp`\ :class:`Op`
-which currently has an :meth:`Op.make_node` as follows:
+:class:`CumsumOp` turns out to be a variant of :class:`CumOp`\ :class:`~pytensor.graph.op.Op`
+which currently has an :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` as follows:
 
 .. code:: python
 
@@ -44,14 +46,14 @@ which currently has an :meth:`Op.make_node` as follows:
 
         return Apply(self, [x], [out_type])
 
-The :class:`Apply` instance that's returned specifies the exact types of inputs that
+The :class:`~pytensor.graph.basic.Apply` instance that's returned specifies the exact types of inputs that
 our implementation will receive and the exact types of outputs it's expected to
 return--both in terms of their data types and number of dimensions/shapes.
 The actual inputs our implementation will receive are necessarily numeric values
-or NumPy :class:`ndarray`\s; all that :meth:`Op.make_node` tells us is the
+or NumPy :class:`ndarray`\s; all that :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` tells us is the
 general signature of the underlying computation.
 
-More specifically, the :class:`Apply` implies that there is one input that is
+More specifically, the :class:`~pytensor.graph.basic.Apply` implies that there is one input that is
 automatically converted to PyTensor variables via :func:`as_tensor_variable`.
 There is another parameter, `axis`, that is used to determine the direction
 of the operation, hence shape of the output. The check that follows imply that
@@ -63,9 +65,9 @@ It also tells us that there's only one return value, that it has a data type
 determined by :meth:`x.type` i.e., the data type of the original tensor.
 This implies that the result is necessarily a matrix.
 
-Some class may have a more complex behavior. For example, the :class:`CumOp`\ :class:`Op`
-also has another variant :class:`CumprodOp`\ :class:`Op` with the exact signature
-as :class:`CumsumOp`\ :class:`Op`. The difference lies in that the `mode` attribute in
+Some class may have a more complex behavior. For example, the :class:`CumOp`\ :class:`~pytensor.graph.op.Op`
+also has another variant :class:`CumprodOp`\ :class:`~pytensor.graph.op.Op` with the exact signature
+as :class:`CumsumOp`\ :class:`~pytensor.graph.op.Op`. The difference lies in that the `mode` attribute in
 :class:`CumOp` definition:
 
 .. code:: python
@@ -87,26 +89,26 @@ as :class:`CumsumOp`\ :class:`Op`. The difference lies in that the `mode` attrib
 
         c_axis = property(lambda self: np.MAXDIMS if self.axis is None else self.axis)
 
-`__props__` is used to parametrize the general behavior of the :class:`Op`. One need to
+`__props__` is used to parametrize the general behavior of the :class:`~pytensor.graph.op.Op`. One need to
 pay attention to this to decide whether the implementation should support all variants
 or raise an explicit NotImplementedError for cases that are not supported e.g., when
 :class:`CumsumOp` of :class:`CumOp("add")` is supported but not :class:`CumprodOp` of
 :class:`CumOp("mul")`.
 
-Next, we look at the :meth:`Op.perform` implementation to see exactly
-how the inputs and outputs are used to compute the outputs for an :class:`Op`
+Next, we look at the :meth:`Op.perform <pytensor.graph.op.Op.perform>` implementation to see exactly
+how the inputs and outputs are used to compute the outputs for an :class:`~pytensor.graph.op.Op`
 in Python. This method is effectively what needs to be implemented.
 
 Step 2: Find the relevant method in JAX/Numba/Pytorch (or something close)
 --------------------------------------------------------------------------
 
-With a precise idea of what the PyTensor :class:`Op` does we need to figure out how
+With a precise idea of what the PyTensor :class:`~pytensor.graph.op.Op` does we need to figure out how
 to implement it in JAX, Numba or Pytorch. In the best case scenario, there is a similarly named
-function that performs exactly the same computations as the :class:`Op`. For
+function that performs exactly the same computations as the :class:`~pytensor.graph.op.Op`. For
 example, the :class:`Eye` operator has a JAX equivalent: :func:`jax.numpy.eye`
 and a Pytorch equivalent: :func:`torch.eye`.
 
-If we wanted to implement an :class:`Op` like :class:`DimShuffle`, we might need to
+If we wanted to implement an :class:`~pytensor.graph.op.Op` like :class:`DimShuffle`, we might need to
 recreate the functionality with some custom logic.  In many cases, at least some
 custom logic is needed to reformat the inputs and outputs so that they exactly
 match the `Op`'s.
@@ -622,8 +624,8 @@ Step 4: Write tests
 
 
 Note
-----
-In out previous example of extending JAX, :class:`Eye`\ :class:`Op` was used with the test function as follows:
+----------------------------------------------------------------------------------------------------------------------------------
+In out previous example of extending JAX, :class:`Eye`\ :class:`~pytensor.graph.op.Op` was used with the test function as follows:
 
 .. code:: python
 

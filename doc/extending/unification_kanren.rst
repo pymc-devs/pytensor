@@ -19,7 +19,7 @@ Unification, reification and miniKanren (optional)
 
    Importing :mod:`pytensor.graph.rewriting.kanren` registers the dispatchers
    that let :func:`unification.unify` / :func:`unification.reify` and miniKanren
-   relations walk PyTensor :class:`Apply` nodes, :class:`Op`\s and
+   relations walk PyTensor :class:`~pytensor.graph.basic.Apply` nodes, :class:`~pytensor.graph.op.Op`\s and
    :class:`Type`\s. It also registers :class:`PatternVar` with the
    :class:`unification.Var` ABC, so ``isinstance(x, unification.Var)`` and
    :func:`isvar(x)` keep returning ``True`` for PyTensor pattern variables.
@@ -50,7 +50,7 @@ See :mod:`unification`'s documentation for an introduction to unification and re
 
 In order to use :func:`unify` and :func:`reify` with PyTensor graphs, we need an intermediate
 structure that will allow us to represent PyTensor graphs that contain :class:`var`\s, because
-PyTensor :class:`Op`\s and :class:`Apply` nodes will not accept these foreign objects as inputs.
+PyTensor :class:`~pytensor.graph.op.Op`\s and :class:`~pytensor.graph.basic.Apply` nodes will not accept these foreign objects as inputs.
 The `etuples <https://github.com/pythological/etuples>`_ library provides the
 :class:`ExpressionTuple` (tuple-like, with caching for evaluation) that fills this role.
 
@@ -94,7 +94,7 @@ Because :class:`ExpressionTuple`\s effectively model `S-expressions
 <https://github.com/pythological/python-cons>`_ package to unify and reify
 graphs structurally.
 
-Let's say we want to match graphs that use the :class:`add`\ :class:`Op` but could have a
+Let's say we want to match graphs that use the :class:`add`\ :class:`~pytensor.graph.op.Op` but could have a
 varying number of arguments:
 
 >>> from cons import cons
@@ -107,7 +107,7 @@ varying number of arguments:
 >>> s
 {~_2: <pytensor.scalar.basic.Add at 0x7f54dfa5a350>, ~_3: e(x, y, z)}
 
-From here, we can check ``s[op_lv] == add`` to confirm that we have the correct :class:`Op` and
+From here, we can check ``s[op_lv] == add`` to confirm that we have the correct :class:`~pytensor.graph.op.Op` and
 proceed with our rewrite.
 
 >>> res = reify(cons(mul, args_lv), s)
