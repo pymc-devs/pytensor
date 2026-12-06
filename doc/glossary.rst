@@ -27,6 +27,16 @@ Glossary
         * `SciPy documentation about numpy's broadcasting <http://www.scipy.org/EricsBroadcastingDoc>`_
         * `OnLamp article about numpy's broadcasting <http://www.onlamp.com/pub/a/python/2000/09/27/numerically.html>`_
 
+    Canonicalize
+        The first rewrite phase of compilation. It rewrites equivalent
+        expressions into one standard form, so that later rewrites have
+        fewer patterns to match.
+
+    Client
+        An :term:`Apply` node that takes a :term:`Variable` as an input.
+        ``fgraph.clients[var]`` lists the clients of ``var`` as pairs of the
+        node and the position of ``var`` among its inputs.
+
     Constant
         A variable with an immutable value.
         For example, when you type
@@ -132,6 +142,16 @@ Glossary
 
     Shared Variable
         A :term:`Variable` whose value may be shared between multiple functions.  See :func:`shared <shared.shared>` and :func:`pytensor.function <function.function>`.
+
+    Specialize
+        The rewrite phase that follows :term:`stabilize`. It replaces general
+        operations with faster special cases, such as ``x ** 2`` with
+        ``sqr(x)``.
+
+    Stabilize
+        The rewrite phase that follows :term:`canonicalize`. It replaces
+        expressions that lose floating-point precision with stable
+        equivalents, such as ``log(1 + x)`` with ``log1p(x)``.
 
     pytensor.function
         The interface for PyTensor's compilation from symbolic expression graphs

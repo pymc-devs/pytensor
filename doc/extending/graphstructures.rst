@@ -118,8 +118,8 @@ Starting from this graph structure it is easier to understand how
 can be rewritten for performance or stability.
 
 
-Graph Structures
-================
+Structure types
+===============
 
 The following section outlines each type of structure that may be used
 in an PyTensor-built computation graph.
@@ -174,7 +174,7 @@ An :class:`~pytensor.graph.basic.Apply` instance can be created by calling ``gra
    single: Op
    single: graph construct; Op
 
-.. _op:
+.. _graphstructures_op:
 
 
 :class:`~pytensor.graph.op.Op`
@@ -198,7 +198,7 @@ structures, code going like ``def f(x): ...`` would produce an :class:`~pytensor
    single: Type
    single: graph construct; Type
 
-.. _type:
+.. _graphstructures_type:
 
 :class:`Type`
 -------------

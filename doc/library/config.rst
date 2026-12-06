@@ -227,7 +227,7 @@ import ``pytensor`` and print the config variable, as in:
     customized with ``pytensor.scalar.basic.autocast_float``. This policy will
     be deprecated in the future.
 
-    See :ref:`libdoc_tensor_autocasting` for examples and the distinction between
+    See :ref:`autocasting <libdoc_tensor_autocasting>` for examples and the distinction between
     a Python literal and an already typed symbolic constant.
 
 .. attribute:: mode

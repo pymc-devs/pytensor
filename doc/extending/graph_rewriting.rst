@@ -38,9 +38,7 @@ account dependencies that might be all over the graph, should usually be
 graph rewriters. Rewrites that only need a narrow view of sub-graphs are
 better defined as node rewrites.
 
-.. rewriter:
-
-Graph Rewriting
+Graph rewriters
 ---------------
 
 .. class:: GraphRewriter
@@ -321,8 +319,6 @@ PyTensor defines some shortcuts to make :class:`NodeRewriter`\s:
 
 When a rewriter can be naturally expressed using :class:`SubstitutionNodeRewriter`, :class:`RemovalNodeRewriter`
 or :class:`PatternNodeRewriter`, it is highly recommended to use them.
-
-.. _unification:
 
 Unification, reification and miniKanren
 =======================================

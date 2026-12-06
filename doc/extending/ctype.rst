@@ -354,7 +354,7 @@ you set to true in :meth:`CType.c_sync` to notify :meth:`CType.c_cleanup` that :
 was called.
 
 Second, whenever you use ``%(fail)s`` in :meth:`CType.c_extract` or in the code of an
-:ref:`operation <op>`, you can count on :meth:`CType.c_cleanup` being called right
+:ref:`operation <graphstructures_op>`, you can count on :meth:`CType.c_cleanup` being called right
 after that. Therefore, it's important to make sure that :meth:`CType.c_cleanup`
 doesn't depend on any code placed after a reference to
 ``%(fail)s``. Furthermore, because of the way PyTensor blocks code together,
