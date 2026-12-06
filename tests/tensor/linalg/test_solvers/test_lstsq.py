@@ -48,6 +48,14 @@ def test_tensorsolve():
     assert _allclose(n_y, t_y)
     assert n_y.dtype == Y.dtype
 
+    # Check the shape and dtype of the Python fallback for a singular system.
+    fn_py = function([C, D], Y, mode="FAST_COMPILE")
+    np.testing.assert_array_equal(
+        fn_py(np.zeros_like(c), d),
+        np.full(n_y.shape, np.nan, dtype=n_y.dtype),
+        strict=True,
+    )
+
     # check the type upcast now
     E = tensor4("E", dtype="int32")
     F = matrix("F", dtype="float64")
