@@ -311,7 +311,7 @@ jobs:
       - name: Build the docs, failing on any warning
         shell: micromamba-shell {0}
         run: |
-          python -m sphinx -b html -W --keep-going doc build/docs/html
+          cd doc && python -m sphinx -T -W --keep-going -b html . ../build/docs/html
 
   all-checks:
     if: ${{ always() }}
