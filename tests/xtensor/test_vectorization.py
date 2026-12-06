@@ -135,6 +135,19 @@ class TestVectorizeGraph:
         ) + x_new.transpose("d", "a")
         assert_equal_computations([out_vec], [expected])
 
+        # A same-rank Tensor replacement broadcasts over XTensor batch axes.
+        y_unbatched = y.type("y_unbatched")
+        [out_vec] = vectorize_graph(
+            [out], {x: x_new, y: y_unbatched}, new_tensor_dims=["d"]
+        )
+        y_broadcasted = broadcast_to(
+            y_unbatched, (x_new.sizes["d"], y_unbatched.shape[0])
+        )
+        expected = as_xtensor(y_broadcasted[:, 2:], dims=("d", "b")) + x_new.transpose(
+            "d", "a"
+        )
+        assert_equal_computations([out_vec], [expected])
+
     def test_mixed_type_inputs_complex_broadcasting(self):
         a = xtensor("a", dims=("a",), shape=(3,))
         b = xtensor("b", dims=("b"), shape=(5,))
