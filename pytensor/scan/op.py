@@ -1080,7 +1080,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         nit-sots have no input connections (by definition).  Also, don't forget
         that mit-[s|m]ots each have a distinct number of inputs and/or outputs.
 
-        The (outer-)inputs in the :class:`Apply` nodes created by this method
+        The (outer-)inputs in the :class:`~pytensor.graph.basic.Apply` nodes created by this method
         take the following concatenative form:
 
             [n_steps] +

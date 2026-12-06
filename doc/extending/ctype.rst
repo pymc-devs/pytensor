@@ -113,7 +113,7 @@ prefix. The complete list can be found in the documentation for
     .. method:: c_compiler()
 
         Allows to specify a special compiler. This will force this compiler for
-        the current compilation block (a particular :class:`Op` or the full
+        the current compilation block (a particular :class:`~pytensor.graph.op.Op` or the full
         graph).
 
     .. method:: c_code_cache_version()
@@ -137,12 +137,12 @@ prefix. The complete list can be found in the documentation for
 
 Each of these functions take two arguments, ``name`` and ``sub`` which
 must be used to parameterize the C code they return. ``name`` is a
-string which is chosen by the compiler to represent a :class:`Variable` of
+string which is chosen by the compiler to represent a :class:`~pytensor.graph.basic.Variable` of
 the :class:`CType` in such a way that there are no name conflicts between
 different pieces of data. Therefore, all variables declared in
 :meth:`CType.c_declare` should have a name which includes ``name``. Furthermore,
 the name of the variable containing a pointer to the Python object
-associated to the :class:`Variable` is ``py_<name>``.
+associated to the :class:`~pytensor.graph.basic.Variable` is ``py_<name>``.
 
 ``sub``, on the other hand, is a dictionary containing bits of C code
 suitable for use in certain situations. For instance, ``sub['fail']``
@@ -193,7 +193,7 @@ double. That double will be named whatever is passed to our function
 in the ``name`` argument. That will usually be some mangled name like
 ``"V0"``, ``"V2"`` or ``"V92"`` depending on how many nodes there are in the
 computation graph and what rank the current node has. This function
-will be called for all :class:`Variable`\s whose type is ``double``.
+will be called for all :class:`~pytensor.graph.basic.Variable`\s whose type is ``double``.
 
 You can declare as many variables as you want there and you can also
 do typedefs. Make sure that the name of each variable contains the
@@ -220,15 +220,15 @@ it, it's best to publish it somewhere.
 This function has to initialize the double we declared previously to a suitable
 value. This is useful if we want to avoid dealing with garbage values,
 especially if our data type is a pointer. This is not going to be called for all
-:class:`Variable`\s with
-the ``double`` type. Indeed, if a :class:`Variable` is an input that we pass
+:class:`~pytensor.graph.basic.Variable`\s with
+the ``double`` type. Indeed, if a :class:`~pytensor.graph.basic.Variable` is an input that we pass
 from Python, we will want to extract that input from a Python object,
 therefore it is the :meth:`COp.c_extract` method that will be called instead of
 :meth:`COp.c_init`. You can therefore not assume, when writing :meth:`COp.c_extract`, that the
 initialization has been done (in fact you can assume that it *hasn't*
 been done).
 
-:meth:`COp.c_init` will typically be called on output :class:`Variable`\s, but in general
+:meth:`COp.c_init` will typically be called on output :class:`~pytensor.graph.basic.Variable`\s, but in general
 you should only assume that either :meth:`COp.c_init` or :meth:`COp.c_extract` has been
 called, without knowing for sure which of the two.
 
@@ -252,7 +252,7 @@ we have a reference to a Python object which PyTensor has placed in
 given in the inputs. This special variable is declared by PyTensor as
 ``PyObject* py_%(name)s`` where ``PyObject*`` is a pointer to a Python
 object as defined by CPython's C API. This is the reference that
-corresponds, on the Python side of things, to a :class:`Variable` with the
+corresponds, on the Python side of things, to a :class:`~pytensor.graph.basic.Variable` with the
 ``double`` type. It is what the end user will give and what he or she
 expects to get back.
 
@@ -369,9 +369,9 @@ object on which we want to apply computations using C
 code. Conversely, :meth:`CType.c_sync` will only be called if we want to
 communicate the values we have computed to Python, and :meth:`CType.c_cleanup`
 will only be called when we don't need to process the data with C
-anymore. In other words, the use of these functions for a given :class:`Variable`
+anymore. In other words, the use of these functions for a given :class:`~pytensor.graph.basic.Variable`
 depends on the the relationship between Python and C with respect to
-that :class:`Variable`. For instance, imagine you define the following function
+that :class:`~pytensor.graph.basic.Variable`. For instance, imagine you define the following function
 and call it:
 
 .. code-block:: python
@@ -513,13 +513,13 @@ Final version
 :class:`DeepCopyOp`
 ===================
 
-We have an internal :class:`Op` called :class:`DeepCopyOp`. It is used to make sure we
+We have an internal :class:`~pytensor.graph.op.Op` called :class:`DeepCopyOp`. It is used to make sure we
 respect the user vs. PyTensor memory region as described in the :ref:`tutorial
 <aliasing>`. PyTensor has a Python implementation that calls the object's
 ``copy`` or ``deepcopy`` method for PyTensor types for which it does not
 know how to generate C code.
 
-You can implement :meth:`COp.c_code` for this :class:`Op`. It is registered as follows:
+You can implement :meth:`COp.c_code` for this :class:`~pytensor.graph.op.Op`. It is registered as follows:
 
 .. code-block:: python
 
@@ -534,8 +534,8 @@ code for each process.
 :class:`ViewOp`
 ===============
 
-We have an internal :class:`Op` called :class:`ViewOp`. It is used for some
-verification of inplace/view :class:`Op`\s. Its C implementation increments and
+We have an internal :class:`~pytensor.graph.op.Op` called :class:`ViewOp`. It is used for some
+verification of inplace/view :class:`~pytensor.graph.op.Op`\s. Its C implementation increments and
 decrements Python reference counts, and thus only works with Python
 objects. If your new type represents Python objects, you should tell
 :class:`ViewOp` to generate C code when working with this type, as
@@ -550,8 +550,8 @@ calling:
 :class:`Shape` and :class:`Shape_i`
 ===================================
 
-We have two generic :class:`Op`\s, :class:`Shape` and :class:`Shape_i`, that return the shape of any
-PyTensor :class:`Variable` that has a shape attribute (:class:`Shape_i` returns only one of
+We have two generic :class:`~pytensor.graph.op.Op`\s, :class:`Shape` and :class:`Shape_i`, that return the shape of any
+PyTensor :class:`~pytensor.graph.basic.Variable` that has a shape attribute (:class:`Shape_i` returns only one of
 the elements of the shape).
 
 

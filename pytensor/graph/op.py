@@ -54,11 +54,11 @@ class Op(MetaObject):
 
     A `Op` instance has several responsibilities:
 
-    * construct `Apply` nodes via :meth:`Op.make_node` method,
+    * construct `Apply` nodes via :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` method,
     * perform the numeric calculation of the modeled operation via the
-      :meth:`Op.perform` method,
+      :meth:`Op.perform <pytensor.graph.op.Op.perform>` method,
     * and (optionally) build the gradient-calculating sub-graphs via the
-      :meth:`Op.grad` method.
+      :meth:`Op.grad <pytensor.graph.op.Op.grad>` method.
 
     To see how `Op`, `Type`, `Variable`, and `Apply` fit together see the
     page on :doc:`graph`.
@@ -70,7 +70,7 @@ class Op(MetaObject):
 
     default_output: int | None = None
     """
-    An ``int`` that specifies which output :meth:`Op.__call__` should return.  If
+    An ``int`` that specifies which output :meth:`Op.__call__ <pytensor.graph.op.Op.__call__>` should return.  If
     ``None``, then all outputs are returned.
 
     A subclass should not change this class variable, but instead override it
@@ -183,9 +183,9 @@ class Op(MetaObject):
     def __call__(
         self, *inputs: Any, name=None, return_list=False, **kwargs
     ) -> Variable | list[Variable]:
-        r"""Construct an `Apply` node using :meth:`Op.make_node` and return its outputs.
+        r"""Construct an `Apply` node using :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` and return its outputs.
 
-        This method is just a wrapper around :meth:`Op.make_node`.
+        This method is just a wrapper around :meth:`Op.make_node <pytensor.graph.op.Op.make_node>`.
 
         It is called by code such as:
 
@@ -201,7 +201,7 @@ class Op(MetaObject):
         behind the scenes is available via ``y.owner``.
 
         `Op` authors are able to determine which output is returned by this method
-        via the :attr:`Op.default_output` property.
+        via the :attr:`Op.default_output <pytensor.graph.op.Op.default_output>` property.
 
         Parameters
         ----------
@@ -209,10 +209,10 @@ class Op(MetaObject):
             The `Op`'s inputs.
         kwargs
             Additional keyword arguments to be forwarded to
-            :meth:`Op.make_node` *except* for optional argument ``return_list`` (which
+            :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` *except* for optional argument ``return_list`` (which
             defaults to ``False``). If ``return_list`` is ``True``, then the returned
             value is always a ``list``. Otherwise it is either a single `Variable`
-            when the output of :meth:`Op.make_node` contains a single element, or this
+            when the output of :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` contains a single element, or this
             output (unchanged) when it contains multiple elements.
 
         Returns
@@ -221,7 +221,7 @@ class Op(MetaObject):
             Either a list of output `Variable`\s, or a single `Variable`.
             This is determined by the number of outputs produced by the
             `Op`, the value of the keyword ``return_list``, and the value of
-            the :attr:`Op.default_output` property.
+            the :attr:`Op.default_output <pytensor.graph.op.Op.default_output>` property.
 
         """
         node = self.make_node(*inputs, **kwargs)
@@ -420,7 +420,7 @@ class Op(MetaObject):
         The L-operator computes a row vector times the Jacobian.
 
         This method dispatches to :meth:`pullback` if overridden by a
-        subclass, otherwise falls back to :meth:`Op.grad`.
+        subclass, otherwise falls back to :meth:`Op.grad <pytensor.graph.op.Op.grad>`.
 
         Parameters
         ----------
@@ -502,7 +502,7 @@ class Op(MetaObject):
         with the right number of dimensions and the correct dtype.
         Its shape and stride pattern can be arbitrary. It is not
         guaranteed that such pre-set values were produced by a previous call to
-        this :meth:`Op.perform`; they could've been allocated by another
+        this :meth:`Op.perform <pytensor.graph.op.Op.perform>`; they could've been allocated by another
         `Op`'s `perform` method.
         An `Op` is free to reuse `output_storage` as it sees fit, or to
         discard it and allocate new memory.
@@ -541,7 +541,7 @@ class Op(MetaObject):
         compute_map: ComputeMapType | None,
         impl: str | None,
     ) -> None:
-        """Make any special modifications that the `Op` needs before doing :meth:`Op.make_thunk`.
+        """Make any special modifications that the `Op` needs before doing :meth:`Op.make_thunk <pytensor.graph.op.Op.make_thunk>`.
 
         This can modify the node inplace and should return nothing.
 
@@ -564,7 +564,7 @@ class Op(MetaObject):
     ) -> ThunkType:
         """Make a Python thunk.
 
-        Like :meth:`Op.make_thunk` but only makes Python thunks.
+        Like :meth:`Op.make_thunk <pytensor.graph.op.Op.make_thunk>` but only makes Python thunks.
 
         """
         node_input_storage = [storage_map[r] for r in node.inputs]
@@ -625,7 +625,7 @@ class Op(MetaObject):
         Parameters
         ----------
         node
-            Something previously returned by :meth:`Op.make_node`.
+            Something previously returned by :meth:`Op.make_node <pytensor.graph.op.Op.make_node>`.
         storage_map
             A ``dict`` mapping `Variable`\s to single-element lists where a
             computed value for each `Variable` may be found.
@@ -650,8 +650,8 @@ class Op(MetaObject):
         If the thunk can potentially cache return values (like `CLinker` does),
         then it must not do so for variables in the `no_recycling` list.
 
-        :meth:`Op.prepare_node` is always called. If it tries ``'c'`` and it
-        fails, then it tries ``'py'``, and :meth:`Op.prepare_node` will be
+        :meth:`Op.prepare_node <pytensor.graph.op.Op.prepare_node>` is always called. If it tries ``'c'`` and it
+        fails, then it tries ``'py'``, and :meth:`Op.prepare_node <pytensor.graph.op.Op.prepare_node>` will be
         called twice.
         """
         self.prepare_node(

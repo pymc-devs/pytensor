@@ -82,7 +82,7 @@ class FunctionGraph(AbstractFunctionGraph):
     way the `Variable`\s are used) and for tracking the `Variable`\s with
     a :attr:`FunctionGraph.clients` ``dict`` that specifies which `Apply` nodes
     use the `Variable`.  The :attr:`FunctionGraph.clients` field, combined with
-    the :attr:`Variable.owner` and each :attr:`Apply.inputs`, allows the graph
+    the :attr:`Variable.owner <pytensor.graph.basic.Variable.owner>` and each :attr:`Apply.inputs <pytensor.graph.basic.Apply.inputs>`, allows the graph
     to be traversed in both directions.
 
     It can also be extended with new features using
@@ -752,7 +752,7 @@ class FunctionGraph(AbstractFunctionGraph):
     def toposort(self) -> list[Apply]:
         r"""Return a toposorted list of the nodes.
 
-        Return an ordering of the graph's :class:`Apply` nodes such that:
+        Return an ordering of the graph's :class:`~pytensor.graph.basic.Apply` nodes such that:
 
         * all the nodes of the inputs of a node are before that node, and
         * they satisfy the additional orderings provided by
