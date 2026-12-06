@@ -74,7 +74,7 @@ class LU(Op):
         P = tensor(shape=x.type.shape, dtype=P_dtype)
         return Apply(self, inputs=[x], outputs=[P, L, U])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         [A] = inputs
 
         out = scipy_linalg.lu(
@@ -84,12 +84,12 @@ class LU(Op):
             p_indices=self.p_indices,
         )
 
-        outputs[0][0] = out[0]
-        outputs[1][0] = out[1]
+        output_storage[0][0] = out[0]
+        output_storage[1][0] = out[1]
 
         if not self.permute_l:
             # In all cases except permute_l, there are three returns
-            outputs[2][0] = out[2]
+            output_storage[2][0] = out[2]
 
     def inplace_on_inputs(self, allowed_inplace_inputs: list[int]) -> "Op":
         if 0 in allowed_inplace_inputs:
@@ -104,7 +104,7 @@ class LU(Op):
         self,
         inputs: Sequence[ptb.Variable],
         outputs: Sequence[ptb.Variable],
-        output_grads: Sequence[ptb.Variable],
+        cotangents: Sequence[ptb.Variable],
     ) -> list[ptb.Variable]:
         r"""
         Derivation is due to Differentiation of Matrix Functionals Using Triangular Factorization
@@ -117,7 +117,7 @@ class LU(Op):
 
         if self.permute_l:
             # P has no gradient contribution (by assumption...), so PL_bar is the same as L_bar
-            L_bar, U_bar = output_grads
+            L_bar, U_bar = cotangents
 
             # TODO: Rewrite into permute_l = False for graphs where we need to compute the gradient
             # We need L, not PL. It's not possible to recover it from PL, though. So we need to do a new forward pass
@@ -129,7 +129,7 @@ class LU(Op):
             # In both other cases, there are 3 outputs. The first output will either be the permutation index itself,
             # or indices that can be used to reconstruct the permutation matrix.
             P_or_indices, L, U = outputs
-            _, L_bar, U_bar = output_grads
+            _, L_bar, U_bar = cotangents
 
         L_bar = (
             L_bar if not isinstance(L_bar.type, DisconnectedType) else pt.zeros_like(A)
@@ -218,7 +218,7 @@ class PivotToPermutations(Op):
         permutations = pivots.type.clone(dtype="int64")()
         return Apply(self, [pivots], [permutations])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         [pivots] = inputs
         p_inv = np.arange(len(pivots), dtype="int64")
 
@@ -226,9 +226,9 @@ class PivotToPermutations(Op):
             p_inv[i], p_inv[pivots[i]] = p_inv[pivots[i]], p_inv[i]
 
         if self.inverse:
-            outputs[0][0] = p_inv
+            output_storage[0][0] = p_inv
         else:
-            outputs[0][0] = np.argsort(p_inv)
+            output_storage[0][0] = np.argsort(p_inv)
 
 
 def pivot_to_permutation(p: TensorLike, inverse=False):
@@ -270,13 +270,13 @@ class LUFactor(Op):
         else:
             return self
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         A = inputs[0]
 
         # Quick return for empty arrays
         if A.size == 0:
-            outputs[0][0] = np.empty_like(A)
-            outputs[1][0] = np.array([], dtype=np.int32)
+            output_storage[0][0] = np.empty_like(A)
+            output_storage[1][0] = np.array([], dtype=np.int32)
             return
 
         (getrf,) = scipy_linalg.get_lapack_funcs(("getrf",), (A,))
@@ -284,14 +284,14 @@ class LUFactor(Op):
         if info != 0:
             LU[...] = np.nan
 
-        outputs[0][0] = LU
-        outputs[1][0] = p
+        output_storage[0][0] = LU
+        output_storage[1][0] = p
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.tensor.linalg.solvers.triangular import solve_triangular
 
         [A] = inputs
-        LU_bar, _ = output_gradients
+        LU_bar, _ = cotangents
         LU, p_indices = outputs
 
         eye = ptb.identity_like(A)

@@ -39,9 +39,9 @@ class Expm(Op):
 
         return Apply(self, [A], [expm])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (A,) = inputs
-        (expm,) = outputs
+        (expm,) = output_storage
         expm[0] = scipy_linalg.expm(A)
 
     def inplace_on_inputs(self, allowed_inplace_inputs: list[int]) -> "Op":
@@ -51,7 +51,7 @@ class Expm(Op):
         new_props["overwrite_a"] = True
         return type(self)(**new_props)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         r"""Reverse-mode gradient via the augmented-matrix Fréchet derivative.
 
         The Fréchet derivative :math:`L_A(E)` of :math:`\exp(A)` is the
@@ -71,7 +71,7 @@ class Expm(Op):
                applications. *SIAM J. Matrix Anal. Appl.* 17(3), 610-620.
         """
         (A,) = inputs
-        (A_bar,) = output_grads
+        (A_bar,) = cotangents
 
         n = A.shape[-1]
         zero = ptb.zeros_like(A)
@@ -110,9 +110,9 @@ class Sqrtm(Op):
 
         return Apply(self, [A], [sqrtm])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (A,) = inputs
-        (sqrtm,) = outputs
+        (sqrtm,) = output_storage
         out_dtype = node.outputs[0].type.numpy_dtype
 
         S = scipy_linalg.sqrtm(A)
@@ -136,7 +136,7 @@ class Sqrtm(Op):
         new_props["overwrite_a"] = True
         return type(self)(**new_props)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         r"""Reverse-mode gradient via the Sylvester equation of the Fréchet derivative.
 
         Differentiating :math:`S S = A` gives :math:`S \, dS + dS \, S = dA`. The
@@ -152,7 +152,7 @@ class Sqrtm(Op):
         from pytensor.tensor.linalg.solvers.linear_control import solve_sylvester
 
         (S,) = outputs
-        (S_bar,) = output_grads
+        (S_bar,) = cotangents
         S_H = S.conj().mT
 
         return [solve_sylvester(S_H, S_H, S_bar)]

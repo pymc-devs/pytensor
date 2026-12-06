@@ -634,7 +634,7 @@ class FunctionMaker:
         self.trust_input = trust_input
         self.required = [(i.value is None) for i in self.inputs]
 
-    def create(self, input_storage=None, storage_map=None):
+    def create(self, input_storage=None, storage_map=None) -> Function:
         """
         Create a function.
 
@@ -701,7 +701,7 @@ class FunctionMaker:
             import_time = pytensor.link.c.cmodule.import_time - start_import_time
             self.profile.import_time += import_time
 
-        fn = self.function_class(
+        fn: Function = self.function_class(
             vm=_fn,
             input_storage=_i,
             output_storage=_o,

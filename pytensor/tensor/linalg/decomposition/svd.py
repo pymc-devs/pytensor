@@ -83,14 +83,14 @@ class SVD(Op):
         else:
             return Apply(self, [x], [s])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
         assert x.ndim == 2, "The input of svd function should be a matrix."
         if self.compute_uv:
-            u, s, vt = outputs
+            u, s, vt = output_storage
             u[0], s[0], vt[0] = np.linalg.svd(x, self.full_matrices, self.compute_uv)
         else:
-            (s,) = outputs
+            (s,) = output_storage
             s[0] = np.linalg.svd(x, self.full_matrices, self.compute_uv)
 
     def infer_shape(self, node, shapes):
@@ -109,7 +109,7 @@ class SVD(Op):
         self,
         inputs: Sequence[Variable],
         outputs: Sequence[Variable],
-        output_grads: Sequence[Variable],
+        cotangents: Sequence[Variable],
     ) -> list[Variable]:
         """
         Reverse-mode gradient of the SVD function. Adapted from the autograd implementation here:
@@ -134,7 +134,7 @@ class SVD(Op):
             # We need all the components of the SVD to compute the gradient of A even if we only use the singular values
             # in the cost function.
             U, _, VT = svd(A, full_matrices=False, compute_uv=True)
-            ds = cast(ptb.TensorVariable, output_grads[0])
+            ds = cast(ptb.TensorVariable, cotangents[0])
             return s_grad_only(U, VT, ds)
 
         elif self.full_matrices:
@@ -149,9 +149,7 @@ class SVD(Op):
             # If a user asked for all the matrices but then only used a subset in the cost function, the unused outputs
             # will be DisconnectedType. We replace DisconnectedTypes with zero matrices of the correct shapes.
             new_output_grads = []
-            is_disconnected = [
-                isinstance(x.type, DisconnectedType) for x in output_grads
-            ]
+            is_disconnected = [isinstance(x.type, DisconnectedType) for x in cotangents]
             if all(is_disconnected):
                 # This should never actually be reached by Pytensor -- the SVD Op should be pruned from the gradient
                 # graph if it's fully disconnected. It is included for completeness.
@@ -160,11 +158,11 @@ class SVD(Op):
             elif is_disconnected == [True, False, True]:
                 # This is the same as the compute_uv = False, so we can drop back to that simpler computation, without
                 # needing to re-compoute U and VT
-                ds = cast(ptb.TensorVariable, output_grads[1])
+                ds = cast(ptb.TensorVariable, cotangents[1])
                 return s_grad_only(U, VT, ds)
 
             for disconnected, output_grad, output in zip(
-                is_disconnected, output_grads, [U, s, VT], strict=True
+                is_disconnected, cotangents, [U, s, VT], strict=True
             ):
                 if disconnected:
                     new_output_grads.append(output.zeros_like())

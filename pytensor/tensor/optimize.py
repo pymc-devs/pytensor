@@ -391,10 +391,10 @@ class ScipyScalarWrapperOp(ScipyWrapperOp):
             *([False, False] for _ in self.bound_kwargs),
         ]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x, *args), bound_inputs = self.split_inputs(inputs)
         x_star, _ = outputs
-        output_grad, _ = output_grads
+        output_grad, _ = cotangents
 
         d_xstar_d_theta = self.compute_implicit_gradients(
             x_star=x_star,
@@ -706,7 +706,7 @@ class MinimizeScalarOp(ScipyScalarWrapperOp):
     def __str__(self):
         return f"{self.__class__.__name__}(method={self.method})"
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         global optimize
         if optimize is None:
             import scipy.optimize as optimize
@@ -729,12 +729,12 @@ class MinimizeScalarOp(ScipyScalarWrapperOp):
         except (ValueError, RuntimeError) as e:
             if not _is_runtime_failure(error=e):
                 raise
-            outputs[0][0] = np.array(np.nan, dtype=x0.dtype)
-            outputs[1][0] = np.bool_(False)
+            output_storage[0][0] = np.array(np.nan, dtype=x0.dtype)
+            output_storage[1][0] = np.bool_(False)
             return
 
-        outputs[0][0] = np.array(res.x, dtype=x0.dtype)
-        outputs[1][0] = np.bool_(res.success)
+        output_storage[0][0] = np.array(res.x, dtype=x0.dtype)
+        output_storage[1][0] = np.bool_(res.success)
 
 
 def minimize_scalar(
@@ -874,7 +874,7 @@ class MinimizeOp(ScipyVectorWrapperOp):
         )
         return f"{self.__class__.__name__}({str_args})"
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         global optimize
         if optimize is None:
             import scipy.optimize as optimize
@@ -894,13 +894,13 @@ class MinimizeOp(ScipyVectorWrapperOp):
 
         f.clear_cache()
 
-        outputs[0][0] = res.x.reshape(x0.shape).astype(x0.dtype)
-        outputs[1][0] = np.bool_(res.success)
+        output_storage[0][0] = res.x.reshape(x0.shape).astype(x0.dtype)
+        output_storage[1][0] = np.bool_(res.success)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, *args = inputs
         x_star, _success = outputs
-        output_grad, _ = output_grads
+        output_grad, _ = cotangents
 
         d_xstar_d_theta = self.compute_implicit_gradients(
             x_star=x_star,
@@ -1075,7 +1075,7 @@ class RootScalarOp(ScipyScalarWrapperOp):
         )
         return f"{self.__class__.__name__}({str_args})"
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         global optimize
         if optimize is None:
             import scipy.optimize as optimize
@@ -1090,8 +1090,8 @@ class RootScalarOp(ScipyScalarWrapperOp):
             and "bracket" in bounds
             and len(bounds["bracket"]) < 2
         ):
-            outputs[0][0] = np.array(np.nan, dtype=variables.dtype)
-            outputs[1][0] = np.bool_(False)
+            output_storage[0][0] = np.array(np.nan, dtype=variables.dtype)
+            output_storage[1][0] = np.bool_(False)
             return
 
         try:
@@ -1108,12 +1108,12 @@ class RootScalarOp(ScipyScalarWrapperOp):
         except (ValueError, RuntimeError) as e:
             if not _is_runtime_failure(error=e):
                 raise
-            outputs[0][0] = np.array(np.nan, dtype=variables.dtype)
-            outputs[1][0] = np.bool_(False)
+            output_storage[0][0] = np.array(np.nan, dtype=variables.dtype)
+            output_storage[1][0] = np.bool_(False)
             return
 
-        outputs[0][0] = np.array(res.root, dtype=variables.dtype)
-        outputs[1][0] = np.bool_(res.converged)
+        output_storage[0][0] = np.array(res.root, dtype=variables.dtype)
+        output_storage[1][0] = np.bool_(res.converged)
 
 
 def root_scalar(
@@ -1263,7 +1263,7 @@ class RootOp(ScipyVectorWrapperOp):
             FunctionGraph([new_root_variables, *args], new_outputs, clone=False), mode
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         global optimize
         if optimize is None:
             import scipy.optimize as optimize
@@ -1285,13 +1285,13 @@ class RootOp(ScipyVectorWrapperOp):
 
         # There's a reshape here to cover the case where variables is a scalar. Scipy will still return a
         # (1, 1) matrix in in this case, which causes errors downstream (since pytensor expects a scalar).
-        outputs[0][0] = res.x.reshape(variables.shape).astype(variables.dtype)
-        outputs[1][0] = np.bool_(res.success)
+        output_storage[0][0] = res.x.reshape(variables.shape).astype(variables.dtype)
+        output_storage[1][0] = np.bool_(res.success)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, *args = inputs
         x_star, _ = outputs
-        output_grad, _ = output_grads
+        output_grad, _ = cotangents
 
         d_xstar_d_theta = self.compute_implicit_gradients(
             x_star=x_star,

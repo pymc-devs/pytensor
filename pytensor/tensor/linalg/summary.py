@@ -57,18 +57,18 @@ class Det(Op):
         o = scalar(dtype=out_dtype)
         return Apply(self, [x], [o])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         try:
             z[0] = np.asarray(np.linalg.det(x))
         except Exception as e:
             raise ValueError("Failed to compute determinant", x) from e
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.tensor.linalg.inverse import matrix_inverse
 
-        (gz,) = g_outputs
+        (gz,) = cotangents
         (x,) = inputs
         return [gz * self(x) * matrix_inverse(x).T]
 
@@ -99,9 +99,9 @@ class SLogDet(Op):
         det = scalar(dtype=linalg_real_output_dtype(x.type.dtype))
         return Apply(self, [x], [sign, det])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (sign, det) = outputs
+        (sign, det) = output_storage
         try:
             sign[0], det[0] = (np.array(z) for z in np.linalg.slogdet(x))
         except Exception as e:

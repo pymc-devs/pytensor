@@ -61,7 +61,7 @@ class Gemv(Op):
 
         return Apply(self, inputs, [y.type()])
 
-    def perform(self, node, inputs, out_storage):
+    def perform(self, node, inputs, output_storage):
         y, alpha, A, x, beta = inputs
         if (
             y.shape[0] != 0
@@ -93,7 +93,7 @@ class Gemv(Op):
             #  trans flag don't seam to cause slowdown.
             # out_storage[0][0] = gemv(alpha, A, x, beta, y,
             #                         overwrite_y=self.inplace)
-            out_storage[0][0] = gemv(
+            output_storage[0][0] = gemv(
                 alpha, A.T, x, beta, y, overwrite_y=self.inplace, trans=True
             )
         else:
@@ -105,7 +105,7 @@ class Gemv(Op):
                     out += beta * y
                 else:
                     out += y
-            out_storage[0][0] = np.asarray(out, dtype=y.dtype)
+            output_storage[0][0] = np.asarray(out, dtype=y.dtype)
 
     def infer_shape(self, node, input_shapes):
         return [input_shapes[0]]

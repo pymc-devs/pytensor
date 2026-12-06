@@ -111,18 +111,18 @@ class JAXOp(Op):
         outputs = [output_type() for output_type in self.output_types]
         return Apply(self, filtered_inputs, outputs)
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         """Execute the JAX function and store results in output storage."""
         results = self.jitted_func(*inputs)
         if not isinstance(results, tuple):
             raise TypeError("JAX function must return a tuple of outputs.")
-        if len(results) != len(outputs):
+        if len(results) != len(output_storage):
             raise ValueError(
                 f"JAX function returned {len(results)} outputs, but "
-                f"{len(outputs)} were expected."
+                f"{len(output_storage)} were expected."
             )
         for output_container, result, out_type in zip(
-            outputs, results, self.output_types
+            output_storage, results, self.output_types
         ):
             output_container[0] = np.array(result, dtype=out_type.dtype)
 
@@ -142,14 +142,14 @@ class JAXOp(Op):
             for input_type in self.input_types
         ]
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         """Compute gradients using JAX's vector-Jacobian product (VJP)."""
         import jax
 
         # Find indices of outputs that need gradients
         connected_output_indices = [
             i
-            for i, output_grad in enumerate(output_gradients)
+            for i, output_grad in enumerate(cotangents)
             if not isinstance(output_grad.type, DisconnectedType)
         ]
 
@@ -214,7 +214,7 @@ class JAXOp(Op):
         )
 
         differentiable_input_gradients = vjp_op(
-            *[*inputs, *[output_gradients[i] for i in connected_output_indices]],
+            *[*inputs, *[cotangents[i] for i in connected_output_indices]],
             return_list=True,
         )
         input_gradients = [DisconnectedType()() for _ in inputs]

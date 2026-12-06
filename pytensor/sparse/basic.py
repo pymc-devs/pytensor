@@ -301,14 +301,14 @@ class CSMProperties(Op):
         data = vector(dtype=csm.type.dtype)
         return Apply(self, [csm], [data, ivector(), ivector(), ivector()])
 
-    def perform(self, node, inputs, out):
+    def perform(self, node, inputs, output_storage):
         (csm,) = inputs
-        out[0][0] = np.asarray(csm.data)
-        out[1][0] = np.asarray(csm.indices, dtype="int32")
-        out[2][0] = np.asarray(csm.indptr, dtype="int32")
-        out[3][0] = np.asarray(csm.shape, dtype="int32")
+        output_storage[0][0] = np.asarray(csm.data)
+        output_storage[1][0] = np.asarray(csm.indices, dtype="int32")
+        output_storage[2][0] = np.asarray(csm.indptr, dtype="int32")
+        output_storage[3][0] = np.asarray(csm.shape, dtype="int32")
 
-    def pullback(self, inputs, outputs, g):
+    def pullback(self, inputs, outputs, cotangents):
         # g[1:] is all integers, so their Jacobian in this op
         # is 0. We thus don't need to worry about what their values
         # are.
@@ -318,11 +318,11 @@ class CSMProperties(Op):
         # g[1:] is connected, or this grad method wouldn't have been
         # called, so we should report zeros
         (csm,) = inputs
-        if isinstance(g[0].type, DisconnectedType):
+        if isinstance(cotangents[0].type, DisconnectedType):
             return [csm.zeros_like()]
 
         _data, indices, indptr, _shape = csm_properties(csm)
-        return [CSM(csm.format)(g[0], indices, indptr, _shape)]
+        return [CSM(csm.format)(cotangents[0], indices, indptr, _shape)]
 
 
 # don't make this a function or it breaks some optimizations below
@@ -450,10 +450,10 @@ class CSM(Op):
             ],
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         # for efficiency, if remap does nothing, then do not apply it
         (data, indices, indptr, _shape) = inputs
-        (out,) = outputs
+        (out,) = output_storage
 
         if len(_shape) != 2:
             raise ValueError("Shape should be an array of length 2")
@@ -480,9 +480,9 @@ class CSM(Op):
     def connection_pattern(self, node):
         return [[True], [False], [False], [False]]
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x_data, x_indices, x_indptr, x_shape) = inputs
-        (g_out,) = gout
+        (g_out,) = cotangents
         g_data, g_indices, g_indptr, g_shape = csm_properties(g_out)
         # unpack the data vector and wrap it as a 1d TensorType
         g_data = csm_grad()(
@@ -553,7 +553,7 @@ class CSMGrad(Op):
             [gout_data],
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (
             x_data,
             x_indices,
@@ -564,7 +564,7 @@ class CSMGrad(Op):
             g_indptr,
             _g_shape,
         ) = inputs
-        (g_out,) = outputs
+        (g_out,) = output_storage
         if len(x_indptr) - 1 == x_shape[0]:
             sp_dim = x_shape[1]
         else:
@@ -605,14 +605,14 @@ class Cast(Op):
             self, [x], [SparseTensorType(dtype=self.out_type, format=x.format)()]
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         assert _is_sparse(x)
         out[0] = x.astype(self.out_type)
 
-    def pullback(self, inputs, outputs, outputs_gradients):
-        gz = outputs_gradients[0]
+    def pullback(self, inputs, outputs, cotangents):
+        gz = cotangents[0]
 
         if gz.dtype in complex_dtypes:
             raise NotImplementedError("grad not implemented for complex types")
@@ -711,9 +711,9 @@ class DenseFromSparse(Op):
             [TensorType(dtype=x.type.dtype, shape=x.type.shape)()],
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         if _is_dense(x):
             warn(
                 "You just called DenseFromSparse on a dense matrix.",
@@ -723,9 +723,9 @@ class DenseFromSparse(Op):
             out[0] = x.toarray()
         assert _is_dense(out[0])
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if self.sparse_grad:
             left = sp_ones_like(x)
             right = gz
@@ -793,14 +793,14 @@ class SparseFromDense(Op):
             self, [x], [SparseTensorType(dtype=x.type.dtype, format=self.format)()]
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         out[0] = SparseTensorType.format_cls[self.format](x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         gx = dense_from_sparse(gz)
         gx = specify_broadcastable(
             gx, *(ax for (ax, b) in enumerate(x.type.broadcastable) if b)
@@ -846,16 +846,16 @@ class GetItemList(Op):
         out_shape = (ind.type.shape[0], x.type.shape[1])
         return Apply(self, [x, ind], [x.type.clone(shape=out_shape)()])
 
-    def perform(self, node, inp, outputs):
-        (out,) = outputs
-        x = inp[0]
-        indices = inp[1]
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
+        x = inputs[0]
+        indices = inputs[1]
         assert _is_sparse(x)
         out[0] = x[indices]
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         x, indices = inputs
-        (gout,) = g_outputs
+        (gout,) = cotangents
         return [
             get_item_list_grad(x, indices, gout),
             grad_undefined(self, 1, indices, "No gradient for this input"),
@@ -889,11 +889,11 @@ class GetItemListGrad(Op):
 
         return Apply(self, [x, ind, gz], [x.type()])
 
-    def perform(self, node, inp, outputs):
-        (out,) = outputs
-        x = inp[0]
-        indices = inp[1]
-        gz = inp[2]
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
+        x = inputs[0]
+        indices = inputs[1]
+        gz = inputs[2]
 
         if x.format in ["csr"]:
             y = scipy.sparse.csr_matrix((x.shape[0], x.shape[1]))
@@ -937,18 +937,18 @@ class GetItem2Lists(Op):
 
         return Apply(self, [x, ind1, ind2], [vector()])
 
-    def perform(self, node, inp, outputs):
-        (out,) = outputs
-        x = inp[0]
-        ind1 = inp[1]
-        ind2 = inp[2]
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
+        x = inputs[0]
+        ind1 = inputs[1]
+        ind2 = inputs[2]
         # SciPy returns the corresponding elements as a `matrix`-type instance,
         # which isn't what we want, so we convert it into an `ndarray`
         out[0] = np.asarray(x[ind1, ind2]).flatten()
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         x, ind1, ind2 = inputs
-        (gout,) = g_outputs
+        (gout,) = cotangents
         return [
             get_item_2lists_grad(x, ind1, ind2, gout),
             grad_undefined(self, 1, ind1, "No gradient for this input"),
@@ -979,12 +979,12 @@ class GetItem2ListsGrad(Op):
 
         return Apply(self, [x, ind1, ind2, gz], [x.type()])
 
-    def perform(self, node, inp, outputs):
-        (out,) = outputs
-        x = inp[0]
-        ind1 = inp[1]
-        ind2 = inp[2]
-        gz = inp[3]
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
+        x = inputs[0]
+        ind1 = inputs[1]
+        ind2 = inputs[2]
+        gz = inputs[3]
 
         if x.format in ["csr"]:
             y = scipy.sparse.csr_matrix((x.shape[0], x.shape[1]))
@@ -1126,9 +1126,9 @@ class GetItem2d(Op):
             out_shape.append(x.type.shape[1])
         return Apply(self, input_op, [x.type.clone(shape=tuple(out_shape))()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, start1, stop1, step1, start2, stop2, step2) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         assert _is_sparse(x)
         out[0] = x[start1:stop1:step1, start2:stop2:step2]
 
@@ -1187,9 +1187,9 @@ class GetItemScalar(Op):
 
         return Apply(self, input_op, [scalar(dtype=x.dtype)])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, ind1, ind2) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         assert _is_sparse(x)
         out[0] = np.asarray(x[ind1, ind2], x.dtype)
 
@@ -1238,15 +1238,15 @@ class Transpose(Op):
             ],
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (out,) = outputs
+        (out,) = output_storage
         assert _is_sparse(x)
         out[0] = x.transpose()
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert _is_sparse_variable(x) and _is_sparse_variable(gz)
         return (transpose(gz),)
 
@@ -1278,9 +1278,9 @@ class ColScaleCSC(Op):
             raise ValueError("x was not a csc matrix")
         return Apply(self, [x, s], [x.type()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, s) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         _M, N = x.shape
         assert x.format == "csc"
         assert s.shape == (N,)
@@ -1292,11 +1292,11 @@ class ColScaleCSC(Op):
 
         z[0] = y
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.sparse.math import sp_sum
 
         (x, s) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         return [col_scale(gz, s), sp_sum(x * gz, axis=0)]
 
     def infer_shape(self, node, ins_shapes):
@@ -1325,9 +1325,9 @@ class RowScaleCSC(Op):
         assert x.format in ("csr", "csc")
         return Apply(self, [x, s], [x.type()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x, s) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         M, N = x.shape
         assert x.format == "csc"
         assert s.shape == (M,)
@@ -1343,11 +1343,11 @@ class RowScaleCSC(Op):
 
         z[0] = scipy.sparse.csc_matrix((y_data, indices, indptr), (M, N))
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.sparse.math import sp_sum
 
         (x, s) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         return [row_scale(gz, s), sp_sum(x * gz, axis=1)]
 
     def infer_shape(self, node, ins_shapes):
@@ -1436,17 +1436,17 @@ class Diag(Op):
         assert x.format in ("csr", "csc")
         return Apply(self, [x], [tensor(dtype=x.dtype, shape=(None,))])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         N, M = x.shape
         if N != M:
             raise ValueError("Diag only apply on square matrix")
         z[0] = x.diagonal()
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (_x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         return [square_diagonal(gz)]
 
     def infer_shape(self, nodes, shapes):
@@ -1498,17 +1498,17 @@ class EnsureSortedIndices(Op):
         assert x.format in ("csr", "csc")
         return Apply(self, [x], [x.type()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         if self.inplace:
             x.sort_indices()
             z[0] = x
         else:
             z[0] = x.sorted_indices()
 
-    def pullback(self, inputs, outputs, output_grad):
-        return [output_grad[0]]
+    def pullback(self, inputs, outputs, cotangents):
+        return [cotangents[0]]
 
     def infer_shape(self, node, i0_shapes):
         return i0_shapes
@@ -1593,18 +1593,18 @@ class HStack(Stack):
             [SparseTensorType(dtype=self.dtype, format=self.format)()],
         )
 
-    def perform(self, node, block, outputs):
-        (out,) = outputs
-        for b in block:
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
+        for b in inputs:
             assert _is_sparse(b)
-        out[0] = scipy.sparse.hstack(block, format=self.format, dtype=self.dtype)
+        out[0] = scipy.sparse.hstack(inputs, format=self.format, dtype=self.dtype)
         # Some version of scipy (at least 0.14.0.dev-c4314b0)
         # Do not cast to the wanted dtype.
         if out[0].dtype != self.dtype:
             out[0] = out[0].astype(self.dtype)
 
-    def pullback(self, inputs, outputs, gout):
-        (gz,) = gout
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         is_continuous = [
             (inputs[i].dtype in tensor_continuous_dtypes) for i in range(len(inputs))
         ]
@@ -1690,18 +1690,18 @@ class VStack(Stack):
             [SparseTensorType(dtype=self.dtype, format=self.format)()],
         )
 
-    def perform(self, node, block, outputs):
-        (out,) = outputs
-        for b in block:
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
+        for b in inputs:
             assert _is_sparse(b)
-        out[0] = scipy.sparse.vstack(block, format=self.format, dtype=self.dtype)
+        out[0] = scipy.sparse.vstack(inputs, format=self.format, dtype=self.dtype)
         # Some version of scipy (at least 0.14.0.dev-c4314b0)
         # Do not cast to the wanted dtype.
         if out[0].dtype != self.dtype:
             out[0] = out[0].astype(self.dtype)
 
-    def pullback(self, inputs, outputs, gout):
-        (gz,) = gout
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         is_continuous = [
             (inputs[i].dtype in tensor_continuous_dtypes) for i in range(len(inputs))
         ]
@@ -1797,9 +1797,9 @@ class Remove0(Op):
         assert x.format in ("csr", "csc")
         return Apply(self, [x], [x.type()])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         if self.inplace:
             c = x
         else:
@@ -1807,9 +1807,9 @@ class Remove0(Op):
         c.eliminate_zeros()
         z[0] = c
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (_x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         return [gz]
 
     def infer_shape(self, node, i0_shapes):
@@ -1878,9 +1878,9 @@ class ConstructSparseFromList(Op):
         # take `x_.shape` as input and not `x`.
         return Apply(self, [x_.shape, values_, ilist_], [csc_matrix(dtype=x.dtype)])
 
-    def perform(self, node, inp, out_):
-        out_shape, values, ilist = inp
-        (out,) = out_
+    def perform(self, node, inputs, output_storage):
+        out_shape, values, ilist = inputs
+        (out,) = output_storage
         rows, cols = values.shape
         assert rows == len(ilist)
         indptr = np.arange(cols + 1) * rows
@@ -1905,8 +1905,8 @@ class ConstructSparseFromList(Op):
         rval = [[True], [True], [False]]
         return rval
 
-    def pullback(self, inputs, outputs, grads):
-        (g_output,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (g_output,) = cotangents
         _x, _y = inputs[:2]
         idx_list = inputs[2:]
 

@@ -64,9 +64,9 @@ class SpecifyAssumptions(TypeCastingOp):
         return input_shapes
 
     def pullback(
-        self, inputs, outputs, output_cotangents: Sequence[Variable]
+        self, inputs, outputs, cotangents: Sequence[Variable]
     ) -> list[Variable]:
-        return list(output_cotangents)
+        return list(cotangents)
 
 
 @register_universal_assumption(SpecifyAssumptions)

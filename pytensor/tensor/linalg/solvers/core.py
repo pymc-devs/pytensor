@@ -53,7 +53,7 @@ class SolveBase(Op):
             destroy_map[0] = [1]
         self.destroy_map = destroy_map
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         raise NotImplementedError(
             "SolveBase should be subclassed with an perform method"
         )
@@ -80,7 +80,7 @@ class SolveBase(Op):
             cols = Bshape[1]
             return [(rows, cols)]
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         r"""Reverse-mode gradient updates for matrix solve operation :math:`c = A^{-1} b`.
 
         Symbolic expression for updates taken from [#]_.
@@ -98,7 +98,7 @@ class SolveBase(Op):
         # C is a scalar representing the entire graph
         # `output_gradients` is (dC/dc,)
         # We need to return (dC/d[inv(A)], dC/db)
-        c_bar = output_gradients[0]
+        c_bar = cotangents[0]
 
         props_dict = self._props_dict()
         props_dict["lower"] = not self.lower

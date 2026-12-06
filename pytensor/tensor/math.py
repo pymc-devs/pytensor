@@ -186,10 +186,10 @@ class Argmax(COp):
                 "You are trying to compile a graph with an old Argmax node.  Either reoptimize your graph or rebuild it to get the new node format."
             )
 
-    def perform(self, node, inp, outs):
-        (x,) = inp
+    def perform(self, node, inputs, output_storage):
+        (x,) = inputs
         axes = self.axis
-        (max_idx,) = outs
+        (max_idx,) = output_storage
         if axes is None:
             axes = tuple(range(x.ndim))
         # Numpy does not support multiple axes for argmax
@@ -206,9 +206,9 @@ class Argmax(COp):
 
         max_idx[0] = np.asarray(np.argmax(reshaped_x, axis=-1), dtype="int64")
 
-    def c_code(self, node, name, inp, out, sub):
-        (x,) = inp
-        (argmax,) = out
+    def c_code(self, node, name, inputs, outputs, sub):
+        (x,) = inputs
+        (argmax,) = outputs
         fail = sub["fail"]
         params = sub["params"]
         if self.axis is None:
@@ -268,7 +268,7 @@ class Argmax(COp):
     def pushforward(self, inputs, outputs, eval_points):
         raise ValueError("Argmax is non-diifferentiable")
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
 
         return [x.zeros_like()]
@@ -398,12 +398,12 @@ class NonZeroDimsCAReduce(FixedOpCAReduce):
         info = np.iinfo(dtype)
         return info.max if identity > 0 else info.min
 
-    def perform(self, node, inp, out):
+    def perform(self, node, inputs, output_storage):
         if not self.initial:
-            return super().perform(node, inp, out)
-        [x] = inp
+            return super().perform(node, inputs, output_storage)
+        [x] = inputs
         dtype = node.outputs[0].type.dtype
-        out[0][0] = np.asarray(
+        output_storage[0][0] = np.asarray(
             self.ufunc.reduce(x, axis=self.axis, initial=self.initial_value(dtype)),
             dtype=dtype,
         )
@@ -464,7 +464,7 @@ class MaxAndMinCAReduce(NonZeroDimsCAReduce):
         initial = kwargs.get("initial", self.initial)
         return type(self)(axis=axis, initial=initial)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         # The strict-sense mathematical gradient of a maximum/minimum reduction
         # is not defined at points where the extremum is attained by more than
         # one coordinate. However, since that set has null Lebesgue measure, the
@@ -478,7 +478,7 @@ class MaxAndMinCAReduce(NonZeroDimsCAReduce):
         # spread the cotangent back over `x`'s shape.
         [x] = inputs
         [out] = outputs
-        [g_out] = output_grads
+        [g_out] = cotangents
 
         axis = tuple(range(x.ndim)) if self.axis is None else self.axis
         out_pad = expand_dims(out, axis)
@@ -3149,9 +3149,9 @@ class Dot(Op):
     def perform(self, node, inputs, output_storage):
         output_storage[0][0] = np.matmul(*inputs)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, y = inputs
-        (gz,) = output_grads
+        (gz,) = cotangents
 
         xgrad = self(gz, y.T)
         ygrad = self(x.T, gz)
@@ -3520,7 +3520,7 @@ class All(FixedOpCAReduce):
         ret = super().make_node(input)
         return ret
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
         return [x.zeros_like(config.floatX)]
 
@@ -3550,7 +3550,7 @@ class Any(FixedOpCAReduce):
         ret = super().make_node(input)
         return ret
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
         return [x.zeros_like(config.floatX)]
 
@@ -3580,13 +3580,13 @@ class Sum(FixedOpCAReduce):
             upcast_discrete_output=True,
         )
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
 
         if outputs[0].dtype not in continuous_dtypes:
             return [x.zeros_like(dtype=config.floatX)]
 
-        (gz,) = output_grads
+        (gz,) = cotangents
         gz = as_tensor_variable(gz)
         axis = self.axis
         if axis is None:
@@ -3671,7 +3671,7 @@ class Prod(FixedOpCAReduce):
         )
         self.no_zeros_in_input = no_zeros_in_input
 
-    def pullback(self, inp, out, grads):
+    def pullback(self, inputs, outputs, cotangents):
         """
         The grad of this Op could be very easy, if it is was not for the case
         where zeros are present in a given "group" (ie. elements reduced
@@ -3717,10 +3717,10 @@ class Prod(FixedOpCAReduce):
         based on the result of this count.
 
         """
-        (prod_in,) = inp
-        (gz,) = grads
+        (prod_in,) = inputs
+        (gz,) = cotangents
 
-        if out[0].dtype in discrete_dtypes or self.acc_dtype in discrete_dtypes:
+        if outputs[0].dtype in discrete_dtypes or self.acc_dtype in discrete_dtypes:
             # There is an int conversion in the way
             return [prod_in.zeros_like(dtype=config.floatX)]
 
@@ -3866,9 +3866,9 @@ class MulWithoutZeros(BinaryScalarOp):
             return x
         return x * y
 
-    def c_code(self, node, name, inp, out, sub):
-        x, y = inp
-        (z,) = out
+    def c_code(self, node, name, inputs, outputs, sub):
+        x, y = inputs
+        (z,) = outputs
         return f"{z} = (({x} == 0) ? ({y}) : (({y} == 0) ? ({x}) : (({y})*({x}))) );"
 
     def c_code_cache_version(self):
@@ -3888,10 +3888,10 @@ class ProdWithoutZeros(FixedOpCAReduce):
             upcast_discrete_output=True,
         )
 
-    def pullback(self, inp, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.gradient import grad_not_implemented
 
-        (a,) = inp
+        (a,) = inputs
         a_grad = grad_not_implemented(
             self,
             0,

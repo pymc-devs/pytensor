@@ -47,8 +47,8 @@ class RFFTOp(Op):
         out[..., 0], out[..., 1] = np.real(A), np.imag(A)
         output_storage[0][0] = out
 
-    def pullback(self, inputs, outputs, output_grads):
-        (gout,) = output_grads
+    def pullback(self, inputs, outputs, cotangents):
+        (gout,) = cotangents
         s = inputs[1]
         # Divide the last dimension of the output gradients by 2, they are
         # double-counted by the real-IFFT due to symmetry, except the first
@@ -108,8 +108,8 @@ class IRFFTOp(Op):
         # Cast to input type (numpy outputs float64 by default)
         output_storage[0][0] = (out * s.prod()).astype(a.dtype)
 
-    def pullback(self, inputs, outputs, output_grads):
-        (gout,) = output_grads
+    def pullback(self, inputs, outputs, cotangents):
+        (gout,) = cotangents
         s = inputs[1]
         gf = rfft_op(gout, s)
         # Multiply the last dimension of the gradient by 2, they represent

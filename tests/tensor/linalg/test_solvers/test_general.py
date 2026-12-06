@@ -23,9 +23,9 @@ from tests import unittest_tools as utt
 
 class TestSolveBase:
     class SolveTest(SolveBase):
-        def perform(self, node, inputs, outputs):
+        def perform(self, node, inputs, output_storage):
             A, b = inputs
-            outputs[0][0] = scipy.linalg.solve(A, b)
+            output_storage[0][0] = scipy.linalg.solve(A, b)
 
     @pytest.mark.parametrize(
         "A_func, b_func, error_message",
@@ -136,7 +136,7 @@ class TestSolve(utt.InferShapeTester):
         "assume_a, lower, transposed", solve_test_cases, ids=solve_test_ids
     )
     def test_solve_correctness(
-        self, b_size: tuple[int], assume_a: str, lower: bool, transposed: bool
+        self, b_size: tuple[int, ...], assume_a: str, lower: bool, transposed: bool
     ):
         rng = np.random.default_rng(utt.fetch_seed())
         A = pt.tensor("A", shape=(5, 5))
@@ -190,7 +190,7 @@ class TestSolve(utt.InferShapeTester):
         config.floatX == "float32", reason="Gradients not numerically stable in float32"
     )
     def test_solve_gradient(
-        self, b_size: tuple[int], assume_a: str, lower: bool, transposed: bool
+        self, b_size: tuple[int, ...], assume_a: str, lower: bool, transposed: bool
     ):
         rng = np.random.default_rng(utt.fetch_seed())
 
@@ -234,7 +234,7 @@ class TestLUSolve(utt.InferShapeTester):
 
     @pytest.mark.parametrize("b_shape", [(5,), (5, 5)], ids=["b_vec", "b_matrix"])
     @pytest.mark.parametrize("trans", [True, False], ids=["x_T", "x"])
-    def test_lu_solve(self, b_shape: tuple[int], trans):
+    def test_lu_solve(self, b_shape: tuple[int, ...], trans):
         rng = np.random.default_rng(utt.fetch_seed())
         A = pt.tensor("A", shape=(5, 5))
         b = pt.tensor("b", shape=b_shape)
@@ -270,7 +270,7 @@ class TestLUSolve(utt.InferShapeTester):
 
     @pytest.mark.parametrize("b_shape", [(5,), (5, 5)], ids=["b_vec", "b_matrix"])
     @pytest.mark.parametrize("trans", [True, False], ids=["x_T", "x"])
-    def test_lu_solve_gradient(self, b_shape: tuple[int], trans: bool):
+    def test_lu_solve_gradient(self, b_shape: tuple[int, ...], trans: bool):
         rng = np.random.default_rng(utt.fetch_seed())
 
         A_val = rng.normal(size=(5, 5)).astype(config.floatX)

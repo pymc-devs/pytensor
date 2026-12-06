@@ -66,14 +66,14 @@ class BatchedDot(COp):
         out = tensor(dtype=dtype, shape=out_shape)
         return Apply(self, [x, y], [out])
 
-    def perform(self, node, inp, out):
-        x, y = inp
-        (z,) = out
+    def perform(self, node, inputs, output_storage):
+        x, y = inputs
+        (z,) = output_storage
 
         if x.shape[0] != y.shape[0]:
             raise TypeError(
-                f"Inputs [{', '.join(map(str, inp))}] must have the"
-                f" same size in axis 0, but have sizes [{', '.join(str(i.shape[0]) for i in inp)}]."
+                f"Inputs [{', '.join(map(str, inputs))}] must have the"
+                f" same size in axis 0, but have sizes [{', '.join(str(i.shape[0]) for i in inputs)}]."
             )
 
         z[0] = np.matmul(x, y)
@@ -93,13 +93,13 @@ class BatchedDot(COp):
     def c_header_dirs(self, **kwargs):
         return ldflags(libs=False, include_dir=True)
 
-    def c_code(self, node, name, inp, out, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         # Can only compile if linked to blas libraries
         if len(self.c_libraries()) <= 0:
             raise NotImplementedError()
 
-        _x, _y = inp
-        (_z,) = out
+        _x, _y = inputs
+        (_z,) = outputs
         fail = sub["fail"]
 
         # generate contiguity condition
@@ -226,9 +226,9 @@ class BatchedDot(COp):
     def c_code_cache_version(self):
         return (6, blas_header_version())
 
-    def pullback(self, inp, outputs, grads):
-        x, y = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        x, y = inputs
+        (gz,) = cotangents
 
         xgrad = _batched_dot(gz, y.dimshuffle(0, 2, 1))
         ygrad = _batched_dot(x.dimshuffle(0, 2, 1), gz)

@@ -2302,8 +2302,8 @@ def _is_zero(x):
 
 
 class ZeroGrad(ViewOp):
-    def pullback(self, args, outputs, g_outs):
-        return [g_out.zeros_like() for g_out in g_outs]
+    def pullback(self, inputs, outputs, cotangents):
+        return [g_out.zeros_like() for g_out in cotangents]
 
     def pushforward(self, inputs, outputs, eval_points):
         if isinstance(eval_points[0].type, DisconnectedType):
@@ -2340,8 +2340,8 @@ def zero_grad(x):
 
 
 class UndefinedGrad(ViewOp):
-    def pullback(self, args, outputs, g_outs):
-        return [grad_undefined(self, i, arg) for i, arg in enumerate(args)]
+    def pullback(self, inputs, outputs, cotangents):
+        return [grad_undefined(self, i, arg) for i, arg in enumerate(inputs)]
 
     def pushforward(self, inputs, outputs, eval_points):
         return [disconnected_type()]
@@ -2378,8 +2378,8 @@ def undefined_grad(x):
 
 
 class DisconnectedGrad(ViewOp):
-    def pullback(self, args, outputs, g_outs):
-        return [disconnected_type() for g_out in g_outs]
+    def pullback(self, inputs, outputs, cotangents):
+        return [disconnected_type() for g_out in cotangents]
 
     def pushforward(self, inputs, outputs, eval_points):
         return [disconnected_type()]
@@ -2433,10 +2433,10 @@ class GradClip(ViewOp):
         if not self.clip_upper_bound >= self.clip_lower_bound:
             raise ValueError("`clip_upper_bound` should be >= `clip_lower_bound`")
 
-    def pullback(self, args, outputs, g_outs):
+    def pullback(self, inputs, outputs, cotangents):
         return [
             pytensor.tensor.clip(g_out, self.clip_lower_bound, self.clip_upper_bound)
-            for g_out in g_outs
+            for g_out in cotangents
         ]
 
 
@@ -2476,8 +2476,8 @@ class GradScale(ViewOp):
     def __init__(self, multiplier):
         self.multiplier = multiplier
 
-    def pullback(self, args, outputs, g_outs):
-        return [self.multiplier * g_out for g_out in g_outs]
+    def pullback(self, inputs, outputs, cotangents):
+        return [self.multiplier * g_out for g_out in cotangents]
 
 
 def grad_scale(x, multiplier):

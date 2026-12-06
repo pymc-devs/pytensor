@@ -373,17 +373,17 @@ class ShapeFeature(Feature):
         for out in node.outputs:
             self._shape_i_cache.pop(out, None)
 
-    def on_change_input(self, fgraph, node, i, r, new_r, reason):
-        if r is new_r:
+    def on_change_input(self, fgraph, node, i, var, new_var, reason=None):
+        if var is new_var:
             return
         # Defer invalidation: the next query flushes this node and its downstream cone.
         self._stale.add(node)
 
         # Schedule Shape_i(r) replacements for local_track_shape_i
-        if isinstance(r.type, HasShape):
-            for shpnode, _idx in fgraph.clients.get(r, []):
+        if isinstance(var.type, HasShape):
+            for shpnode, _idx in fgraph.clients.get(var, []):
                 if isinstance(getattr(shpnode, "op", None), Shape_i):
-                    self.scheduled[shpnode] = new_r
+                    self.scheduled[shpnode] = new_var
 
     def same_shape(
         self,

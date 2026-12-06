@@ -781,12 +781,12 @@ class OpFromGraph(HasInnerFunction, Op):
         self._rop_op_cache = wrapper
         return wrapper
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         disconnected_output_grads = tuple(
-            isinstance(og.type, DisconnectedType) for og in output_grads
+            isinstance(og.type, DisconnectedType) for og in cotangents
         )
         lop_op = self._build_and_cache_lop_op(disconnected_output_grads)
-        return lop_op(*inputs, *outputs, *output_grads, return_list=True)
+        return lop_op(*inputs, *outputs, *cotangents, return_list=True)
 
     def pushforward(self, inputs, outputs, eval_points):
         rop_op = self._build_and_cache_rop_op()
@@ -905,10 +905,10 @@ class OpFromGraph(HasInnerFunction, Op):
         new._frozen_rop = None
         return new
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         variables = self.fn(*inputs)
         # zip strict not specified because we are in a hot loop
-        for output, variable in zip(outputs, variables):
+        for output, variable in zip(output_storage, variables):
             output[0] = variable
 
 

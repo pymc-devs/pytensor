@@ -1716,8 +1716,8 @@ class Print(Op):
         xout[0] = xin
         self.global_fn(self, xin)
 
-    def pullback(self, input, outputs, output_gradients):
-        return output_gradients
+    def pullback(self, inputs, outputs, cotangents):
+        return cotangents
 
     def pushforward(self, inputs, outputs, eval_points):
         return list(eval_points)
@@ -1773,11 +1773,11 @@ class OperatorPrinter(Printer):
         self.assoc = assoc
         assert self.assoc in VALID_ASSOC
 
-    def process(self, output, pstate):
-        if output in pstate.memo:
-            return pstate.memo[output]
+    def process(self, var, pstate):
+        if var in pstate.memo:
+            return pstate.memo[var]
         pprinter = pstate.pprinter
-        node = output.owner
+        node = var.owner
         if node is None:
             raise TypeError(
                 f"operator {self.operator} cannot represent a variable that is "
@@ -1815,7 +1815,7 @@ class OperatorPrinter(Printer):
             r = f"({s})"
         else:
             r = s
-        pstate.memo[output] = r
+        pstate.memo[var] = r
         return r
 
 
@@ -1828,17 +1828,17 @@ class PatternPrinter(Printer):
             else:
                 self.patterns.append((pattern[0], pattern[1:]))
 
-    def process(self, output, pstate):
-        if output in pstate.memo:
-            return pstate.memo[output]
+    def process(self, var, pstate):
+        if var in pstate.memo:
+            return pstate.memo[var]
         pprinter = pstate.pprinter
-        node = output.owner
+        node = var.owner
         if node is None:
             raise TypeError(
                 f"Patterns {self.patterns} cannot represent a variable that is "
                 "not the result of an operation"
             )
-        idx = node.outputs.index(output)
+        idx = node.outputs.index(var)
         pattern, precedences = self.patterns[idx]
         precedences += (1000,) * (len(node.inputs) - len(precedences))
 
@@ -1854,7 +1854,7 @@ class PatternPrinter(Printer):
             )
         }
         r = pattern % d
-        pstate.memo[output] = r
+        pstate.memo[var] = r
         return r
 
 
@@ -1875,17 +1875,17 @@ class FunctionPrinter(Printer):
 
         self.keywords = keywords
 
-    def process(self, output, pstate):
-        if output in pstate.memo:
-            return pstate.memo[output]
+    def process(self, var, pstate):
+        if var in pstate.memo:
+            return pstate.memo[var]
         pprinter = pstate.pprinter
-        node = output.owner
+        node = var.owner
         if node is None:
             raise TypeError(
                 f"function {self.names} cannot represent a variable that is "
                 "not the result of an operation"
             )
-        idx = node.outputs.index(output)
+        idx = node.outputs.index(var)
         name = self.names[idx]
         with set_precedence(pstate):
             inputs_str = ", ".join(
@@ -1900,16 +1900,16 @@ class FunctionPrinter(Printer):
 
             r = f"{name}({inputs_str}{keywords_str})"
 
-        pstate.memo[output] = r
+        pstate.memo[var] = r
         return r
 
 
 class IgnorePrinter(Printer):
-    def process(self, output, pstate):
-        if output in pstate.memo:
-            return pstate.memo[output]
+    def process(self, var, pstate):
+        if var in pstate.memo:
+            return pstate.memo[var]
         pprinter = pstate.pprinter
-        node = output.owner
+        node = var.owner
         if node is None:
             raise TypeError(
                 f"function {self.function} cannot represent a variable that is"
@@ -1917,19 +1917,19 @@ class IgnorePrinter(Printer):
             )
         input = node.inputs[0]
         r = f"{pprinter.process(input, pstate)}"
-        pstate.memo[output] = r
+        pstate.memo[var] = r
         return r
 
 
 class LeafPrinter(Printer):
-    def process(self, output, pstate):
-        if output in pstate.memo:
-            return pstate.memo[output]
-        if output.name in greek:
-            r = greek[output.name]
+    def process(self, var, pstate):
+        if var in pstate.memo:
+            return pstate.memo[var]
+        if var.name in greek:
+            r = greek[var.name]
         else:
-            r = str(output)
-        pstate.memo[output] = r
+            r = str(var)
+        pstate.memo[var] = r
         return r
 
 
@@ -1937,11 +1937,11 @@ leaf_printer = LeafPrinter()
 
 
 class ConstantPrinter(Printer):
-    def process(self, output, pstate):
-        if output in pstate.memo:
-            return pstate.memo[output]
-        r = str(output.data)
-        pstate.memo[output] = r
+    def process(self, var, pstate):
+        if var in pstate.memo:
+            return pstate.memo[var]
+        r = str(var.data)
+        pstate.memo[var] = r
         return r
 
 
@@ -1949,18 +1949,18 @@ constant_printer = ConstantPrinter()
 
 
 class DefaultPrinter(Printer):
-    def process(self, output, pstate):
-        if output in pstate.memo:
-            return pstate.memo[output]
+    def process(self, var, pstate):
+        if var in pstate.memo:
+            return pstate.memo[var]
         pprinter = pstate.pprinter
-        node = output.owner
+        node = var.owner
         if node is None:
-            return leaf_printer.process(output, pstate)
+            return leaf_printer.process(var, pstate)
         with set_precedence(pstate):
             args = ", ".join(pprinter.process(input, pstate) for input in node.inputs)
             r = f"{node.op}({args})"
 
-        pstate.memo[output] = r
+        pstate.memo[var] = r
         return r
 
 
@@ -1978,19 +1978,19 @@ class PPrinter(Printer):
         else:
             self.printers.insert(0, (condition, printer))
 
-    def process(self, r: Variable, pstate: PrinterState | None = None) -> str:
+    def process(self, var: Variable, pstate: PrinterState | None = None) -> str:
         if pstate is None:
             pstate = PrinterState(pprinter=self)
         elif isinstance(pstate, dict):
             pstate = PrinterState(pprinter=self, **pstate)
-        if getattr(r, "owner", None) is not None:
-            if r.owner.op in self.printers_dict:
-                return self.printers_dict[r.owner.op].process(r, pstate)
-            if type(r.owner.op) in self.printers_dict:
-                return self.printers_dict[type(r.owner.op)].process(r, pstate)
+        if getattr(var, "owner", None) is not None:
+            if var.owner.op in self.printers_dict:
+                return self.printers_dict[var.owner.op].process(var, pstate)
+            if type(var.owner.op) in self.printers_dict:
+                return self.printers_dict[type(var.owner.op)].process(var, pstate)
         for condition, printer in self.printers:
-            if condition(pstate, r):
-                return printer.process(r, pstate)
+            if condition(pstate, var):
+                return printer.process(var, pstate)
         return ""
 
     def clone(self):
@@ -2272,6 +2272,7 @@ def pydotprint(
             cond_highlight = None
 
     if cond_highlight is not None:
+        assert cond is not None
 
         def recursive_pass(x, ls):
             if x.owner is None:
@@ -2282,20 +2283,22 @@ def pydotprint(
                     ls += recursive_pass(inp, ls)
                 return ls
 
-        left = set(recursive_pass(cond.inputs[1], []))
-        right = set(recursive_pass(cond.inputs[2], []))
-        middle = left.intersection(right)
-        left = left.difference(middle)
-        right = right.difference(middle)
-        middle = list(middle)
-        left = list(left)
-        right = list(right)
+        set_left = set(recursive_pass(cond.inputs[1], []))
+        set_right = set(recursive_pass(cond.inputs[2], []))
 
-    var_str = {}
-    var_id = {}
-    all_strings = set()
+        set_middle = set_left.intersection(set_right)
+        set_left = set_left.difference(set_middle)
+        set_right = set_right.difference(set_middle)
 
-    def var_name(var):
+        middle = list(set_middle)
+        left = list(set_left)
+        right = list(set_right)
+
+    var_str: dict[Any, str] = {}
+    var_id: dict[Any, str] = {}
+    all_strings: set[str] = set()
+
+    def var_name(var) -> tuple[str, str]:
         if var in var_str:
             return var_str[var], var_id[var]
 
@@ -2303,9 +2306,9 @@ def pydotprint(
             if var_with_name_simple:
                 varstr = var.name
             else:
-                varstr = "name=" + var.name + " " + str(var.type)
+                varstr = f"name={var.name} {var.type}"
         elif isinstance(var, Constant):
-            dstr = "val=" + str(np.asarray(var.data))
+            dstr = f"val={np.asarray(var.data)}"
             if "\n" in dstr:
                 dstr = dstr[: dstr.index("\n")]
             varstr = f"{dstr} {var.type}"
@@ -2326,8 +2329,8 @@ def pydotprint(
 
         return varstr, var_id[var]
 
-    apply_name_cache = {}
-    apply_name_id = {}
+    apply_name_cache: dict[Any, str] = {}
+    apply_name_id: dict[Any, str] = {}
 
     def apply_name(node):
         if node in apply_name_cache:
@@ -2344,7 +2347,7 @@ def pydotprint(
         applystr = str(node.op).replace(":", "_")
         applystr += prof_str
         if (applystr in all_strings) or with_ids:
-            idx = " id=" + str(topo.index(node))
+            idx = f" id={topo.index(node)}"
             if len(applystr) + len(idx) > max_label_size:
                 applystr = applystr[: max_label_size - 3 - len(idx)] + idx + "..."
             else:
@@ -2354,7 +2357,7 @@ def pydotprint(
             idx = 1
             while applystr in all_strings:
                 idx += 1
-                suffix = " id=" + str(idx)
+                suffix = f" id={idx}"
                 applystr = applystr[: max_label_size - 3 - len(suffix)] + "..." + suffix
 
         all_strings.add(applystr)
@@ -2538,10 +2541,10 @@ def pydotprint(
         for idx, scan_op in scan_ops:
             # is there a chance that name is not defined?
             if hasattr(scan_op.op, "name"):
-                new_name = outfile.stem + "_" + scan_op.op.name + "_" + str(idx)
+                new_stem = f"{outfile.stem}_{scan_op.op.name}_{idx}"
             else:
-                new_name = outfile.stem + "_" + str(idx)
-            new_name = outfile.with_stem(new_name)
+                new_stem = f"{outfile.stem}_{idx}"
+            new_name = outfile.with_stem(new_stem)
             if hasattr(scan_op.op, "_fn"):
                 to_print = scan_op.op.fn
             else:
@@ -2664,7 +2667,7 @@ def min_informative_str(
     if id(obj) in _prev_obs:
         tag = _prev_obs[id(obj)]
 
-        return indent + "<" + tag + ">"
+        return f"{indent}<{tag}>"
 
     if _tag_generator is None:
         _tag_generator = _TagGenerator()
@@ -2690,11 +2693,7 @@ def min_informative_str(
     else:
         name = str(obj)
 
-    prefix = cur_tag + ". "
-
-    rval = indent + prefix + name
-
-    return rval
+    return f"{indent}{cur_tag}. {name}"
 
 
 def get_node_by_id(

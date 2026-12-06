@@ -180,9 +180,9 @@ class Gemm(GemmRelated):
         output = z.type.clone(shape=(x.type.shape[0], y.type.shape[1]))()
         return Apply(self, inputs, [output])
 
-    def perform(self, node, inp, out):
-        z, a, x, y, b = inp
-        (zout,) = out
+    def perform(self, node, inputs, output_storage):
+        z, a, x, y, b = inputs
+        (zout,) = output_storage
         assert a.shape == ()
         assert b.shape == ()
         if not self.inplace:
@@ -224,10 +224,10 @@ class Gemm(GemmRelated):
             )
         ]
 
-    def c_code(self, node, name, inp, out, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         if node.inputs[0].type.dtype.startswith("complex"):
             raise MethodNotDefined(f"{self.__class__.__name__}.c_code")
-        return gemm_c_code(node, name, inp, out, sub)
+        return gemm_c_code(node, name, inputs, outputs, sub)
 
     def c_code_cache_version(self):
         gv = self.build_gemm_version()
@@ -277,12 +277,12 @@ class Dot22(GemmRelated):
     def infer_shape(self, node, input_shapes):
         return [[input_shapes[0][0], input_shapes[1][1]]]
 
-    def c_code(self, node, name, inp, out, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         if node.inputs[0].type.dtype.startswith("complex"):
             raise MethodNotDefined(f"{self.__class__.__name__}.c_code")
         if len(self.c_libraries()) <= 0:
             raise NotImplementedError()
-        return dot22_c_code(node, name, inp, out, sub)
+        return dot22_c_code(node, name, inputs, outputs, sub)
 
     def c_code_cache_version(self):
         gv = self.build_gemm_version()
@@ -330,9 +330,9 @@ class Dot22Scalar(GemmRelated):
         outputs = [tensor(dtype=x.type.dtype, shape=sz)]
         return Apply(self, [x, y, a], outputs)
 
-    def perform(self, node, inp, out):
-        x, y, scalar = inp
-        (z,) = out
+    def perform(self, node, inputs, output_storage):
+        x, y, scalar = inputs
+        (z,) = output_storage
         try:
             z[0] = np.asarray(scalar * np.dot(x, y))
         except ValueError as e:
@@ -344,12 +344,12 @@ class Dot22Scalar(GemmRelated):
     def infer_shape(self, node, input_shapes):
         return [[input_shapes[0][0], input_shapes[1][1]]]
 
-    def c_code(self, node, name, inp, out, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         if node.inputs[0].type.dtype.startswith("complex"):
             raise MethodNotDefined(f"{self.__class__.__name__}.c_code")
         if len(self.c_libraries()) <= 0:
             raise NotImplementedError()
-        return dot22scalar_c_code(node, name, inp, out, sub)
+        return dot22scalar_c_code(node, name, inputs, outputs, sub)
 
     def c_code_cache_version(self):
         gv = self.build_gemm_version()

@@ -17,7 +17,7 @@ from tests import unittest_tools as utt
 @pytest.mark.parametrize("complex", [False, True], ids=["real", "complex"])
 @pytest.mark.parametrize("shape", [(3, 5, 5), (5, 5)], ids=["batched", "not_batched"])
 def test_lu_decomposition(
-    permute_l: bool, p_indices: bool, complex: bool, shape: tuple[int]
+    permute_l: bool, p_indices: bool, complex: bool, shape: tuple[int, ...]
 ):
     dtype = config.floatX if not complex else f"complex{int(config.floatX[-2:]) * 2}"
 

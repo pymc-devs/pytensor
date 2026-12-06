@@ -962,8 +962,8 @@ class Subtensor(BaseSubtensor, COp):
             [tensor(dtype=x.type.dtype, shape=out_shape)],
         )
 
-    def perform(self, node, inputs, out_):
-        (out,) = out_
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
         x, *index_variables = inputs
 
         cdata = unflatten_index_variables(index_variables, self.idx_list)
@@ -1013,8 +1013,8 @@ class Subtensor(BaseSubtensor, COp):
         assert len(outshp) == node.outputs[0].ndim
         return [outshp]
 
-    def pullback(self, inputs, outputs, output_grads):
-        (gz,) = output_grads
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         x, *index_variables = inputs
         if x.dtype in discrete_dtypes:
             first = x.zeros_like(dtype=config.floatX)
@@ -1446,8 +1446,8 @@ def vectorize_subtensor(op: Subtensor, node, batch_x, *batch_idxs):
 
 
 class SubtensorPrinter(Printer):
-    def process(self, r, pstate):
-        return self._process(r.owner.op.idx_list, r.owner.inputs, pstate)
+    def process(self, var, pstate):
+        return self._process(var.owner.op.idx_list, var.owner.inputs, pstate)
 
     def _process(self, idxs, op_inputs, pstate):
         inputs = list(op_inputs)
@@ -1835,8 +1835,8 @@ class IncSubtensor(BaseSubtensor, COp):
 
         return rval
 
-    def pullback(self, inputs, outputs, output_grads):
-        (g_output,) = output_grads
+    def pullback(self, inputs, outputs, cotangents):
+        (g_output,) = cotangents
         x, y, *index_variables = inputs
 
         if x.dtype in discrete_dtypes:
@@ -1863,15 +1863,15 @@ class IncSubtensor(BaseSubtensor, COp):
 
 
 class IncSubtensorPrinter(SubtensorPrinter):
-    def process(self, r, pstate):
-        x, y, *index_variables = r.owner.inputs
+    def process(self, var, pstate):
+        x, y, *index_variables = var.owner.inputs
 
-        res = self._process(r.owner.op.idx_list, [x, *index_variables], pstate)
+        res = self._process(var.owner.op.idx_list, [x, *index_variables], pstate)
 
         with set_precedence(pstate, 1000):
             y_str = pstate.pprinter.process(y, pstate)
 
-        if r.owner.op.set_instead_of_inc:
+        if var.owner.op.set_instead_of_inc:
             res = f"set_subtensor({res}, {y_str})"
         else:
             res = f"inc_subtensor({res}, {y_str})"
@@ -2007,7 +2007,7 @@ class AdvancedSubtensor(BaseSubtensor, COp):
             return None
         return axis
 
-    def c_code(self, node, name, input_names, output_names, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         # A single integer-array index with every other axis taken in full is a
         # `np.take` along that axis, which `PyArray_TakeFrom` implements directly
         # (for an index of any dimensionality, on any axis). Every other pattern
@@ -2025,8 +2025,8 @@ class AdvancedSubtensor(BaseSubtensor, COp):
             # Indices are known valid ahead of time, so use a faster mode
             mode = "NPY_WRAP"  # This seems to be faster than NPY_CLIP
 
-        a_name, i_name = input_names[0], input_names[1]
-        out = output_names[0]
+        a_name, i_name = inputs[0], inputs[1]
+        out = outputs[0]
         fail = sub["fail"]
         return f"""
             Py_XDECREF({out});
@@ -2213,8 +2213,8 @@ class AdvancedSubtensor(BaseSubtensor, COp):
         assert node.outputs[0].ndim == len(res_shape)
         return [res_shape]
 
-    def perform(self, node, inputs, out_):
-        (out,) = out_
+    def perform(self, node, inputs, output_storage):
+        (out,) = output_storage
 
         x, *index_variables = inputs
 
@@ -2237,8 +2237,8 @@ class AdvancedSubtensor(BaseSubtensor, COp):
 
         return rval
 
-    def pullback(self, inputs, outputs, output_grads):
-        (gz,) = output_grads
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         x, *index_variables = inputs
         if x.dtype in discrete_dtypes:
             # The output dtype is the same as x
@@ -2287,8 +2287,8 @@ class AdvancedSubtensor(BaseSubtensor, COp):
 
 
 class AdvancedSubtensorPrinter(SubtensorPrinter):
-    def process(self, r, pstate):
-        return self._process(r.owner.op.idx_list, r.owner.inputs, pstate)
+    def process(self, var, pstate):
+        return self._process(var.owner.op.idx_list, var.owner.inputs, pstate)
 
 
 pprint.assign(AdvancedSubtensor, AdvancedSubtensorPrinter())
@@ -2347,7 +2347,7 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
         return f"""(PyArrayObject*)PyArray_FromAny((PyObject*){x}, NULL, 0, 0,
                 NPY_ARRAY_ENSURECOPY, NULL)"""
 
-    def c_code(self, node, name, input_names, output_names, sub):
+    def c_code(self, node, name, inputs, outputs, sub):
         # The leading-axis integer-array update x[idx] (+)= y with 1-D x has a C
         # impl for an index of any dimensionality (y must match idx element-wise);
         # anything else falls back to `perform`.
@@ -2365,8 +2365,8 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
         ):
             raise NotImplementedError
 
-        x, y, idx = input_names
-        [out] = output_names
+        x, y, idx = inputs
+        [out] = outputs
         copy_of_x = self.copy_of_x(x)
         fail = sub["fail"]
 
@@ -2582,14 +2582,14 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
             [x.type()],
         )
 
-    def perform(self, node, inputs, out_):
+    def perform(self, node, inputs, output_storage):
         x, y, *index_variables = inputs
 
         self._check_runtime_broadcast_of_vector_index(node, x, y, index_variables[0])
 
         full_indices = unflatten_index_variables(index_variables, self.idx_list)
 
-        (out,) = out_
+        (out,) = output_storage
         if not self.inplace:
             out[0] = x.copy()
         else:
@@ -2617,9 +2617,9 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
         _x, _y, *index_variables = inputs
         return self.make_node(eval_points[0], eval_points[1], *index_variables).outputs
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, y, *index_variables = inputs
-        (outgrad,) = output_grads
+        (outgrad,) = cotangents
         if x.dtype in discrete_dtypes:
             # The output dtype is the same as x
             gx = x.zeros_like(dtype=config.floatX)
@@ -2684,15 +2684,15 @@ def advanced_set_subtensor(x, y, *args, **kwargs):
 
 
 class AdvancedIncSubtensorPrinter(SubtensorPrinter):
-    def process(self, r, pstate):
-        x, y, *index_variables = r.owner.inputs
+    def process(self, var, pstate):
+        x, y, *index_variables = var.owner.inputs
 
-        res = self._process(r.owner.op.idx_list, [x, *index_variables], pstate)
+        res = self._process(var.owner.op.idx_list, [x, *index_variables], pstate)
 
         with set_precedence(pstate, 1000):
             y_str = pstate.pprinter.process(y, pstate)
 
-        if r.owner.op.set_instead_of_inc:
+        if var.owner.op.set_instead_of_inc:
             res = f"set_subtensor({res}, {y_str})"
         else:
             res = f"inc_subtensor({res}, {y_str})"
@@ -2995,7 +2995,7 @@ def slice_at_axis(sl: slice, axis: int) -> tuple[slice, ...]:
 
 
 def flip(
-    arr: TensorVariable, axis: int | tuple[int] | TensorVariable | None = None
+    arr: TensorVariable, axis: int | tuple[int, ...] | TensorVariable | None = None
 ) -> TensorVariable:
     """
     Reverse the order of elements in an tensor along the given axis.
@@ -3005,7 +3005,7 @@ def flip(
     arr: TensorVariable
         Input tensor.
 
-    axis: int | tuple[int] | TensorVariable, optional
+    axis: int | tuple[int, ...] | TensorVariable, optional
         Axis or axes along which to flip over. The default is to flip over all of the axes of the input tensor.
 
     Returns

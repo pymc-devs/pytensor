@@ -27,12 +27,12 @@ class MatrixPinv(Op):
             [matrix(shape=(x.type.shape[1], x.type.shape[0]), dtype=out_dtype)],
         )
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         z[0] = np.linalg.pinv(x, hermitian=self.hermitian)
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         r"""The gradient function should return
 
             .. math:: V\frac{\partial X^+}{\partial X},
@@ -46,7 +46,7 @@ class MatrixPinv(Op):
         """
         (x,) = inputs
         (z,) = outputs
-        (gz,) = g_outputs
+        (gz,) = cotangents
 
         x_dot_z = x @ z
         z_dot_x = z @ x
@@ -108,12 +108,12 @@ class MatrixInverse(Op):
         out_dtype = linalg_output_dtype(x.type.dtype)
         return Apply(self, [x], [matrix(shape=x.type.shape, dtype=out_dtype)])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (x,) = inputs
-        (z,) = outputs
+        (z,) = output_storage
         z[0] = np.linalg.inv(x)
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         r"""The gradient function should return
 
             .. math:: V\frac{\partial X^{-1}}{\partial X},
@@ -128,7 +128,7 @@ class MatrixInverse(Op):
         """
         (x,) = inputs
         xi = self(x)
-        (gz,) = g_outputs
+        (gz,) = cotangents
         return [-(xi @ gz.T @ xi).T]
 
     def pushforward(self, inputs, outputs, eval_points):
@@ -176,9 +176,9 @@ class TensorInv(Op):
         out = a.type.clone(shape=out_shape)()
         return Apply(self, [a], [out])
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         (a,) = inputs
-        (x,) = outputs
+        (x,) = output_storage
         x[0] = np.linalg.tensorinv(a, self.ind)
 
     def infer_shape(self, node, shapes):

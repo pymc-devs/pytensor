@@ -60,10 +60,10 @@ class Solve(SolveBase):
         super().__init__(**kwargs)
         self.assume_a = assume_a
 
-    def perform(self, node, inputs, outputs):
+    def perform(self, node, inputs, output_storage):
         a, b = inputs
         try:
-            outputs[0][0] = scipy_linalg.solve(
+            output_storage[0][0] = scipy_linalg.solve(
                 a=a,
                 b=b,
                 lower=self.lower,
@@ -73,7 +73,7 @@ class Solve(SolveBase):
                 overwrite_b=self.overwrite_b,
             )
         except np.linalg.LinAlgError:
-            outputs[0][0] = np.full(a.shape, np.nan, dtype=a.dtype)
+            output_storage[0][0] = np.full(a.shape, np.nan, dtype=a.dtype)
 
     def inplace_on_inputs(self, allowed_inplace_inputs: list[int]) -> "Op":
         if not allowed_inplace_inputs:
