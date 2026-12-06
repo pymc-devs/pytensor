@@ -22,10 +22,10 @@ There are two types of basic rewriters: *graph* rewriters and *node* rewriters.
 
 A graph rewriter takes a :class:`FunctionGraph` object (see its
 :doc:`documentation </library/graph/fgraph>` for more details) and navigates through it
-in a suitable way, replacing some :class:`Variable`\s by others in the process.
+in a suitable way, replacing some :class:`~pytensor.graph.basic.Variable`\s by others in the process.
 A node rewriter, on the other hand, is defined as a function on a
 *single* :ref:`apply` node and must return either ``False`` (to mean that
-nothing is to be done) or a list of new :class:`Variable`\s that we would like to
+nothing is to be done) or a list of new :class:`~pytensor.graph.basic.Variable`\s that we would like to
 substitute for the node's current outputs.
 
 Some graph rewriters navigate the computation graph in a particular fashion
@@ -72,9 +72,9 @@ A node rewriter is an object which defines the following methods:
 
     .. method:: transform(fgraph, node)
 
-      This method takes a :class:`FunctionGraph` and an :class:`Apply` node and
+      This method takes a :class:`FunctionGraph` and an :class:`~pytensor.graph.basic.Apply` node and
       returns either ``False`` to signify that no changes are to be done or a
-      list of :class:`Variable`\s which matches the length of the node's ``outputs``
+      list of :class:`~pytensor.graph.basic.Variable`\s which matches the length of the node's ``outputs``
       list. When the :class:`NodeRewriter` is applied by a :class:`NodeProcessingGraphRewriter`, the outputs
       of the node passed as argument to the :class:`NodeRewriter` will be replaced by
       the list returned.
@@ -132,7 +132,7 @@ does additional checks to ensure that we are not messing up the
 computation graph.
 
 In a nutshell, :class:`ReplaceValidate` grants access to :meth:`fgraph.replace_validate`,
-and :meth:`fgraph.replace_validate` allows us to replace a :class:`Variable` with
+and :meth:`fgraph.replace_validate` allows us to replace a :class:`~pytensor.graph.basic.Variable` with
 another while respecting certain validation constraints. As an
 exercise, try to rewrite :class:`Simplify` using :class:`WalkingGraphRewriter`. (Hint: you
 want to use the method it publishes instead of the call to toposort)
@@ -244,7 +244,7 @@ The local version of the above code would be the following:
 
 In this case, the transformation is defined in the
 :meth:`NodeRewriter.transform` method, which is given an explicit
-:class:`Apply` node on which to work.  The entire graph--as a ``fgraph``--is
+:class:`~pytensor.graph.basic.Apply` node on which to work.  The entire graph--as a ``fgraph``--is
 also provided, in case global information is needed.
 
 If no changes are to be made, ``False`` must be returned; otherwise, a list of replacements for the node's
@@ -279,8 +279,8 @@ PyTensor defines some shortcuts to make :class:`NodeRewriter`\s:
 .. function:: SubstitutionNodeRewriter(op1, op2)
 
   Replaces all uses of ``op1`` by ``op2``. In other
-  words, the outputs of all :class:`Apply` nodes using ``op1`` by the outputs
-  of :class:`Apply` nodes involving ``op2``, where their inputs are the same.
+  words, the outputs of all :class:`~pytensor.graph.basic.Apply` nodes using ``op1`` by the outputs
+  of :class:`~pytensor.graph.basic.Apply` nodes involving ``op2``, where their inputs are the same.
 
 .. function:: RemovalNodeRewriter(op)
 
@@ -369,7 +369,7 @@ as well as informative descriptions such as 'stable', 'buggy' or
 'cpu_intensive'.
 
 For instance, the rewrite tag ``cxx_only`` is used for rewrites that
-insert :class:`Op`\s that have no Python implementation (i.e. they only have C
+insert :class:`~pytensor.graph.op.Op`\s that have no Python implementation (i.e. they only have C
 implementations).  Rewrites with this tag can be skipped when the C backend
 is not being used.
 

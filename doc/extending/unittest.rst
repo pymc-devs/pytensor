@@ -12,7 +12,7 @@ stressed enough!
 
 Unit Testing revolves around the following principles:
 
-* ensuring correctness: making sure that your :class:`Op`, :class:`Type` or
+* ensuring correctness: making sure that your :class:`~pytensor.graph.op.Op`, :class:`Type` or
   rewrites works in the way you intended it to work. It is important for
   this testing to be as thorough as possible: test not only the obvious cases,
   but more importantly the corner cases which are more likely to trigger bugs
@@ -78,7 +78,7 @@ concept.
 Test cases should be functions or classes prefixed with the word "test".
 
 Test methods should be as specific as possible and cover a particular
-aspect of the problem. For example, when testing the :class:`Dot` :class:`Op`, one
+aspect of the problem. For example, when testing the :class:`Dot` :class:`~pytensor.graph.op.Op`, one
 test method could check for validity, while another could verify that
 the proper errors are raised when inputs have invalid dimensions.
 
@@ -116,11 +116,11 @@ Example:
         assert np.array_equal(res, exp_res)
 
 
-Creating an :class:`Op` Unit Test
-=================================
+Creating an :class:`~pytensor.graph.op.Op` Unit Test
+====================================================
 
 A few tools have been developed to help automate the development of
-unit tests for PyTensor :class:`Op`\s.
+unit tests for PyTensor :class:`~pytensor.graph.op.Op`\s.
 
 
 .. _validating_grad:
@@ -128,8 +128,8 @@ unit tests for PyTensor :class:`Op`\s.
 Validating the Gradient
 -----------------------
 
-The :func:`pytensor.gradient.verify_grad` function can be used to validate that the :meth:`Op.grad`
-method of your :class:`Op` is properly implemented. :func:`verify_grad` is based
+The :func:`pytensor.gradient.verify_grad` function can be used to validate that the :meth:`Op.grad <pytensor.graph.op.Op.grad>`
+method of your :class:`~pytensor.graph.op.Op` is properly implemented. :func:`verify_grad` is based
 on the Finite Difference Method where the derivative of function :math:`f`
 at point :math:`x` is approximated as:
 
@@ -162,9 +162,9 @@ The parameters are as follows:
 
 * ``fun``: a Python function that takes PyTensor variables as inputs,
   and returns an PyTensor variable.
-  For instance, an :class:`Op` instance with a single output is such a function.
-  It can also be a Python function that calls an :class:`Op` with some of its
-  inputs being fixed to specific values, or that combine multiple :class:`Op`\s.
+  For instance, an :class:`~pytensor.graph.op.Op` instance with a single output is such a function.
+  It can also be a Python function that calls an :class:`~pytensor.graph.op.Op` with some of its
+  inputs being fixed to specific values, or that combine multiple :class:`~pytensor.graph.op.Op`\s.
 
 * ``pt``: the list of `np.ndarrays` to use as input values
 
@@ -196,7 +196,7 @@ symbolic variable:
 
         pytensor.gradient.verify_grad(fun, [x_val, y_val, z_val], rng=rng)
 
-Here is an example showing how to use :func:`verify_grad` on an :class:`Op` instance:
+Here is an example showing how to use :func:`verify_grad` on an :class:`~pytensor.graph.op.Op` instance:
 
 .. testcode::
 
@@ -219,15 +219,15 @@ Here is an example showing how to use :func:`verify_grad` on an :class:`Op` inst
 :func:`makeTester` and :func:`makeBroadcastTester`
 ==================================================
 
-Most :class:`Op` unittests perform the same function. All such tests must
-verify that the :class:`Op` generates the proper output, that the gradient is
-valid, that the :class:`Op` fails in known/expected ways. Because so much of
+Most :class:`~pytensor.graph.op.Op` unittests perform the same function. All such tests must
+verify that the :class:`~pytensor.graph.op.Op` generates the proper output, that the gradient is
+valid, that the :class:`~pytensor.graph.op.Op` fails in known/expected ways. Because so much of
 this is common, two helper functions exists to make your lives easier:
 :func:`makeTester` and :func:`makeBroadcastTester` (defined in module
 :mod:`tests.tensor.utils`).
 
 Here is an example of ``makeTester`` generating testcases for the dot
-product :class:`Op`:
+product :class:`~pytensor.graph.op.Op`:
 
 .. testcode::
 
@@ -256,7 +256,7 @@ product :class:`Op`:
         grad=dict(),
     )
 
-In the above example, we provide a name and a reference to the :class:`Op` we
+In the above example, we provide a name and a reference to the :class:`~pytensor.graph.op.Op` we
 want to test. We then provide in the ``expected`` field, a function
 which :func:`makeTester` can use to compute the correct values. The
 following five parameters are dictionaries which contain:
@@ -264,19 +264,19 @@ following five parameters are dictionaries which contain:
 * checks: dictionary of validation functions (dictionary key is a
   description of what each function does). Each function accepts two
   parameters and performs some sort of validation check on each
-  :class:`Op`-input/:class:`Op`-output value pairs.  If the function returns ``False``, an
+  :class:`~pytensor.graph.op.Op`-input/:class:`~pytensor.graph.op.Op`-output value pairs.  If the function returns ``False``, an
   ``Exception`` is raised containing the check's description.
 
 * good: contains valid input values, for which the output should match
   the expected output. Unit tests will fail if this is not the case.
 
 * bad_build: invalid parameters which should generate an ``Exception``
-  when attempting to build the graph (call to :meth:`Op.make_node` should
+  when attempting to build the graph (call to :meth:`Op.make_node <pytensor.graph.op.Op.make_node>` should
   fail).  Fails unless an ``Exception`` is raised.
 
 * bad_runtime: invalid parameters which should generate an ``Exception``
   at runtime, when trying to compute the actual output values (call to
-  :meth:`Op.perform` should fail). Fails unless an ``Exception`` is raised.
+  :meth:`Op.perform <pytensor.graph.op.Op.perform>` should fail). Fails unless an ``Exception`` is raised.
 
 * grad: dictionary containing input values which will be used in the
   call to :func:`verify_grad`
@@ -285,5 +285,5 @@ following five parameters are dictionaries which contain:
 :func:`makeBroadcastTester` is a wrapper function for :func:`makeTester`.  If an
 ``inplace=True`` parameter is passed to it, it will take care of
 adding an entry to the ``checks`` dictionary. This check will ensure
-that inputs and outputs are equal, after the :class:`Op`'s perform function has
+that inputs and outputs are equal, after the :class:`~pytensor.graph.op.Op`'s perform function has
 been applied.

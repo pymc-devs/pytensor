@@ -44,7 +44,7 @@ class COp(Op, CLinkerOp):
     ) -> CThunkWrapperType:
         """Create a thunk for a C implementation.
 
-        Like :meth:`Op.make_thunk`, but will only try to make a C thunk.
+        Like :meth:`Op.make_thunk <pytensor.graph.op.Op.make_thunk>`, but will only try to make a C thunk.
 
         """
         # FIXME: Putting the following import on the module level causes an import cycle.
@@ -108,7 +108,7 @@ class COp(Op, CLinkerOp):
     def make_thunk(self, node, storage_map, compute_map, no_recycling, impl=None):
         """Create a thunk.
 
-        See :meth:`Op.make_thunk`.
+        See :meth:`Op.make_thunk <pytensor.graph.op.Op.make_thunk>`.
 
         Parameters
         ----------

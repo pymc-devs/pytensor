@@ -5,11 +5,11 @@
 Views and inplace operations
 ============================
 
-PyTensor allows the definition of :class:`Op`\s which return a :term:`view` on one
+PyTensor allows the definition of :class:`~pytensor.graph.op.Op`\s which return a :term:`view` on one
 of their inputs or operate :term:`inplace` on one or several
 inputs. This allows more efficient operations on NumPy's :class:`ndarray`
 data type than would be possible otherwise.
-However, in order to work correctly, these :class:`Op`\s need to
+However, in order to work correctly, these :class:`~pytensor.graph.op.Op`\s need to
 implement an additional interface.
 
 PyTensor recognizes views and inplace operations specially. It ensures
@@ -44,9 +44,9 @@ range ``0xDEADBEFF - 0xDEADBFDF`` and z the range ``0xCAFEBABE -
 0xCAFEBBBE``. Since the ranges for ``x`` and ``y`` overlap, ``y`` is
 considered to be a view of ``x`` and vice versa.
 
-Suppose you had an :class:`Op` which took ``x`` as input and returned
+Suppose you had an :class:`~pytensor.graph.op.Op` which took ``x`` as input and returned
 ``y``. You would need to tell PyTensor that ``y`` is a view of ``x``. For this
-purpose, you would set the :class:`Op.view_map` field as follows:
+purpose, you would set the :attr:`Op.view_map <pytensor.graph.op.Op.view_map>` field as follows:
 
 
 .. testsetup::
@@ -95,8 +95,8 @@ operation on ``x``.
 
    Inplace operations in PyTensor still work in a functional setting:
    they need to return the modified input. Symbolically, PyTensor
-   requires one :class:`Variable` standing for the input before being modified
-   and another :class:`Variable` representing the input after being
+   requires one :class:`~pytensor.graph.basic.Variable` standing for the input before being modified
+   and another :class:`~pytensor.graph.basic.Variable` representing the input after being
    modified. Therefore, code using inplace operations would look like
    this:
 
@@ -121,7 +121,7 @@ operation on ``x``.
 
    Needless to say, this goes for user-defined inplace operations as
    well; the modified input must figure in the list of outputs you
-   give to :class:`Apply` in the definition of :meth:`Apply.make_node`.
+   give to :class:`~pytensor.graph.basic.Apply` in the definition of :meth:`Apply.make_node <pytensor.graph.basic.Apply.make_node>`.
 
    Also, for technical reasons but also because they are slightly
    confusing to use as evidenced by the previous code, PyTensor does not
@@ -134,16 +134,16 @@ operation on ``x``.
    introduces inconsistencies.
 
 
-Take the previous definitions of ``x``, ``y`` and ``z`` and suppose an :class:`Op` which
+Take the previous definitions of ``x``, ``y`` and ``z`` and suppose an :class:`~pytensor.graph.op.Op` which
 adds one to every byte of its input. If we give ``x`` as an input to
-that :class:`Op`, it can either allocate a new buffer of the same size as ``x``
+that :class:`~pytensor.graph.op.Op`, it can either allocate a new buffer of the same size as ``x``
 (that could be ``z``) and set that new buffer's bytes to the variable of
-the addition. That would be a normal, :term:`pure`\ :class:`Op`. Alternatively,
+the addition. That would be a normal, :term:`pure`\ :class:`~pytensor.graph.op.Op`. Alternatively,
 it could add one to each byte in the buffer ``x``, therefore
-changing it. That would be an inplace :class:`Op`.
+changing it. That would be an inplace :class:`~pytensor.graph.op.Op`.
 
 PyTensor needs to be notified of this fact. The syntax is similar to
-that of :attr:`Op.view_map`:
+that of :attr:`Op.view_map <pytensor.graph.op.Op.view_map>`:
 
 
 .. testcode::
@@ -178,17 +178,17 @@ Destructive Operations
 ======================
 
 While some operations will operate inplace on their inputs, some might
-simply destroy or corrupt them. For example, an :class:`Op` could do temporary
+simply destroy or corrupt them. For example, an :class:`~pytensor.graph.op.Op` could do temporary
 calculations right in its inputs. If that is the case, PyTensor also
 needs to be notified. The way to notify PyTensor is to assume that some
 output operated inplace on whatever inputs are changed or corrupted by
-the :class:`Op` (even if the output does not technically reuse any of the
+the :class:`~pytensor.graph.op.Op` (even if the output does not technically reuse any of the
 input(s)'s memory). From there, go to the previous section.
 
 
 .. warning::
    Failure to correctly mark down views and inplace operations using
-   :attr:`Op.view_map` and :attr:`Op.destroy_map` can lead to nasty bugs. In the
+   :attr:`Op.view_map <pytensor.graph.op.Op.view_map>` and :attr:`Op.destroy_map <pytensor.graph.op.Op.destroy_map>` can lead to nasty bugs. In the
    absence of this information, PyTensor might assume that it is safe to
    execute an inplace operation on some inputs before doing other
    calculations on the previous values of the inputs. For example,
@@ -199,20 +199,20 @@ input(s)'s memory). From there, go to the previous section.
    the value of ``x`` it might invert the order and that will
    certainly lead to erroneous computations.
 
-   You can often identify an incorrect `Op.view_map` or :attr:`Op.destroy_map`
+   You can often identify an incorrect `Op.view_map` or :attr:`Op.destroy_map <pytensor.graph.op.Op.destroy_map>`
    by using :ref:`DebugMode <debugmode>`.
 
 .. note::
    Consider using :class:`DebugMode` when developing
-   a new :class:`Op` that uses :attr:`Op.view_map` and/or :attr:`Op.destroy_map`.
+   a new :class:`~pytensor.graph.op.Op` that uses :attr:`Op.view_map <pytensor.graph.op.Op.view_map>` and/or :attr:`Op.destroy_map <pytensor.graph.op.Op.destroy_map>`.
 
 Inplace Rewriting and `DebugMode`
 =================================
 
-It is recommended that during the graph construction, all :class:`Op`\s are not inplace.
+It is recommended that during the graph construction, all :class:`~pytensor.graph.op.Op`\s are not inplace.
 Then a rewrite replaces them with inplace ones. Currently :class:`DebugMode` checks
 all rewrites that were tried even if they got rejected. One reason an inplace
-rewrite can get rejected is when there is another :class:`Op` that is already being applied
+rewrite can get rejected is when there is another :class:`~pytensor.graph.op.Op` that is already being applied
 inplace on the same input. Another reason to reject an inplace rewrite is
 if it would introduce a cycle into the graph.
 
@@ -221,6 +221,6 @@ checking a rejected inplace rewrite, since it will lead to wrong results.
 In order to be able to use `DebugMode` in more situations, your inplace
 rewrite can pre-check whether it will get rejected by using the
 :func:`pytensor.graph.destroyhandler.fast_inplace_check` function, that will tell
-which :class:`Op`\s can be performed inplace. You may then skip the rewrite if it is
+which :class:`~pytensor.graph.op.Op`\s can be performed inplace. You may then skip the rewrite if it is
 incompatible with this check. Note, however, that this check does not cover all
 cases where a rewrite may be rejected (it will not detect cycles).

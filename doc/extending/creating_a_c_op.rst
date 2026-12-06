@@ -1,23 +1,23 @@
 
 .. _creating_a_c_op:
 
-=======================================
-Extending PyTensor with a C :Class:`Op`
-=======================================
+==========================================================
+Extending PyTensor with a C :class:`~pytensor.graph.op.Op`
+==========================================================
 
-This tutorial covers how to extend PyTensor with an :class:`Op` that offers a C
+This tutorial covers how to extend PyTensor with an :class:`~pytensor.graph.op.Op` that offers a C
 implementation.  This tutorial is aimed at individuals who already know how to
-extend PyTensor (see tutorial :ref:`creating_an_op`) by adding a new :class:`Op`
+extend PyTensor (see tutorial :ref:`creating_an_op`) by adding a new :class:`~pytensor.graph.op.Op`
 with a Python implementation and will only cover the additional knowledge
-required to also produce :class:`Op`\s with C implementations.
+required to also produce :class:`~pytensor.graph.op.Op`\s with C implementations.
 
-Providing an PyTensor :class:`Op` with a C implementation requires to interact with
+Providing an PyTensor :class:`~pytensor.graph.op.Op` with a C implementation requires to interact with
 Python's C-API and Numpy's C-API. Thus, the first step of this tutorial is to
 introduce both and highlight their features which are most relevant to the
-task of implementing a C :class:`Op`. This tutorial then introduces the most important
-methods that the :class:`Op` needs to implement in order to provide a usable C
+task of implementing a C :class:`~pytensor.graph.op.Op`. This tutorial then introduces the most important
+methods that the :class:`~pytensor.graph.op.Op` needs to implement in order to provide a usable C
 implementation. Finally, it shows how to combine these elements to write a
-simple C :class:`Op` for performing the simple task of multiplying every element in a
+simple C :class:`~pytensor.graph.op.Op` for performing the simple task of multiplying every element in a
 vector by a scalar.
 
 Python C-API
@@ -48,7 +48,7 @@ be safely deleted.
 of macros to help manage those reference counts. The definition of these
 macros can be found here : `Python C-API Reference Counting
 <https://docs.python.org/2/c-api/refcounting.html>`_. Listed below are the
-two macros most often used in PyTensor C :class:`Op`\s.
+two macros most often used in PyTensor C :class:`~pytensor.graph.op.Op`\s.
 
 
 .. method:: void Py_XINCREF(PyObject *o)
@@ -83,11 +83,11 @@ NumPy C-API
 
 The NumPy library provides a C-API to allow users to create, access and
 manipulate NumPy arrays from within their own C routines. NumPy's :class:`ndarray`\s
-are used extensively inside PyTensor and so extending PyTensor with a C :class:`Op` will
+are used extensively inside PyTensor and so extending PyTensor with a C :class:`~pytensor.graph.op.Op` will
 require interaction with the NumPy C-API.
 
 This sections covers the API's elements that are often required to write code
-for an PyTensor C :class:`Op`. The full documentation for the API can be found here :
+for an PyTensor C :class:`~pytensor.graph.op.Op`. The full documentation for the API can be found here :
 `NumPy C-API <http://docs.scipy.org/doc/numpy/reference/c-api.html>`_.
 
 
@@ -96,7 +96,7 @@ NumPy data types
 
 To allow portability between platforms, the NumPy C-API defines its own data
 types which should be used whenever you are manipulating a NumPy array's
-internal data. The data types most commonly used to implement C :class:`Op`\s are the
+internal data. The data types most commonly used to implement C :class:`~pytensor.graph.op.Op`\s are the
 following : ``npy_int{8,16,32,64}``, ``npy_uint{8,16,32,64}`` and
 ``npy_float{32,64}``.
 
@@ -249,55 +249,55 @@ The following functions allow the creation and copy of NumPy arrays :
 
 .. method:: PyArrayObject* PyArray_GETCONTIGUOUS(PyObject* op)
 
-    Returns a C-contiguous and well-behaved copy of the array :class:`Op`. If :class:`Op` is
+    Returns a C-contiguous and well-behaved copy of the array :class:`~pytensor.graph.op.Op`. If :class:`~pytensor.graph.op.Op` is
     already C-contiguous and well-behaved, this function simply returns a
-    new reference to :class:`Op`.
+    new reference to :class:`~pytensor.graph.op.Op`.
 
 
 
-Methods the C :Class:`Op` needs to define
-=========================================
+Methods the C :class:`~pytensor.graph.op.Op` needs to define
+============================================================
 
-There is a key difference between an :class:`Op` defining a Python implementation for
+There is a key difference between an :class:`~pytensor.graph.op.Op` defining a Python implementation for
 its computation and defining a C implementation. In the case of a Python
-implementation, the :class:`Op` defines a function ``perform()`` which executes the
-required Python code to realize the :class:`Op`. In the case of a C implementation,
-however, the :class:`Op` does **not** define a function that will execute the C code; it
+implementation, the :class:`~pytensor.graph.op.Op` defines a function ``perform()`` which executes the
+required Python code to realize the :class:`~pytensor.graph.op.Op`. In the case of a C implementation,
+however, the :class:`~pytensor.graph.op.Op` does **not** define a function that will execute the C code; it
 instead defines functions that will **return** the C code to the caller.
 
 This is because calling C code from Python code comes with a significant
-overhead. If every :class:`Op` was responsible for executing its own C code, every
+overhead. If every :class:`~pytensor.graph.op.Op` was responsible for executing its own C code, every
 time an PyTensor function was called, this overhead would occur as many times
-as the number of :class:`Op`\s with C implementations in the function's computational
+as the number of :class:`~pytensor.graph.op.Op`\s with C implementations in the function's computational
 graph.
 
-To maximize performance, PyTensor instead requires the C :class:`Op`\s to simply return
+To maximize performance, PyTensor instead requires the C :class:`~pytensor.graph.op.Op`\s to simply return
 the code needed for their execution and takes upon itself the task of
-organizing, linking and compiling the code from the various :class:`Op`\s. Through this,
+organizing, linking and compiling the code from the various :class:`~pytensor.graph.op.Op`\s. Through this,
 PyTensor is able to minimize the number of times C code is called from Python
 code.
 
 The following is a very simple example to illustrate how it's possible to
 obtain performance gains with this process. Suppose you need to execute,
-from Python code, 10 different :class:`Op`\s, each one having a C implementation. If
-each :class:`Op` was responsible for executing its own C code, the overhead of
+from Python code, 10 different :class:`~pytensor.graph.op.Op`\s, each one having a C implementation. If
+each :class:`~pytensor.graph.op.Op` was responsible for executing its own C code, the overhead of
 calling C code from Python code would occur 10 times. Consider now the case
-where the :class:`Op`\s instead return the C code for their execution. You could get
-the C code from each :class:`Op` and then define your own C module that would call
-the C code from each :class:`Op` in succession. In this case, the overhead would only
+where the :class:`~pytensor.graph.op.Op`\s instead return the C code for their execution. You could get
+the C code from each :class:`~pytensor.graph.op.Op` and then define your own C module that would call
+the C code from each :class:`~pytensor.graph.op.Op` in succession. In this case, the overhead would only
 occur once; when calling your custom module itself.
 
 Moreover, the fact that PyTensor itself takes care of compiling the C code,
-instead of the individual :class:`Op`\s, allows PyTensor to easily cache the compiled C
+instead of the individual :class:`~pytensor.graph.op.Op`\s, allows PyTensor to easily cache the compiled C
 code. This allows for faster compilation times.
 
 The following are some of the various methods of the class :class:`COp` that are
 related to the C implementation:
 
 * The methods :meth:`CLinkerObject.c_libraries` and :meth:`CLinkerObject.c_lib_dirs` to allow
-  your :class:`Op` to use external libraries.
+  your :class:`~pytensor.graph.op.Op` to use external libraries.
 
-* The method :meth:`CLinkerOp.c_code_cleanup` to specify how the :class:`Op` should
+* The method :meth:`CLinkerOp.c_code_cleanup` to specify how the :class:`~pytensor.graph.op.Op` should
   clean up what it has allocated during its execution.
 
 * The methods :meth:`COp.c_init_code` and :meth:`CLinkerOp.c_init_code_apply`
@@ -306,10 +306,10 @@ related to the C implementation:
 
 * The methods :meth:`CLinkerObject.c_compile_args` and
   :meth:`CLinkerObject.c_no_compile_args` to specify requirements regarding how
-  the :class:`Op`'s C code should be compiled.
+  the :class:`~pytensor.graph.op.Op`'s C code should be compiled.
 
 This section describes the methods :meth:`CLinkerOp.c_code`,
-:meth:`CLinkerObject.c_support_code`, :meth:`Op.c_support_code_apply` and
+:meth:`CLinkerObject.c_support_code`, :meth:`Op.c_support_code_apply <pytensor.graph.op.Op.c_support_code_apply>` and
 :meth:`CLinkerObject.c_code_cache_version` because they are the ones that are most
 commonly used.
 
@@ -393,7 +393,7 @@ commonly used.
 .. method:: c_code_cache_version()
 
     Returns a tuple of integers representing the version of the C code in this
-    :class:`Op`. Ex : (1, 4, 0) for version 1.4.0
+    :class:`~pytensor.graph.op.Op`. Ex : (1, 4, 0) for version 1.4.0
 
     This tuple is used by PyTensor to cache the compiled C code for this `Op`. As
     such, the return value **MUST BE CHANGED** every time the C code is altered
@@ -446,19 +446,19 @@ Simple :class:`COp` example
 ===========================
 
 In this section, we put together the concepts that were covered in this
-tutorial to generate an :class:`Op` which multiplies every element in a vector
+tutorial to generate an :class:`~pytensor.graph.op.Op` which multiplies every element in a vector
 by a scalar and returns the resulting vector. This is intended to be a simple
 example so the methods ``c_support_code`` and ``c_support_code_apply`` are
 not used because they are not required.
 
 In the C code below notice how the reference count on the output variable is
-managed. Also take note of how the new variables required for the :class:`Op`'s
+managed. Also take note of how the new variables required for the :class:`~pytensor.graph.op.Op`'s
 computation are declared in a new scope to avoid cross-initialization errors.
 
 Also, in the C code, it is very important to properly validate the inputs
 and outputs storage. PyTensor guarantees that the inputs exist and have the
 right number of dimensions but it does not guarantee their exact shape. For
-instance, if an :class:`Op` computes the sum of two vectors, it needs to validate that
+instance, if an :class:`~pytensor.graph.op.Op` computes the sum of two vectors, it needs to validate that
 its two inputs have the same shape. In our case, we do not need to validate
 the exact shapes of the inputs because we don't have a need that they match
 in any way.
@@ -564,37 +564,37 @@ The ``c_code`` method accepts variable names as arguments (``name``, ``inp``,
 output. In case of error, the ``%(fail)s`` statement cleans up and returns
 properly.
 
-More complex C :Class:`Op` example
-==================================
+More complex C :class:`~pytensor.graph.op.Op` example
+=====================================================
 
 This section introduces a new example, slightly more complex than the previous
-one, with an :class:`Op` to perform an element-wise multiplication between the elements
+one, with an :class:`~pytensor.graph.op.Op` to perform an element-wise multiplication between the elements
 of two vectors. This new example differs from the previous one in its use
 of the methods ``c_support_code`` and ``c_support_code_apply`` (it does
 not `need` to use them but it does so to explain their use) and its capacity
 to support inputs of different dtypes.
 
 Recall the method ``c_support_code`` is meant to produce code that will
-be used for every apply of the :class:`Op`. This means that the C code in this
-method must be valid in every setting your :class:`Op` supports. If the :class:`Op` is meant
+be used for every apply of the :class:`~pytensor.graph.op.Op`. This means that the C code in this
+method must be valid in every setting your :class:`~pytensor.graph.op.Op` supports. If the :class:`~pytensor.graph.op.Op` is meant
 to supports inputs of various dtypes, the C code in this method should be
-generic enough to work with every supported dtype. If the :class:`Op` operates on
+generic enough to work with every supported dtype. If the :class:`~pytensor.graph.op.Op` operates on
 inputs that can be vectors or matrices, the C code in this method should
 be able to accommodate both kinds of inputs.
 
 In our example, the method ``c_support_code`` is used to declare a C
 function to validate that two vectors have the same shape. Because our
-:class:`Op` only supports vectors as inputs, this function is allowed to rely
-on its inputs being vectors. However, our :class:`Op` should support multiple
+:class:`~pytensor.graph.op.Op` only supports vectors as inputs, this function is allowed to rely
+on its inputs being vectors. However, our :class:`~pytensor.graph.op.Op` should support multiple
 dtypes so this function cannot rely on a specific dtype in its inputs.
 
 The method ``c_support_code_apply``, on the other hand, is allowed
-to depend on the inputs to the :class:`Op` because it is apply-specific. Therefore, we
+to depend on the inputs to the :class:`~pytensor.graph.op.Op` because it is apply-specific. Therefore, we
 use it to define a function to perform the multiplication between two vectors.
 Variables or functions defined in the method ``c_support_code_apply`` will
-be included at the global scale for every apply of the :Class:`Op`. Because of this,
-the names of those variables and functions should include the name of the :class:`Op`,
-like in the example. Otherwise, using the :class:`Op` twice in the same graph will give
+be included at the global scale for every apply of the :class:`~pytensor.graph.op.Op`. Because of this,
+the names of those variables and functions should include the name of the :class:`~pytensor.graph.op.Op`,
+like in the example. Otherwise, using the :class:`~pytensor.graph.op.Op` twice in the same graph will give
 rise to conflicts as some elements will be declared more than once.
 
 The last interesting difference occurs in the ``c_code()`` method. Because the

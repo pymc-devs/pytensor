@@ -371,7 +371,7 @@ class CLinkerOp(CLinkerObject):
         return ""
 
     def get_params(self, node: Apply) -> "Params":
-        """Try to get parameters for the `Op` when :attr:`Op.params_type` is set to a `ParamsType`."""
+        """Try to get parameters for the `Op` when :attr:`Op.params_type <pytensor.graph.op.Op.params_type>` is set to a `ParamsType`."""
         if self.params_type is not None:
             wrapper = self.params_type
             if not all(hasattr(self, field) for field in wrapper.fields):
