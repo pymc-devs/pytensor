@@ -451,7 +451,7 @@ class SparseConstantSignature(tuple):
             and left.data.dtype == right.data.dtype
             and np.array_equal(left.indices, right.indices)
             and np.array_equal(left.indptr, right.indptr)
-            and np.array_equal(left.data, right.data)
+            and np.array_equal(left.data, right.data, equal_nan=True)
         )
 
     def __ne__(self, other):
