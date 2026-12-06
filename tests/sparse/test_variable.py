@@ -11,6 +11,14 @@ from pytensor.sparse.type import SparseTensorType
 from pytensor.tensor.type import DenseTensorType
 
 
+def test_sparse_constant_nan_equality():
+    data = csr_matrix([[np.nan]])
+    constant = sparse.as_sparse_variable(data)
+    copied = sparse.as_sparse_variable(data.copy())
+    assert constant.equals(copied)
+    assert hash(constant.signature()) == hash(copied.signature())
+
+
 class TestSparseVariable:
     @pytest.mark.parametrize(
         "method",
