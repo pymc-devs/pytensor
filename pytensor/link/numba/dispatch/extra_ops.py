@@ -66,7 +66,8 @@ def numba_funcify_CumOp(op: CumOp, node: Apply, **kwargs):
 
                 res[0] = x_axis_first[0]
                 for m in range(1, x.shape[axis]):
-                    res[m] = res[m - 1] + x_axis_first[m]
+                    # Passing res[m] as the output avoids allocating a temporary array at every step
+                    np.add(res[m - 1], x_axis_first[m], res[m])
 
                 return res.transpose(reaxis_first_inv)
 
@@ -90,11 +91,12 @@ def numba_funcify_CumOp(op: CumOp, node: Apply, **kwargs):
 
                 res[0] = x_axis_first[0]
                 for m in range(1, x.shape[axis]):
-                    res[m] = res[m - 1] * x_axis_first[m]
+                    np.multiply(res[m - 1], x_axis_first[m], res[m])
 
                 return res.transpose(reaxis_first_inv)
 
-    return cumop
+    cache_version = 1
+    return cumop, cache_version
 
 
 @register_funcify_default_op_cache_key(FillDiagonal)
