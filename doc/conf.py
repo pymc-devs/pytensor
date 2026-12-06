@@ -32,6 +32,7 @@ numpydoc_show_class_members = False
 autosummary_generate = True
 autodoc_typehints = "none"
 remove_from_toctrees = ["**/classmethods/*"]
+autosectionlabel_prefix_document = True
 
 
 intersphinx_mapping = {
@@ -88,7 +89,14 @@ today_fmt = "%B %d, %Y"
 
 # List of directories, relative to source directories, that shouldn't be
 # searched for source files.
-exclude_patterns = ["README.md", "images/*", "page_footer.md", "**/*.myst.md"]
+exclude_patterns = [
+    "README.md",
+    "images/*",
+    "gallery/page_footer.md",
+    "**/*.myst.md",
+    "_drafts",
+    "library/d3viz/index.ipynb",
+]
 
 # The reST default role (used for this markup: `text`) to use for all
 # documents.

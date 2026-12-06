@@ -85,7 +85,7 @@ instruction. Behind the scene, *f* was being compiled into C code.
 
 In PyTensor, all symbols must be typed. In particular, ``pt.dscalar``
 is the type we assign to "0-dimensional arrays (`scalar`) of doubles
-(`d`)". It is an PyTensor :ref:`type`.
+(`d`)". It is an PyTensor :ref:`type <graphstructures_type>`.
 
 ``dscalar`` is not a class. Therefore, neither *x* nor *y*
 are actually instances of ``dscalar``. They are instances of

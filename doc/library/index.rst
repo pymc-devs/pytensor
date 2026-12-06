@@ -20,7 +20,7 @@ Modules
    config
    d3viz/index
    graph/index
-   gradient
+   misc/pkl_utils
    printing
    scan
    sparse/index
@@ -46,21 +46,13 @@ Graph
 
    Alias for :func:`pytensor.compile.maker.function`
 
-.. autofunction:: pytensor.clone_replace(...)
-
-   Alias for :func:`pytensor.graph.basic.clone_replace`
-
 Control flow
 ============
 
 .. autofunction:: pytensor.scan(...)
+   :noindex:
 
    Alias for :func:`pytensor.scan.basic.scan`
-
-Convert to Variable
-====================
-
-.. autofunction:: pytensor.as_symbolic(...)
 
 Wrap JAX functions
 ==================

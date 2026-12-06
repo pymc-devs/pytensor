@@ -1,3 +1,5 @@
+.. _creating_a_numba_jax_op:
+
 Adding JAX, Numba and Pytorch support for `Op`\s
 ================================================
 
