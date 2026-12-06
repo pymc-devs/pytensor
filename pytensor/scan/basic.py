@@ -189,16 +189,17 @@ def scan(
         and previous values of the outputs, as well as all other arguments
         given to scan as `non_sequences`. The order in which scan passes
         these variables to `fn`  is the following :
-            * all time slices of the first sequence
-            * all time slices of the second sequence
-            * ...
-            * all time slices of the last sequence
-            * all past slices of the first output
-            * all past slices of the second output
-            * ...
-            * all past slices of the last output
-            * all other arguments (the list given as `non_sequences` to
-            `scan`)
+
+        * all time slices of the first sequence
+        * all time slices of the second sequence
+        * ...
+        * all time slices of the last sequence
+        * all past slices of the first output
+        * all past slices of the second output
+        * ...
+        * all past slices of the last output
+        * all other arguments (the list given as `non_sequences` to
+          `scan`)
 
         The order of the sequences is the same as the one in the list
         `sequences` given to `scan`. The order of the outputs is the same
@@ -247,13 +248,14 @@ def scan(
         .. code-block:: python
 
             import pytensor.tensor as pt
+            from pytensor.scan import scan
 
+            X = pt.matrix()
             W = pt.matrix()
             W_2 = W**2
-
-
-            def f(x):
-                return pt.dot(x, W_2)
+            outputs = scan(
+                lambda x: pt.dot(x, W_2), sequences=[X], return_updates=False
+            )
 
         The function `fn` is expected to return two things. One is a list of
         outputs ordered in the same order as `outputs_info`, with the
@@ -283,7 +285,7 @@ def scan(
     sequences : list of Variable or dict or None, optional
         The sequences `scan` has to iterate over. If wrapped in
         a ``dict``, then a set of optional information can be
-        provided about the sequence. The ``dict``should have the
+        provided about the sequence. The ``dict`` should have the
         following keys:
 
         * ``input`` (*mandatory*) -- `Variable` representing the
