@@ -241,8 +241,8 @@ List of Implemented Operations
            - There is a rewrite that transforms a
              :func:`dot <pytensor.sparse.basic.dot>` to :class:`Usmm` when possible.
 
-        - This :class:`Op` is the equivalent of gemm for sparse dot.
-        - There is no grad implemented for this :class:`Op`.
+        - This :class:`~pytensor.graph.op.Op` is the equivalent of gemm for sparse dot.
+        - There is no grad implemented for this :class:`~pytensor.graph.op.Op`.
         - One of the inputs must be sparse, the other sparse or dense.
         - Returns a dense from perform.
 

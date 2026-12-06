@@ -204,7 +204,7 @@ def _pushforward_direct(
     disconnected_outputs: Literal["ignore", "warn", "raise"] = "raise",
     return_disconnected: Literal["none", "zero", "disconnected"] = "zero",
 ) -> Sequence[Variable | None]:
-    """Compute the push-forward by directly calling :meth:`Op.pushforward` on each node.
+    """Compute the push-forward by directly calling :meth:`Op.pushforward <pytensor.graph.op.Op.pushforward>` on each node.
 
     Parameters
     ----------
@@ -356,7 +356,7 @@ def pushforward(
     However, PyTensor may sometimes fail to prune dead branches or fuse common expressions within composite operators,
     such as Scan and OpFromGraph, that would be more easily avoidable in a direct implementation.
 
-    When this is a concern, it is possible to force ``pushforward`` to use the specialized :meth:`Op.pushforward`
+    When this is a concern, it is possible to force ``pushforward`` to use the specialized :meth:`Op.pushforward <pytensor.graph.op.Op.pushforward>`
     methods by passing ``use_op_pushforward=True``. Note that this will fail if the graph contains Ops
     that don't implement this method.
 
@@ -386,7 +386,7 @@ def pushforward(
         - ``'disconnected'`` : returns variables of type `DisconnectedType`
     use_op_pushforward : bool, default=False
         If ``False``, we obtain the push-forward via double application of pullback.
-        If ``True``, the :meth:`Op.pushforward` implementation is used directly.
+        If ``True``, the :meth:`Op.pushforward <pytensor.graph.op.Op.pushforward>` implementation is used directly.
         The number of graphs that support this form is more restricted, and the generated
         graphs may be less optimized.
 

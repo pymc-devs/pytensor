@@ -8,7 +8,7 @@ Currently, information regarding shape is used in the following ways by PyTensor
 
 - To remove computations in the graph when we only want to know the
   shape, but not the actual value of a variable. This is done with the
-  :meth:`Op.infer_shape` method.
+  :meth:`Op.infer_shape <pytensor.graph.op.Op.infer_shape>` method.
 
 - To generate faster compiled code (e.g. for a 2D convolution).
 
@@ -31,7 +31,7 @@ power computations; PyTensor has removed them to compute the shape of the output
 directly.
 
 PyTensor propagates information about shapes within a graph using specialized
-:class:`Op`\s and static :class:`Type` information (see :ref:`pytensor_type`).
+:class:`~pytensor.graph.op.Op`\s and static :class:`Type` information (see :ref:`pytensor_type`).
 
 
 Specifying Exact Shape
@@ -44,14 +44,14 @@ You can create variables with static shape information as follows:
     pytensor.tensor.tensor("float64", shape=(4, 3, 2))
 
 
-You can also pass shape information directly to some :class:`Op`\s, like ``RandomVariables``
+You can also pass shape information directly to some :class:`~pytensor.graph.op.Op`\s, like ``RandomVariables``
 
 .. code-block:: python
 
     pytensor.tensor.random.normal(size=(7, 3, 5, 5))
 
 
-- You can use the :class:`SpecifyShape`\ :class:`Op` to add shape information anywhere in the
+- You can use the :class:`SpecifyShape`\ :class:`~pytensor.graph.op.Op` to add shape information anywhere in the
   graph. This allows to perform some optimizations. In the following example,
   this makes it possible to precompute the PyTensor function to a constant.
 

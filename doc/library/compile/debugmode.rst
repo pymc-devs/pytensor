@@ -67,19 +67,19 @@ Reference
 
     This mode catches several kinds of internal error:
 
-    - inconsistent outputs when calling the same :class:`Op` twice with the same
+    - inconsistent outputs when calling the same :class:`~pytensor.graph.op.Op` twice with the same
       inputs, for instance if :meth:`COp.c_code` and perform implementations, are
       inconsistent, or in case of incorrect handling of output memory
       (see `BadThunkOutput`)
 
     - a variable replacing another when their runtime values don't match.  This is a symptom of
-      an incorrect rewrite step, or faulty :class:`Op` implementation (raises `BadOptimization`)
+      an incorrect rewrite step, or faulty :class:`~pytensor.graph.op.Op` implementation (raises `BadOptimization`)
 
     - stochastic rewrite ordering (raises `StochasticOrder`)
 
-    - incomplete :attr:`Op.destroy_map` specification (raises `BadDestroyMap`)
+    - incomplete :attr:`Op.destroy_map <pytensor.graph.op.Op.destroy_map>` specification (raises `BadDestroyMap`)
 
-    - an :class:`Op` that returns an illegal value not matching the output :class:`Variable`\ :class:`Type` (raises
+    - an :class:`~pytensor.graph.op.Op` that returns an illegal value not matching the output :class:`~pytensor.graph.basic.Variable`\ :class:`Type` (raises
       :class:`InvalidValueError`)
 
     Each of these exceptions inherits from the more generic `DebugModeError`.
@@ -156,10 +156,10 @@ There following are `DebugMode` exceptions you might encounter:
 
     This exception means that different calls to the same `Op` with the same
     inputs did not compute the same thing like they were supposed to.
-    For instance, it can happen if the Python (i.e. :meth:`Op.perform`) and C (i.e. :meth:`COp.c_code`)
+    For instance, it can happen if the Python (i.e. :meth:`Op.perform <pytensor.graph.op.Op.perform>`) and C (i.e. :meth:`COp.c_code`)
     implementations of the `Op` are inconsistent.  The problem might be a bug in
-    either :meth:`Op.perform` or :meth:`COp.c_code` (or both).  It can also happen if
-    :meth:`Op.perform` or :meth:`COp.c_code` does not handle correctly output memory that
+    either :meth:`Op.perform <pytensor.graph.op.Op.perform>` or :meth:`COp.c_code` (or both).  It can also happen if
+    :meth:`Op.perform <pytensor.graph.op.Op.perform>` or :meth:`COp.c_code` does not handle correctly output memory that
     has been preallocated (for instance, if it did not clear the memory before
     accumulating into it, or if it assumed the memory layout was C-contiguous
     even if it is not).
@@ -182,21 +182,21 @@ There following are `DebugMode` exceptions you might encounter:
 
 .. class:: BadDestroyMap(DebugModeError)
 
-    This happens when an :meth:`Op.perform` or :meth:`COp.c_code` modifies an
-    input that it wasn't supposed to.  If either the :meth:`Op.perform` or
-    :meth:`COp.c_code` implementation of an :class:`Op` might modify any input, it has
-    to advertise that fact via the :attr:`Op.destroy_map` attribute.
+    This happens when an :meth:`Op.perform <pytensor.graph.op.Op.perform>` or :meth:`COp.c_code` modifies an
+    input that it wasn't supposed to.  If either the :meth:`Op.perform <pytensor.graph.op.Op.perform>` or
+    :meth:`COp.c_code` implementation of an :class:`~pytensor.graph.op.Op` might modify any input, it has
+    to advertise that fact via the :attr:`Op.destroy_map <pytensor.graph.op.Op.destroy_map>` attribute.
 
-    For detailed documentation on the :attr:`Op.destroy_map` attribute, see :ref:`inplace`.
+    For detailed documentation on the :attr:`Op.destroy_map <pytensor.graph.op.Op.destroy_map>` attribute, see :ref:`inplace`.
 
 
 .. class:: BadViewMap(DebugModeError)
 
-    This happens when an :meth:`Op.perform` or :meth:`COp.c_code` creates an
+    This happens when an :meth:`Op.perform <pytensor.graph.op.Op.perform>` or :meth:`COp.c_code` creates an
     alias or alias-like dependency between an input and an output, and it didn't
-    warn the rewrite system via the :attr:`Op.view_map` attribute.
+    warn the rewrite system via the :attr:`Op.view_map <pytensor.graph.op.Op.view_map>` attribute.
 
-    For detailed documentation on the :attr:`Op.view_map` attribute, see :ref:`views`.
+    For detailed documentation on the :attr:`Op.view_map <pytensor.graph.op.Op.view_map>` attribute, see :ref:`views`.
 
 
 .. class:: StochasticOrder(DebugModeError)
@@ -210,12 +210,12 @@ There following are `DebugMode` exceptions you might encounter:
 
 .. class:: InvalidValueError(DebugModeError)
 
-    This happens when some :meth:`Op.perform` or :meth:`COp.c_code` implementation computes
+    This happens when some :meth:`Op.perform <pytensor.graph.op.Op.perform>` or :meth:`COp.c_code` implementation computes
     an output that is invalid with respect to the type of the corresponding output
     variable.  Like if it returned a complex-valued ndarray for a ``dscalar``
     :class:`Type`.
 
     This can also be triggered when floating-point values such as NaN and Inf are
-    introduced into the computations.  It indicates which :class:`Op` created the first
+    introduced into the computations.  It indicates which :class:`~pytensor.graph.op.Op` created the first
     NaN.  These floating-point values can be allowed by passing the
     ``check_isfinite=False`` argument to `DebugMode`.

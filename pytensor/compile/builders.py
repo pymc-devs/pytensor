@@ -248,40 +248,40 @@ class OpFromGraph(HasInnerFunction, Op):
             If True, the Op's inner graph is inlined during compilation. If False (default), a
             pre-compiled function is used instead.
         pullback
-            Overrides the :meth:`Op.pullback` (vector-Jacobian product) method.
+            Overrides the :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` (vector-Jacobian product) method.
 
-            ``None``: Do not override, use the default :meth:`Op.pullback` result
+            ``None``: Do not override, use the default :meth:`Op.pullback <pytensor.graph.op.Op.pullback>` result
 
             `OpFromGraph`: Override with another `OpFromGraph`, should
             accept inputs as the same order and types of ``inputs``,
             ``outputs`` and ``cotangents`` arguments as one would specify in
-            :meth:`Op.pullback`.
+            :meth:`Op.pullback <pytensor.graph.op.Op.pullback>`.
 
             `callable`: Should take three args: ``inputs``, ``outputs`` and ``cotangents``.
-            Each argument is expected to be a list of :class:`Variable`.
-            Must return list of :class:`Variable`.
+            Each argument is expected to be a list of :class:`~pytensor.graph.basic.Variable`.
+            Must return list of :class:`~pytensor.graph.basic.Variable`.
 
             ``list``: Each `OpFromGraph`/callable must return a single
-            :class:`Variable`. Each list element corresponds to gradient of
+            :class:`~pytensor.graph.basic.Variable`. Each list element corresponds to gradient of
             a specific input, length of list must be equal to number of inputs.
 
         pushforward
-            Overrides the :meth:`Op.pushforward` (Jacobian-vector product) method.
+            Overrides the :meth:`Op.pushforward <pytensor.graph.op.Op.pushforward>` (Jacobian-vector product) method.
 
-            ``None``: Do not override, use the default :meth:`Op.pushforward` result
+            ``None``: Do not override, use the default :meth:`Op.pushforward <pytensor.graph.op.Op.pushforward>` result
 
             `OpFromGraph`: Override with another `OpFromGraph`, should
             accept inputs as the same order and types of ``inputs`` and ``tangents``
-            arguments as one would specify in :meth:`Op.pushforward`.
+            arguments as one would specify in :meth:`Op.pushforward <pytensor.graph.op.Op.pushforward>`.
 
             `callable`: Should take two args: ``inputs`` and ``tangents``.
-            Each argument is expected to be a list of :class:`Variable`.  Must
-            return list of :class:`Variable`.
+            Each argument is expected to be a list of :class:`~pytensor.graph.basic.Variable`.  Must
+            return list of :class:`~pytensor.graph.basic.Variable`.
 
             ``list``:
             Each :class:`OpFromGraph`/callable must return a single
             :class:`Variable <pytensor.graph.basic.Variable>`. Each list element
-            corresponds to a specific output of :meth:`Op.pushforward`, length of list
+            corresponds to a specific output of :meth:`Op.pushforward <pytensor.graph.op.Op.pushforward>`, length of list
             must be equal to number of outputs.
 
             .. warning::

@@ -176,7 +176,7 @@ Reference
 
     .. method:: __call__(x)
 
-        :type x: a :class:`Variable`
+        :type x: a :class:`~pytensor.graph.basic.Variable`
         :param x: any symbolic variable
         :returns: symbolic identity(x)
 
