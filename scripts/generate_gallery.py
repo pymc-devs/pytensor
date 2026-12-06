@@ -144,7 +144,8 @@ def main(app):
     working_dir = Path.cwd()
     os.chdir(app.builder.srcdir)
 
-    file = [HEAD]
+    file = []
+    toctree_entries = []
 
     for folder, title in folder_title_map.items():
         file.append(
@@ -175,6 +176,7 @@ def main(app):
                 filename=nb_path, root_dir=Path(".."), folder=folder
             )
             nbg.gen_previews()
+            toctree_entries.append(f"   {Path(folder) / nbg.stripped_name}\n")
 
             file.append(
                 ITEM_TEMPLATE.format(
@@ -185,8 +187,9 @@ def main(app):
                 )
             )
 
+    head = HEAD + "".join(toctree_entries)
     with Path("gallery", "gallery.rst").open("w", encoding="utf-8") as f:
-        f.write("\n".join(file))
+        f.write("\n".join([head, *file]))
 
     os.chdir(working_dir)
 
