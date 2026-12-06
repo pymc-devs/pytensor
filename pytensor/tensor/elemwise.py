@@ -336,9 +336,9 @@ class DimShuffle(COp):
             return [disconnected_type()]
         return self(*tangents, return_list=True)
 
-    def pullback(self, inp, outputs, grads):
-        (x,) = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (x,) = inputs
+        (gz,) = cotangents
         grad_order = ["x"] * x.type.ndim
         for i, v in enumerate(self.new_order):
             if v != "x":
@@ -615,11 +615,11 @@ class Elemwise(OpenMPOp):
 
         return [[True for output in node.outputs] for ipt in node.inputs]
 
-    def pullback(self, inputs, outs, ograds):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.tensor.math import sum as pt_sum
 
         # Compute grad with respect to broadcasted input
-        rval = self._bgrad(inputs, outs, ograds)
+        rval = self._bgrad(inputs, outputs, cotangents)
 
         # sum out the broadcasted dimensions
         for i, ipt in enumerate(inputs):
@@ -632,7 +632,7 @@ class Elemwise(OpenMPOp):
             to_sum = [
                 j
                 for j, in_s in enumerate(ipt.type.shape)
-                if in_s == 1 and outs[0].type.shape[j] != 1
+                if in_s == 1 and outputs[0].type.shape[j] != 1
             ]
 
             if to_sum:

@@ -226,9 +226,9 @@ class BatchedDot(COp):
     def c_code_cache_version(self):
         return (6, blas_header_version())
 
-    def pullback(self, inp, outputs, grads):
-        x, y = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        x, y = inputs
+        (gz,) = cotangents
 
         xgrad = _batched_dot(gz, y.dimshuffle(0, 2, 1))
         ygrad = _batched_dot(x.dimshuffle(0, 2, 1), gz)

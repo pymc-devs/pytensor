@@ -104,7 +104,7 @@ class LU(Op):
         self,
         inputs: Sequence[ptb.Variable],
         outputs: Sequence[ptb.Variable],
-        output_grads: Sequence[ptb.Variable],
+        cotangents: Sequence[ptb.Variable],
     ) -> list[ptb.Variable]:
         r"""
         Derivation is due to Differentiation of Matrix Functionals Using Triangular Factorization
@@ -117,7 +117,7 @@ class LU(Op):
 
         if self.permute_l:
             # P has no gradient contribution (by assumption...), so PL_bar is the same as L_bar
-            L_bar, U_bar = output_grads
+            L_bar, U_bar = cotangents
 
             # TODO: Rewrite into permute_l = False for graphs where we need to compute the gradient
             # We need L, not PL. It's not possible to recover it from PL, though. So we need to do a new forward pass
@@ -129,7 +129,7 @@ class LU(Op):
             # In both other cases, there are 3 outputs. The first output will either be the permutation index itself,
             # or indices that can be used to reconstruct the permutation matrix.
             P_or_indices, L, U = outputs
-            _, L_bar, U_bar = output_grads
+            _, L_bar, U_bar = cotangents
 
         L_bar = (
             L_bar if not isinstance(L_bar.type, DisconnectedType) else pt.zeros_like(A)
@@ -287,11 +287,11 @@ class LUFactor(Op):
         output_storage[0][0] = LU
         output_storage[1][0] = p
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.tensor.linalg.solvers.triangular import solve_triangular
 
         [A] = inputs
-        LU_bar, _ = output_gradients
+        LU_bar, _ = cotangents
         LU, p_indices = outputs
 
         eye = ptb.identity_like(A)

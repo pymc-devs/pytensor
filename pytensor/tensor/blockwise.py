@@ -433,7 +433,7 @@ class Blockwise(COp):
 
         return [[True for _ in node.outputs] for _ in node.inputs]
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         batch_ndim = self.batch_ndim(outputs[0].owner)
 
         # Obtain core_op gradients
@@ -451,9 +451,7 @@ class Blockwise(COp):
             output_grad
             if isinstance(output_grad.type, NullType | DisconnectedType)
             else core_output.type()
-            for output_grad, core_output in zip(
-                output_gradients, core_outputs, strict=True
-            )
+            for output_grad, core_output in zip(cotangents, core_outputs, strict=True)
         ]
 
         core_input_gradients = self.core_op.pullback(
@@ -467,7 +465,7 @@ class Blockwise(COp):
                 replace=dict(
                     zip(
                         core_inputs + core_outputs + core_output_gradients,
-                        inputs + outputs + output_gradients,
+                        inputs + outputs + cotangents,
                         strict=True,
                     )
                 ),

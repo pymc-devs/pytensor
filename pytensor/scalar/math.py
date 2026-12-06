@@ -63,9 +63,9 @@ class Erf(UnaryScalarOp):
     def impl(self, x):
         return special.erf(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -103,9 +103,9 @@ class Erfc(UnaryScalarOp):
     def impl(self, x):
         return special.erfc(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -157,9 +157,9 @@ class Erfcx(UnaryScalarOp):
     def impl(self, x):
         return special.erfcx(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -219,9 +219,9 @@ class Erfinv(UnaryScalarOp):
     def impl(self, x):
         return special.erfinv(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -259,9 +259,9 @@ class Erfcinv(UnaryScalarOp):
     def impl(self, x):
         return special.erfcinv(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -305,10 +305,10 @@ class NdtriExp(UnaryScalarOp):
     def impl(self, x):
         return special.ndtri_exp(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
         (z,) = outputs
-        (gz,) = grads
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if z.type in discrete_types:
@@ -339,9 +339,9 @@ class Owens_t(BinaryScalarOp):
     def impl(self, h, a):
         return special.owens_t(h, a)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (h, a) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [
             gz
             * (-1)
@@ -368,9 +368,9 @@ class Gamma(UnaryScalarOp):
     def impl(self, x):
         return special.gamma(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -407,9 +407,9 @@ class GammaLn(UnaryScalarOp):
     def impl(self, x):
         return special.gammaln(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -451,9 +451,9 @@ class Psi(UnaryScalarOp):
     def impl(self, x):
         return special.psi(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -549,9 +549,9 @@ class TriGamma(UnaryScalarOp):
     def impl(self, x):
         return special.polygamma(1, x)
 
-    def pullback(self, inputs, outputs, outputs_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (g_out,) = outputs_gradients
+        (g_out,) = cotangents
         if x in complex_types:
             raise NotImplementedError("gradient not implemented for complex types")
         return [g_out * polygamma(2, x)]
@@ -650,9 +650,9 @@ class PolyGamma(BinaryScalarOp):
     def impl(self, n, x):
         return special.polygamma(n, x)
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         (n, x) = inputs
-        (g_out,) = output_gradients
+        (g_out,) = cotangents
         if x in complex_types:
             raise NotImplementedError("gradient not implemented for complex types")
         return [
@@ -681,9 +681,9 @@ class GammaInc(BinaryScalarOp):
     def impl(self, k, x):
         return special.gammainc(k, x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (k, x) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [
             gz * gammainc_grad(k, x),
             gz * exp(-x + (k - 1) * log(x) - gammaln(k)),
@@ -732,9 +732,9 @@ class GammaIncC(BinaryScalarOp):
     def impl(self, k, x):
         return special.gammaincc(k, x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (k, x) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [
             gz * gammaincc_grad(k, x),
             gz * -exp(-x + (k - 1) * log(x) - gammaln(k)),
@@ -783,9 +783,9 @@ class GammaIncInv(BinaryScalarOp):
     def impl(self, k, x):
         return special.gammaincinv(k, x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (k, x) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [
             grad_not_implemented(self, 0, k),
             gz * exp(gammaincinv(k, x)) * gamma(k) * (gammaincinv(k, x) ** (1 - k)),
@@ -812,9 +812,9 @@ class GammaIncCInv(BinaryScalarOp):
     def impl(self, k, x):
         return special.gammainccinv(k, x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (k, x) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [
             grad_not_implemented(self, 0, k),
             gz * -exp(gammainccinv(k, x)) * gamma(k) * (gammainccinv(k, x) ** (1 - k)),
@@ -1009,9 +1009,9 @@ class Jv(BinaryScalarOp):
     def impl(self, v, x):
         return special.jv(v, x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         v, x = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [
             grad_not_implemented(self, 0, v),
             gz * (jv(v - 1, x) - jv(v + 1, x)) / 2.0,
@@ -1039,9 +1039,9 @@ class J1(UnaryScalarOp):
     def impl(self, x):
         return special.j1(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [gz * (j0(x) - jv(2, x)) / 2.0]
 
     def c_code(self, node, name, inputs, outputs, sub):
@@ -1070,9 +1070,9 @@ class J0(UnaryScalarOp):
     def impl(self, x):
         return special.j0(x)
 
-    def pullback(self, inp, outputs, grads):
-        (x,) = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (x,) = inputs
+        (gz,) = cotangents
         return [gz * -1 * j1(x)]
 
     def c_code(self, node, name, inputs, outputs, sub):
@@ -1103,9 +1103,9 @@ class I1(UnaryScalarOp):
     def impl(self, x):
         return special.i1(x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [gz * (i0(x) + ive(2, x) * exp(abs(x))) / 2.0]
 
     def c_code(self, *args, **kwargs):
@@ -1129,9 +1129,9 @@ class I0(UnaryScalarOp):
     def impl(self, x):
         return special.i0(x)
 
-    def pullback(self, inp, outputs, grads):
-        (x,) = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (x,) = inputs
+        (gz,) = cotangents
         return [gz * i1(x)]
 
     def c_code(self, *args, **kwargs):
@@ -1155,9 +1155,9 @@ class Ive(BinaryScalarOp):
     def impl(self, v, x):
         return special.ive(v, x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         v, x = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [
             grad_not_implemented(self, 0, v),
             gz
@@ -1184,10 +1184,10 @@ class Kve(BinaryScalarOp):
     def impl(self, v, x):
         return special.kve(v, x)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         v, x = inputs
         [kve_vx] = outputs
-        [g_out] = output_grads
+        [g_out] = cotangents
         # (1 -v/x) * kve(v, x) - kve(v - 1, x)
         kve_vm1x = self(v - 1, x)
         dx = (1 - v / x) * kve_vx - kve_vm1x
@@ -1220,9 +1220,9 @@ class Sigmoid(UnaryScalarOp):
     def impl(self, x):
         return special.expit(x)
 
-    def pullback(self, inp, outputs, grads):
-        (x,) = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (x,) = inputs
+        (gz,) = cotangents
         y = sigmoid(x)
         rval = gz * y * (1.0 - y)
 
@@ -1289,9 +1289,9 @@ class Softplus(UnaryScalarOp):
             x = x.astype("float32" if x_dtype.itemsize <= 2 else "float64")
         return np.maximum(x, 0) + np.log1p(np.exp(-np.abs(x)))
 
-    def pullback(self, inp, outputs, grads):
-        (x,) = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (x,) = inputs
+        (gz,) = cotangents
         return [gz * sigmoid(x)]
 
     def c_code(self, node, name, inputs, outputs, sub):
@@ -1342,9 +1342,9 @@ class Log1mexp(UnaryScalarOp):
         else:
             return np.log(-np.expm1(x))
 
-    def pullback(self, inp, outputs, grads):
-        (x,) = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (x,) = inputs
+        (gz,) = cotangents
         res = true_div(-1.0, expm1(-x))
         # Correct gradient at 0.0 to be -inf
         res = switch(isinf(res), -np.inf, res)
@@ -1381,9 +1381,9 @@ class BetaInc(ScalarOp):
     def impl(self, a, b, x):
         return special.betainc(a, b, x)
 
-    def pullback(self, inp, outputs, grads):
-        a, b, x = inp
-        (gz,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        a, b, x = inputs
+        (gz,) = cotangents
 
         return [
             gz * betainc_grad(a, b, x, True),
@@ -1643,9 +1643,9 @@ class BetaIncInv(ScalarOp):
     def impl(self, a, b, x):
         return special.betaincinv(a, b, x)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         (a, b, x) = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         return [
             grad_not_implemented(self, 0, a),
             grad_not_implemented(self, 0, b),
@@ -1686,9 +1686,9 @@ class Hyp2F1(ScalarOp):
     def impl(self, a, b, c, z):
         return special.hyp2f1(a, b, c, z)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         a, b, c, z = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         grad_a, grad_b, grad_c = hyp2f1_grad(a, b, c, z, wrt=[0, 1, 2])
         return [
             gz * grad_a,

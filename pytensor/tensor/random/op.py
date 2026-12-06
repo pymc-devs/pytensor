@@ -463,7 +463,7 @@ class RandomVariable(RNGConsumerOp):
             dtype=self.dtype,
         )
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         return [
             pytensor.gradient.grad_undefined(
                 self, k, inp, "No gradient defined for random variables"

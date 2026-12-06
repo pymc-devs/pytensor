@@ -1218,12 +1218,12 @@ class ScalarOp(COp):
     def impl(self, *inputs):
         raise MethodNotDefined("impl", type(self), self.__class__.__name__)
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         # Fall back to deprecated L_op/grad if overridden by subclass
         if type(self).L_op is not Op.L_op:
-            return type(self).L_op(self, inputs, outputs, output_gradients)
+            return type(self).L_op(self, inputs, outputs, cotangents)
         if type(self).grad is not Op.grad:
-            return self.grad(inputs, output_gradients)
+            return self.grad(inputs, cotangents)
         raise MethodNotDefined("pullback", type(self), self.__class__.__name__)
 
     def __eq__(self, other):
@@ -1350,7 +1350,7 @@ class LogicalComparison(BinaryScalarOp):
     def resolve_dtypes(self, input_dtypes):
         return resolve_weak_dtypes(input_dtypes), ("bool",)
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         x, y = inputs
         assert outputs[0].type == bool
         return [
@@ -1371,7 +1371,7 @@ class FixedLogicalComparison(UnaryScalarOp):
 
     resolve_dtypes = LogicalComparison.resolve_dtypes
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
         assert outputs[0].type == bool
         return [x.zeros_like(dtype=config.floatX)]
@@ -1570,9 +1570,9 @@ class Switch(ScalarOp):
         (z,) = outputs
         return f"{z} = {cond} ? {ift} : {iff};"
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (cond, ift, iff) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         first_part = switch(cond, gz, 0.0)
         second_part = switch(cond, 0.0, gz)
 
@@ -1608,7 +1608,7 @@ class UnaryBitOp(UnaryScalarOp):
             raise TypeError(f"Integer inputs required for {self}, got {inputs}")
         return inputs, outputs
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         return [inputs[0].zeros_like(dtype=config.floatX)]
 
 
@@ -1624,7 +1624,7 @@ class BinaryBitOp(BinaryScalarOp):
             raise TypeError(f"Integer inputs required for {self}, got {inputs}")
         return inputs, outputs
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         a, b = inputs
         return [
             a.zeros_like(dtype=config.floatX),
@@ -1729,9 +1729,9 @@ class Maximum(BinaryScalarOp):
         # Test for both y>x and x>=y to detect NaN
         return f'{z} = (({y})>({x})? ({y}): (({x})>=({y})? ({x}): nan("")));'
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             # max is currently defined for complex_types,
             # but the gradient for complex is not.
@@ -1774,9 +1774,9 @@ class Minimum(BinaryScalarOp):
             raise NotImplementedError()
         return f'{z} = (({y})<({x})? ({y}): (({x})<=({y})? ({x}): nan("")));'
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             # min is currently defined for complex_types,
             # but the gradient for complex is not.
@@ -1823,8 +1823,8 @@ class Add(ScalarOp):
         else:
             return z + " = " + op.join(inputs) + ";"
 
-    def pullback(self, inputs, outputs, gout):
-        (gz,) = gout
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -1866,8 +1866,8 @@ class Mul(ScalarOp):
         else:
             return z + " = " + op.join(inputs) + ";"
 
-    def pullback(self, inputs, outputs, gout):
-        (gz,) = gout
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         retval = []
 
         # The following 3 lines verify that gz is complex when the
@@ -1929,9 +1929,9 @@ class Sub(BinaryScalarOp):
         (z,) = outputs
         return f"{z} = {x} - {y};"
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -1985,9 +1985,9 @@ class TrueDiv(BinaryScalarOp):
             return f"{z} = ((double){x}) / {y};"
         return f"{z} = {x} / {y};"
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
 
@@ -2108,7 +2108,7 @@ class IntDiv(BinaryScalarOp):
     def c_code_cache_version(self):
         return (6,)
 
-    def pullback(self, inputs, outputs, g_output):
+    def pullback(self, inputs, outputs, cotangents):
         return [inp.zeros_like(dtype=config.floatX) for inp in inputs]
 
 
@@ -2226,9 +2226,9 @@ class Mod(BinaryScalarOp):
             """
         )
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if outputs[0].type in discrete_types:
             # The gradient does not flow in if the output is discrete
             return [
@@ -2258,9 +2258,9 @@ class Pow(BinaryScalarOp):
             raise NotImplementedError("type not supported", type)
         return f"{z} = pow({x}, {y});"
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
 
@@ -2356,9 +2356,9 @@ class Clip(ScalarOp):
         (z,) = outputs
         return f"{z} = {x} < {min} ? {min} : {x} > {max} ? {max} : {x};"
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, mn, mx) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert gz.type not in complex_types
         gx = ((x >= mn) & (x <= mx)) * gz
         gmn = (x < mn) * gz
@@ -2398,9 +2398,9 @@ class Second(BinaryScalarOp):
 
         return [[False], [True]]
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (_x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if y.type in continuous_types:
             # x is disconnected because the elements of x are not used
             return disconnected_type(), gz
@@ -2429,9 +2429,9 @@ class Identity(UnaryScalarOp):
         (z,) = outputs
         return f"{z} = {x};"
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in continuous_types:
             return (gz,)
         else:
@@ -2468,9 +2468,9 @@ class Cast(UnaryScalarOp):
             return f"{z} = ({x}) ? 1 : 0;"
         return f"{z} = ({node.outputs[0].type.dtype_specs()[1]}){x};"
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if self.o_type in continuous_types:
             return [gz]
         else:
@@ -2546,9 +2546,9 @@ class Abs(UnaryScalarOp):
     def impl(self, x):
         return np.abs(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if outputs[0].type in discrete_types:
             if x.type in discrete_types:
                 return [x.zeros_like(dtype=config.floatX)]
@@ -2594,9 +2594,9 @@ class Sign(UnaryScalarOp):
         # casting to output type is handled by filter
         return np.sign(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (_gz,) = gout
+        (_gz,) = cotangents
         rval = x.zeros_like()
 
         if rval.type in discrete_types:
@@ -2674,9 +2674,9 @@ class Ceil(UnaryScalarOp):
     def impl(self, x):
         return np.ceil(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (_gz,) = gout
+        (_gz,) = cotangents
         rval = x.zeros_like()
 
         if rval.type in discrete_types:
@@ -2707,9 +2707,9 @@ class Floor(UnaryScalarOp):
     def impl(self, x):
         return np.floor(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (_gz,) = gout
+        (_gz,) = cotangents
         rval = x.zeros_like()
 
         if rval.type in discrete_types:
@@ -2740,9 +2740,9 @@ class Trunc(UnaryScalarOp):
     def impl(self, x):
         return np.trunc(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (_gz,) = gout
+        (_gz,) = cotangents
         return [x.zeros_like(dtype=config.floatX)]
 
     def c_code(self, node, name, inputs, outputs, sub):
@@ -2773,9 +2773,9 @@ class RoundHalfToEven(UnaryScalarOp):
     def impl(self, x):
         return np.round(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (_gz,) = gout
+        (_gz,) = cotangents
         rval = x.zeros_like()
 
         if rval.type in discrete_types:
@@ -2864,9 +2864,9 @@ class RoundHalfAwayFromZero(UnaryScalarOp):
     def impl(self, x):
         return round_half_away_from_zero_vec(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (_gz,) = gout
+        (_gz,) = cotangents
         rval = x.zeros_like()
 
         if rval.type in discrete_types:
@@ -2901,9 +2901,9 @@ class Neg(UnaryScalarOp):
     def impl(self, x):
         return -x
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if outputs[0].type in discrete_types:
             if x.type in discrete_types:
                 return [x.zeros_like(dtype=config.floatX)]
@@ -2942,9 +2942,9 @@ class Reciprocal(UnaryScalarOp):
     def impl(self, x):
         return np.float32(1.0) / x
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -2989,9 +2989,9 @@ class Log(UnaryScalarOp):
             return np.log(x, dtype=np.float32)
         return np.log(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3040,9 +3040,9 @@ class Log2(UnaryScalarOp):
             return np.log2(x, dtype=np.float32)
         return np.log2(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3088,9 +3088,9 @@ class Log10(UnaryScalarOp):
             return np.log10(x, dtype=np.float32)
         return np.log10(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3135,9 +3135,9 @@ class Log1p(UnaryScalarOp):
             return np.log1p(x, dtype=np.float32)
         return np.log1p(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3179,9 +3179,9 @@ class Exp(UnaryScalarOp):
             return np.exp(x, dtype=np.float32)
         return np.exp(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3221,9 +3221,9 @@ class Exp2(UnaryScalarOp):
             return np.exp2(x, dtype=np.float32)
         return np.exp2(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3263,9 +3263,9 @@ class Expm1(UnaryScalarOp):
             return np.expm1(x, dtype=np.float32)
         return np.expm1(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3301,9 +3301,9 @@ class Sqr(UnaryScalarOp):
     def impl(self, x):
         return x * x
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3341,9 +3341,9 @@ class Sqrt(UnaryScalarOp):
             return np.sqrt(x, dtype=np.float32)
         return np.sqrt(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3383,9 +3383,9 @@ class Cos(UnaryScalarOp):
             return np.cos(x, dtype=np.float32)
         return np.cos(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3424,9 +3424,9 @@ class ArcCos(UnaryScalarOp):
             return np.arccos(x, dtype=np.float32)
         return np.arccos(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3467,9 +3467,9 @@ class Sin(UnaryScalarOp):
             return np.sin(x, dtype=np.float32)
         return np.sin(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3509,9 +3509,9 @@ class ArcSin(UnaryScalarOp):
             return np.arcsin(x, dtype=np.float32)
         return np.arcsin(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3550,9 +3550,9 @@ class Tan(UnaryScalarOp):
             return np.tan(x, dtype=np.float32)
         return np.tan(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3592,9 +3592,9 @@ class ArcTan(UnaryScalarOp):
             return np.arctan(x, dtype=np.float32)
         return np.arctan(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3634,9 +3634,9 @@ class ArcTan2(BinaryScalarOp):
                 return np.arctan2(y, x, dtype=np.float32)
         return np.arctan2(y, x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (y, x) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if gz.type in complex_types:
             raise NotImplementedError()
         else:
@@ -3689,9 +3689,9 @@ class Cosh(UnaryScalarOp):
             return np.cosh(x, dtype=np.float32)
         return np.cosh(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3730,9 +3730,9 @@ class ArcCosh(UnaryScalarOp):
             return np.arccosh(x, dtype=np.float32)
         return np.arccosh(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3777,9 +3777,9 @@ class Sinh(UnaryScalarOp):
             return np.sinh(x, dtype=np.float32)
         return np.sinh(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3819,9 +3819,9 @@ class ArcSinh(UnaryScalarOp):
             return np.arcsinh(x, dtype=np.float32)
         return np.arcsinh(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3867,9 +3867,9 @@ class Tanh(UnaryScalarOp):
             return np.tanh(x, dtype=np.float32)
         return np.tanh(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3909,9 +3909,9 @@ class ArcTanh(UnaryScalarOp):
             return np.arctanh(x, dtype=np.float32)
         return np.arctanh(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             raise NotImplementedError()
         if outputs[0].type in discrete_types:
@@ -3950,9 +3950,9 @@ class Real(UnaryScalarOp):
     def impl(self, x):
         return np.real(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             return [complex(gz, 0)]
         elif x.type in float_types:
@@ -3978,9 +3978,9 @@ class Imag(UnaryScalarOp):
     def impl(self, x):
         return np.imag(x)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.type in complex_types:
             return [complex(0, gz)]
         elif x.type in float_types:
@@ -4018,9 +4018,9 @@ class Complex(BinaryScalarOp):
     def impl(self, x, y):
         return builtins.complex(x, y)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         return [cast(real(gz), x.type.dtype), cast(imag(gz), y.type.dtype)]
 
     def c_code(self, *args, **kwargs):
@@ -4272,7 +4272,7 @@ class Composite(ScalarInnerGraphOp):
         for storage, out_val in zip(output_storage, outputs):
             storage[0] = out_val
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         raise NotImplementedError("grad is not implemented for Composite")
 
     @property

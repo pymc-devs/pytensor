@@ -48,9 +48,9 @@ class Softmax(FusibleSymbolicOp):
         e_x = exp(x - x_max)
         return [e_x / e_x.sum(axis=self.axis, keepdims=True)]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (sm,) = outputs
-        (gz,) = output_grads
+        (gz,) = cotangents
         d = gz * sm
         return [d - sm * sum(d, axis=self.axis, keepdims=True)]
 
@@ -89,9 +89,9 @@ class LogSoftmax(FusibleSymbolicOp):
         x_stable = x - x_max
         return [x_stable - log(exp(x_stable).sum(axis=self.axis, keepdims=True))]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = output_grads
+        (gz,) = cotangents
         sm = softmax(x, axis=self.axis)
         return [gz - sum(gz, axis=self.axis, keepdims=True) * sm]
 
@@ -266,9 +266,9 @@ class XLogY(FusibleSymbolicOp):
     def build_inner_graph(self, x, y):
         return [switch(eq(x, 0), 0, mul(x, log(y)))]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, y = inputs
-        (gz,) = output_grads
+        (gz,) = cotangents
         return [gz * log(y), gz * x / y]
 
 
@@ -303,9 +303,9 @@ class XLog1PY(FusibleSymbolicOp):
     def build_inner_graph(self, x, y):
         return [switch(eq(x, 0), 0, mul(x, log1p(y)))]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, y = inputs
-        (gz,) = output_grads
+        (gz,) = cotangents
         return [gz * log1p(y), gz * x / (1 + y)]
 
 

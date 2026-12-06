@@ -65,10 +65,10 @@ class Det(Op):
         except Exception as e:
             raise ValueError("Failed to compute determinant", x) from e
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.tensor.linalg.inverse import matrix_inverse
 
-        (gz,) = g_outputs
+        (gz,) = cotangents
         (x,) = inputs
         return [gz * self(x) * matrix_inverse(x).T]
 

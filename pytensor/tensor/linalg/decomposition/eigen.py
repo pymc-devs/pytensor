@@ -89,7 +89,7 @@ class Eig(Op):
 
         return [(n,), (n, n)]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         raise NotImplementedError(
             "Gradients for Eig is not implemented because it always returns complex values, "
             "for which autodiff is not yet supported in PyTensor (PRs welcome :) ).\n"
@@ -227,7 +227,7 @@ class Eigh(Op):
         n = shapes[0][0]
         return [(n,), (n, n)]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         r"""Symbolic gradient of ``eigh``.
 
         For the standard symmetric problem,
@@ -288,7 +288,7 @@ class Eigh(Op):
         not uniquely defined.
         """
         w, v = outputs
-        gw, gv = _zero_disconnected([w, v], output_grads)
+        gw, gv = _zero_disconnected([w, v], cotangents)
 
         # F_ij = 1/(w_j - w_i) for i != j, 0 on diagonal
         w_diff = sub.outer(w, w).T
@@ -448,8 +448,8 @@ class Eigvalsh(Op):
                 overwrite_a=self.overwrite_a,
             )
 
-    def pullback(self, inputs, outputs, g_outputs):
-        (gw,) = g_outputs
+    def pullback(self, inputs, outputs, cotangents):
+        (gw,) = cotangents
 
         if len(inputs) == 1:
             (a,) = inputs

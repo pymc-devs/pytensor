@@ -391,10 +391,10 @@ class ScipyScalarWrapperOp(ScipyWrapperOp):
             *([False, False] for _ in self.bound_kwargs),
         ]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x, *args), bound_inputs = self.split_inputs(inputs)
         x_star, _ = outputs
-        output_grad, _ = output_grads
+        output_grad, _ = cotangents
 
         d_xstar_d_theta = self.compute_implicit_gradients(
             x_star=x_star,
@@ -897,10 +897,10 @@ class MinimizeOp(ScipyVectorWrapperOp):
         output_storage[0][0] = res.x.reshape(x0.shape).astype(x0.dtype)
         output_storage[1][0] = np.bool_(res.success)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, *args = inputs
         x_star, _success = outputs
-        output_grad, _ = output_grads
+        output_grad, _ = cotangents
 
         d_xstar_d_theta = self.compute_implicit_gradients(
             x_star=x_star,
@@ -1288,10 +1288,10 @@ class RootOp(ScipyVectorWrapperOp):
         output_storage[0][0] = res.x.reshape(variables.shape).astype(variables.dtype)
         output_storage[1][0] = np.bool_(res.success)
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, *args = inputs
         x_star, _ = outputs
-        output_grad, _ = output_grads
+        output_grad, _ = cotangents
 
         d_xstar_d_theta = self.compute_implicit_gradients(
             x_star=x_star,

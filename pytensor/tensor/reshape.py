@@ -81,9 +81,9 @@ class JoinDims(Op):
         )
         out[0] = x.reshape(self.output_shapes(x.shape, joined_shape))
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (g_out,) = output_grads
+        (g_out,) = cotangents
 
         x_shape = x.shape
         packed_shape = [x_shape[i] for i in self.axis_range]
@@ -205,9 +205,9 @@ class SplitDims(Op):
     def connection_pattern(self, node):
         return [[True], [False]]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         (x, _) = inputs
-        (g_out,) = output_grads
+        (g_out,) = cotangents
         n_axes = g_out.ndim - x.ndim + 1
         return [
             join_dims(g_out, start_axis=self.axis, n_axes=n_axes),

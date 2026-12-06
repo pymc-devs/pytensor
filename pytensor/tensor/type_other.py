@@ -43,7 +43,7 @@ class MakeSlice(Op):
         (out,) = output_storage
         out[0] = slice(*inputs)
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         return [disconnected_type() for _ in range(len(inputs))]
 
 

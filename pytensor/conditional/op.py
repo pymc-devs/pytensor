@@ -235,10 +235,10 @@ class IfElse(_NoPythonOp):
     def pushforward(self, inputs, outputs, eval_points):
         return self(inputs[0], *eval_points[1:], return_list=True)
 
-    def pullback(self, ins, outputs, grads):
-        condition = ins[0]
-        inputs_true_branch = ins[1:][: self.n_outs]
-        inputs_false_branch = ins[1:][self.n_outs :]
+    def pullback(self, inputs, outputs, cotangents):
+        condition = inputs[0]
+        inputs_true_branch = inputs[1:][: self.n_outs]
+        inputs_false_branch = inputs[1:][self.n_outs :]
 
         if self.name is not None:
             nw_name_t = self.name + "_grad_t"
@@ -256,19 +256,19 @@ class IfElse(_NoPythonOp):
         # dtypes.
         inputs_true_grad = (
             [condition]
-            + grads
+            + cotangents
             + [
-                zeros_like(t, dtype=grads[i].dtype)
+                zeros_like(t, dtype=cotangents[i].dtype)
                 for i, t in enumerate(inputs_true_branch)
             ]
         )
         inputs_false_grad = (
             [condition]
             + [
-                zeros_like(f, dtype=grads[i].dtype)
+                zeros_like(f, dtype=cotangents[i].dtype)
                 for i, f in enumerate(inputs_false_branch)
             ]
-            + grads
+            + cotangents
         )
 
         # `condition` does affect the elements of the output so it is connected.

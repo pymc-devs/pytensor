@@ -21,7 +21,7 @@ class BaseBlockDiagonal(Op):
             raise ValueError("n_inputs must be greater than 1")
         self.n_inputs = n_inputs
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         shapes = pt.stack([i.shape for i in inputs])
         index_end = shapes.cumsum(0)
         index_begin = index_end - shapes
@@ -32,7 +32,7 @@ class BaseBlockDiagonal(Op):
             )
             for i in range(len(inputs))
         ]
-        return [gout[0][slc] for slc in slices]
+        return [cotangents[0][slc] for slc in slices]
 
     def infer_shape(self, nodes, shapes):
         first, second = unzip(shapes, n=2, strict=True)

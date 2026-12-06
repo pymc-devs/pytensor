@@ -92,7 +92,7 @@ class Shape(COp):
         # part of the graph
         return [[False]]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         # the grad returns the gradient with respect to the
         # elements of a tensor variable
         # the elements of the tensor variable do not participate
@@ -308,7 +308,7 @@ class Shape_i(COp):
         # part of the graph
         return [[False]]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         return [
             pytensor.gradient.grad_not_implemented(
                 op=self,
@@ -454,9 +454,9 @@ class SpecifyShape(COp):
     def connection_pattern(self, node):
         return [[True], *[[False]] * len(node.inputs[1:])]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         _x, *shape = inputs
-        (gz,) = output_grads
+        (gz,) = cotangents
         return [
             specify_shape(gz, shape),
             *(disconnected_type() for _ in range(len(shape))),
@@ -705,9 +705,9 @@ class Reshape(COp):
     def connection_pattern(self, node):
         return [[True], [False]]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, _shp = inputs
-        (g_out,) = output_grads
+        (g_out,) = cotangents
         return [reshape(g_out, shape(x), ndim=x.ndim), disconnected_type()]
 
     def pushforward(self, inputs, outputs, eval_points):

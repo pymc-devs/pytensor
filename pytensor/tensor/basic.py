@@ -641,9 +641,9 @@ class TensorFromScalar(COp):
     def infer_shape(self, node, in_shapes):
         return [()]
 
-    def pullback(self, inp, outputs, grads):
-        (s,) = inp
-        (dt,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (s,) = inputs
+        (dt,) = cotangents
         if s.type.dtype in float_dtypes:
             assert dt.type.dtype in float_dtypes
             return [scalar_from_tensor(dt)]
@@ -702,9 +702,9 @@ class ScalarFromTensor(COp):
     def infer_shape(self, node, in_shapes):
         return [()]
 
-    def pullback(self, inp, outputs, grads):
-        (_s,) = inp
-        (dt,) = grads
+    def pullback(self, inputs, outputs, cotangents):
+        (_s,) = inputs
+        (dt,) = cotangents
         return [tensor_from_scalar(dt)]
 
     def pushforward(self, inputs, outputs, eval_points):
@@ -995,8 +995,8 @@ class Nonzero(Op):
         for i, res in enumerate(result_tuple):
             output_storage[i][0] = res.astype("int64")
 
-    def pullback(self, inp, outputs, grads):
-        return [grad_undefined(self, 0, inp[0])]
+    def pullback(self, inputs, outputs, cotangents):
+        return [grad_undefined(self, 0, inputs[0])]
 
 
 _nonzero = Nonzero()
@@ -1384,8 +1384,8 @@ class Eye(Op):
         out_shape = [node.inputs[0], node.inputs[1]]
         return [out_shape]
 
-    def pullback(self, inp, outputs, grads):
-        return [grad_undefined(self, i, inp[i]) for i in range(3)]
+    def pullback(self, inputs, outputs, cotangents):
+        return [grad_undefined(self, i, inputs[i]) for i in range(3)]
 
     @staticmethod
     def is_offset_zero(node) -> bool:
@@ -1722,9 +1722,9 @@ class Alloc(COp):
 
         return rval
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         x = inputs[0]
-        gz = grads[0]
+        gz = cotangents[0]
         n_axes_to_sum = gz.ndim - x.ndim
         # The number of dimensions added
         axis = list(range(n_axes_to_sum))
@@ -1735,7 +1735,7 @@ class Alloc(COp):
             zip(
                 inputs[0].type.shape,
                 # We need the dimensions corresponding to x
-                grads[0].type.shape[-inputs[0].ndim :],
+                cotangents[0].type.shape[-inputs[0].ndim :],
                 strict=False,
             )
         ):
@@ -1939,12 +1939,12 @@ class MakeVector(COp):
     def infer_shape(self, node, ishapes):
         return [(len(ishapes),)]
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         # If the output is of an integer dtype, no gradient shall pass
         if self.dtype in discrete_dtypes:
             return [ipt.zeros_like(dtype=config.floatX) for ipt in inputs]
 
-        grads = [output_gradients[0][i] for i in range(len(inputs))]
+        grads = [cotangents[0][i] for i in range(len(inputs))]
         return grads
 
     def pushforward(self, inputs, outputs, eval_points):
@@ -2260,12 +2260,12 @@ class Split(COp):
             [False] * n_out,
         ]
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         """Join the gradients along the axis that was used to split x."""
         # We have to convert disconnected outputs to zeros before joining them
         new_g_outputs = [
             o.zeros_like() if isinstance(g.type, DisconnectedType) else g
-            for o, g in zip(outputs, g_outputs, strict=True)
+            for o, g in zip(outputs, cotangents, strict=True)
         ]
         return [
             join(self.axis, *new_g_outputs),
@@ -2596,11 +2596,11 @@ class Join(COp):
             return [disconnected_type()]
         return self.make_node(*eval_points).outputs
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         """The gradient wrt a join op is a `Split`, used to partition
         the gradient along the `axis` which was used for joining.
         """
-        [gz] = grads
+        [gz] = cotangents
         [out] = outputs
         tensors = inputs
         axis = self.axis
@@ -3230,9 +3230,9 @@ class ARange(COp):
     def connection_pattern(self, node):
         return [[True], [False], [True]]
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         start, _stop, step = inputs
-        (gz,) = grads
+        (gz,) = cotangents
         # `start` and `step` affect the output values
         # but the outputs are integers so there's
         # no gradient through them.
@@ -3542,11 +3542,11 @@ class PermuteRowElements(Op):
         out_shape = [maximum(sx, sy) for sx, sy in zip(shp_x, shp_y, strict=True)]
         return [out_shape]
 
-    def pullback(self, inp, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         from pytensor.tensor.math import Sum
 
-        x, y = inp
-        (gz,) = grads
+        x, y = inputs
+        (gz,) = cotangents
         # First, compute the gradient wrt the broadcasted x.
         # If 'inverse' is False (0), apply the inverse of y on gz.
         # Else, apply y on gz.
@@ -3760,12 +3760,12 @@ class ExtractDiag(COp):
     def c_code_cache_version(self):
         return (0,)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         # Avoid circular import
         from pytensor.tensor.subtensor import set_subtensor
 
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
 
         axis1, axis2, offset = self.axis1, self.axis2, self.offset
 
@@ -4266,7 +4266,7 @@ class AllocEmpty(COp):
     def connection_pattern(self, node):
         return [[False] for i in node.inputs]
 
-    def pullback(self, inputs, outputs, grads):
+    def pullback(self, inputs, outputs, cotangents):
         return [disconnected_type() for _ in range(len(inputs))]
 
     def pushforward(self, inputs, outputs, eval_points):

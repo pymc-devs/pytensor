@@ -142,14 +142,14 @@ class JAXOp(Op):
             for input_type in self.input_types
         ]
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         """Compute gradients using JAX's vector-Jacobian product (VJP)."""
         import jax
 
         # Find indices of outputs that need gradients
         connected_output_indices = [
             i
-            for i, output_grad in enumerate(output_gradients)
+            for i, output_grad in enumerate(cotangents)
             if not isinstance(output_grad.type, DisconnectedType)
         ]
 
@@ -214,7 +214,7 @@ class JAXOp(Op):
         )
 
         differentiable_input_gradients = vjp_op(
-            *[*inputs, *[output_gradients[i] for i in connected_output_indices]],
+            *[*inputs, *[cotangents[i] for i in connected_output_indices]],
             return_list=True,
         )
         input_gradients = [DisconnectedType()() for _ in inputs]

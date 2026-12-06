@@ -143,8 +143,8 @@ class PdbBreakpoint(Op):
             for i in range(len(output_storage)):
                 output_storage[i][0] = inputs[i + 1]
 
-    def pullback(self, inputs, outputs, output_gradients):
-        return [disconnected_type(), *output_gradients]
+    def pullback(self, inputs, outputs, cotangents):
+        return [disconnected_type(), *cotangents]
 
     def infer_shape(self, inputs, input_shapes):
         # Return the shape of every input but the condition (first input)

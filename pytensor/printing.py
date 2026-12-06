@@ -1716,8 +1716,8 @@ class Print(Op):
         xout[0] = xin
         self.global_fn(self, xin)
 
-    def pullback(self, input, outputs, output_gradients):
-        return output_gradients
+    def pullback(self, inputs, outputs, cotangents):
+        return cotangents
 
     def pushforward(self, inputs, outputs, eval_points):
         return list(eval_points)

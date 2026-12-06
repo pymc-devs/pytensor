@@ -95,9 +95,9 @@ class AbstractConvolveNd:
     def connection_pattern(self, node):
         return [[True], [True], [False]]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         in1, in2, full_mode = inputs
-        [grad] = output_grads
+        [grad] = cotangents
 
         n = in1.shape
         k = in2.shape

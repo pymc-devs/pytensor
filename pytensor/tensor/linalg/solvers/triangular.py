@@ -70,8 +70,8 @@ class SolveTriangular(SolveBase):
 
         output_storage[0][0] = x
 
-    def pullback(self, inputs, outputs, output_gradients):
-        res = super().pullback(inputs, outputs, output_gradients)
+    def pullback(self, inputs, outputs, cotangents):
+        res = super().pullback(inputs, outputs, cotangents)
 
         if self.lower:
             res[0] = ptb.tril(res[0])

@@ -220,7 +220,7 @@ class QR(Op):
         if self.pivoting:
             output_storage[2][0] = jpvt
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         """
         Reverse-mode gradient of the QR function.
 
@@ -264,7 +264,7 @@ class QR(Op):
             # Unlike numpy.linalg.qr, scipy.linalg.qr returns the full (m,n) matrix when mode='r', *not* the (k,n)
             # matrix that is computed by mode='economic'. The gradient assumes that dR is of shape (k,n), so we need to
             # slice it to the first k rows. Note that if m <= n, then k = m, so this is safe in all cases.
-            dR = cast(ptb.TensorVariable, output_grads[0][:k, :])
+            dR = cast(ptb.TensorVariable, cotangents[0][:k, :])
 
         else:
             Q, R = (cast(ptb.TensorVariable, x) for x in outputs)
@@ -275,15 +275,13 @@ class QR(Op):
                 R = qr_assert_op(R, ptm.le(m, n))
 
             new_output_grads = []
-            is_disconnected = [
-                isinstance(x.type, DisconnectedType) for x in output_grads
-            ]
+            is_disconnected = [isinstance(x.type, DisconnectedType) for x in cotangents]
             if all(is_disconnected):
                 # This should never be reached by Pytensor
                 return [disconnected_type()]  # pragma: no cover
 
             for disconnected, output_grad, output in zip(
-                is_disconnected, output_grads, [Q, R], strict=True
+                is_disconnected, cotangents, [Q, R], strict=True
             ):
                 if disconnected:
                     new_output_grads.append(output.zeros_like())

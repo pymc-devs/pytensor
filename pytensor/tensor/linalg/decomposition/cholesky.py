@@ -82,7 +82,7 @@ class Cholesky(Op):
             # Transpose result if input was transposed
             out[0] = c.T if c_contiguous_input else c
 
-    def pullback(self, inputs, outputs, gradients):
+    def pullback(self, inputs, outputs, cotangents):
         """
         Cholesky decomposition reverse-mode gradient update.
 
@@ -95,7 +95,7 @@ class Cholesky(Op):
 
         """
 
-        dz = gradients[0]
+        dz = cotangents[0]
         chol_x = outputs[0]
 
         # deal with upper triangular by converting to lower triangular

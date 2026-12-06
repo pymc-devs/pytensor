@@ -295,9 +295,9 @@ class SpSum(Op):
         else:
             z[0] = np.asarray(x.sum(self.axis)).ravel()
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         if x.dtype not in psb.continuous_dtypes:
             return [x.zeros_like(dtype=config.floatX)]
         if self.structured:
@@ -399,9 +399,9 @@ class AddSparseSparse(Op):
         assert x.shape == y.shape
         out[0] = x + y
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert psb._is_sparse_variable(x) and psb._is_sparse_variable(y)
         assert psb._is_sparse_variable(gz)
         return gz, gz
@@ -461,8 +461,8 @@ class AddSparseSparseData(Op):
         out[0] = x.copy()
         out[0].data += y.data
 
-    def pullback(self, inputs, outputs, gout):
-        (gz,) = gout
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         is_continuous = [(i.dtype in psb.continuous_dtypes) for i in inputs]
         derivative = {True: gz, False: None}
         return [derivative[b] for b in is_continuous]
@@ -502,9 +502,9 @@ class AddSparseDense(Op):
         # numpy.matrixlib.defmatrix.matrix object and not an ndarray.
         out[0] = np.asarray(x + y, dtype=node.outputs[0].type.dtype)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert psb._is_sparse_variable(x) and psb._is_dense_variable(y)
         assert psb._is_dense_variable(gz)
         return psb.sp_ones_like(x) * gz, gz
@@ -562,9 +562,9 @@ class StructuredAddSparseDenseVector(Op):
         assert x.shape[1] == y.shape[0]
         out[0] = x.__class__(x + (x.toarray() != 0) * y)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert psb._is_sparse_variable(x) and not psb._is_sparse_variable(y)
         assert psb._is_sparse_variable(gz)
         return gz, sp_sum(gz, axis=0, sparse_grad=True)
@@ -694,9 +694,9 @@ class MultiplySparseSparse(Op):
         # x * y calls dot...
         out[0] = x.multiply(y)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         return y * gz, x * gz
 
     def infer_shape(self, node, shapes):
@@ -781,9 +781,9 @@ class MultiplySparseDense(Op):
                         j = indices[j_idx]
                         z_data[j_idx] *= y[i, j]
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert psb._is_sparse_variable(x) and psb._is_dense_variable(y)
         assert psb._is_sparse_variable(gz)
         if y.type.ndim == 0:
@@ -862,9 +862,9 @@ class MultiplySparseDenseVector(Op):
         assert x.shape[1] == y.shape[0]
         out[0] = x.__class__(x.toarray() * y)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert psb._is_sparse_variable(x) and psb._is_dense_variable(y)
         assert psb._is_sparse_variable(gz)
 
@@ -1279,9 +1279,9 @@ class TrueDot(Op):
                 )
         out[0] = rval
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert psb._is_sparse_variable(gz)
         assert psb._is_sparse_variable(x)
 
@@ -1409,14 +1409,14 @@ class StructuredDot(Op):
         # _asarray function documentation.
         out[0] = np.asarray(variable, str(variable.dtype))
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         # NOTE: a is sparse; b and g_out are both dense or sparse.
         # Python and Numba backends support sparse b and g_out.
         # C backend only supports dense b and g_out.
         # ga = g_out x b.T
         # gb = a.T x g_out
         (a, b) = inputs
-        (g_out,) = gout
+        (g_out,) = cotangents
         return [structured_dot_grad(a, b, g_out), structured_dot(a.T, g_out)]
 
     def infer_shape(self, node, shapes):
@@ -1829,9 +1829,9 @@ class SamplingDot(Op):
 
         out[0] = p.__class__(p.multiply(np.dot(x, y.T)))
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, y, p) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         rval = [dot(p * gz, y), dot((p * gz).T, x), grad_not_implemented(self, 2, p)]
 
         return rval
@@ -1931,7 +1931,7 @@ class Dot(Op):
 
         output_storage[0] = np.asarray(rval, dtype=node.outputs[0].dtype)
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         """Compute the gradient of ``x @ y`` with respect to `x` and `y`.
 
         `x` and `y` may be 2d, or 1d if dense (a sparse operand is always
@@ -1943,7 +1943,7 @@ class Dot(Op):
         `Dot` `Op`.
         """
         (x, y) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         assert psb._is_sparse_variable(x) or psb._is_sparse_variable(y)
 
         x_is_vector = x.type.ndim == 1

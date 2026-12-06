@@ -88,10 +88,10 @@ class CheckAndRaise(COp):
         if not all(conds):
             raise self.exc_type(self.msg)
 
-    def pullback(self, input, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         return [
-            *output_gradients,
-            *(disconnected_type() for _ in range(len(input) - 1)),
+            *cotangents,
+            *(disconnected_type() for _ in range(len(inputs) - 1)),
         ]
 
     def connection_pattern(self, node):

@@ -74,8 +74,8 @@ class CpuContiguous(COp):
         assert x.flags["C_CONTIGUOUS"]
         y[0] = x
 
-    def pullback(self, inputs, outputs, dout):
-        return [ptb.as_tensor_variable(dout[0])]
+    def pullback(self, inputs, outputs, cotangents):
+        return [ptb.as_tensor_variable(cotangents[0])]
 
     def c_code(self, node, name, inputs, outputs, sub):
         (x,) = inputs
@@ -208,7 +208,7 @@ class SearchsortedOp(COp):
     def c_code_cache_version(self):
         return (2,)
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         num_ins = len(inputs)
         if num_ins == 3:
             x, v, _sorter = inputs
@@ -320,9 +320,9 @@ class CumOp(COp):
         else:
             z[0] = np.cumprod(x, axis=self.axis)
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         (x,) = inputs
-        (gi,) = output_gradients
+        (gi,) = cotangents
 
         reverse_slicing = [slice(None, None, None)] * gi.ndim
         reverse_slicing[self.axis] = slice(None, None, -1)
@@ -699,9 +699,9 @@ class Repeat(Op):
     def connection_pattern(self, node):
         return [[True], [False]]
 
-    def pullback(self, inputs, outputs, gout):
+    def pullback(self, inputs, outputs, cotangents):
         (x, repeats) = inputs
-        (gz,) = gout
+        (gz,) = cotangents
         axis = self.axis
 
         # Use IncSubtensor to sum the gradients that belong to the repeated entries of x
@@ -853,7 +853,7 @@ class Bartlett(Op):
         M = ptb.switch(lt(temp, 0), ptb.cast(0, temp.dtype), temp)
         return [[M]]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         return [None for i in inputs]
 
 
@@ -930,15 +930,15 @@ class FillDiagonal(Op):
 
         output_storage[0][0] = a
 
-    def pullback(self, inp, outputs, cost_grad):
+    def pullback(self, inputs, outputs, cotangents):
         """
         Notes
         -----
         The gradient is currently implemented for matrices only.
 
         """
-        a, _val = inp
-        grad = cost_grad[0]
+        a, _val = inputs
+        grad = cotangents[0]
         if a.dtype.startswith("complex"):
             return [None, None]
         elif a.ndim > 2:
@@ -1057,14 +1057,14 @@ class FillDiagonalOffset(Op):
 
         output_storage[0][0] = a
 
-    def pullback(self, inp, outputs, cost_grad):
+    def pullback(self, inputs, outputs, cotangents):
         """
         Notes
         -----
         The gradient is currently implemented for matrices only.
         """
-        a, _val, offset = inp
-        grad = cost_grad[0]
+        a, _val, offset = inputs
+        grad = cotangents[0]
         height, width = grad.shape
 
         if a.dtype.startswith("complex"):

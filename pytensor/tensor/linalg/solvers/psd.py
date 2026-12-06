@@ -53,7 +53,7 @@ class CholeskySolve(SolveBase):
 
         output_storage[0][0] = x
 
-    def pullback(self, inputs, outputs, output_gradients):
+    def pullback(self, inputs, outputs, cotangents):
         r"""Reverse-mode gradient for :math:`x = A^{-1} b`, where :math:`A = C C^\top`
         (``lower=True``) or :math:`A = C^\top C` (``lower=False``).
 
@@ -63,7 +63,7 @@ class CholeskySolve(SolveBase):
         :math:`A(C)` and keep only the referenced triangle.
         """
         [C, _] = inputs
-        A_bar, b_bar = super().pullback(inputs, outputs, output_gradients)
+        A_bar, b_bar = super().pullback(inputs, outputs, cotangents)
         sym_A_bar = A_bar + A_bar.mT
 
         if self.lower:

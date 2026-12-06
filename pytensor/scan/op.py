@@ -2530,7 +2530,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         node.tag.connection_pattern = connection_pattern
         return connection_pattern
 
-    def pullback(self, inputs, outs, dC_douts):
+    def pullback(self, inputs, outs, cotangents):
         # Computes the gradient of this Scan by constructing a new backward Scan
         # that runs in reverse. The method:
         # 1. Differentiates the inner function symbolically (compute_all_gradients)
@@ -2700,7 +2700,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
             # NOTE : This cannot be done by using "if Xt not in self.inner_nitsot_outs(self_outputs)"
             # because the exact same variable can be used as multiple outputs.
             if idx < idx_nitsot_out_start or idx >= idx_nitsot_out_end:
-                # loop through dC_douts and collect all
+                # loop through cotangents and collect all
                 # those that are connected to the specific one and do an
                 # upcast on all of their dtypes to get the dtype for this
                 # specific output. Deciding if the gradient with this
@@ -2714,8 +2714,10 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
                             info.n_seqs + pos
                         ]
 
-                        if not isinstance(dC_douts[outer_oidx].type, DisconnectedType):
-                            dtypes.append(dC_douts[outer_oidx].dtype)
+                        if not isinstance(
+                            cotangents[outer_oidx].type, DisconnectedType
+                        ):
+                            dtypes.append(cotangents[outer_oidx].dtype)
                 if dtypes:
                     new_dtype = pytensor.scalar.upcast(*dtypes)
                 else:
@@ -2725,10 +2727,10 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
                 # nit-sot outputs
                 # If not disconnected assume the output gradient type is a valid type for the input gradient
                 if isinstance(
-                    dC_douts[idx - n_extra_mit_mot_outs].type, DisconnectedType
+                    cotangents[idx - n_extra_mit_mot_outs].type, DisconnectedType
                 ):
                     continue
-                dC_dXt = safe_new(dC_douts[idx - n_extra_mit_mot_outs][0])
+                dC_dXt = safe_new(cotangents[idx - n_extra_mit_mot_outs][0])
             dC_dXts.append(dC_dXt)
 
         # Handle cases where the very same variable may be used as different outputs
@@ -2737,7 +2739,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         dc_dxts_idx = 0
         for i in range(len(diff_outputs)):
             if not (i < idx_nitsot_out_start or i >= idx_nitsot_out_end) and isinstance(
-                dC_douts[i - n_extra_mit_mot_outs].type, DisconnectedType
+                cotangents[i - n_extra_mit_mot_outs].type, DisconnectedType
             ):
                 # Special case where we don't have a dC_dXt for disconnected nitsot outputs
                 continue
@@ -2846,7 +2848,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
                     nw_seq = seq[k - mintap :][::-1]
                 outer_inp_seqs.append(nw_seq)
         outer_inp_seqs += [x[:-1][::-1] for x in self.outer_sitsot_outs(outs)]
-        for x in self.outer_nitsot_outs(dC_douts):
+        for x in self.outer_nitsot_outs(cotangents):
             if not isinstance(x.type, DisconnectedType):
                 if info.as_while:
                     # equivalent to x[:n_steps][::-1]
@@ -2892,11 +2894,11 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         n_mitmot_inps = 0
 
         for idx, taps in enumerate(info.mit_mot_in_slices):
-            if isinstance(dC_douts[idx].type, DisconnectedType):
+            if isinstance(cotangents[idx].type, DisconnectedType):
                 out = outs[idx]
                 outer_inp_mitmot.append(pt.zeros_like(out))
             else:
-                outer_inp_mitmot.append(dC_douts[idx][::-1])
+                outer_inp_mitmot.append(cotangents[idx][::-1])
             mitmot_inp_taps.append([])
             mitmot_out_taps.append([])
             undefined_msg = None
@@ -2969,10 +2971,10 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
 
         offset = info.n_mit_mot
         for idx, taps in enumerate(info.mit_sot_in_slices):
-            if isinstance(dC_douts[idx + offset].type, DisconnectedType):
+            if isinstance(cotangents[idx + offset].type, DisconnectedType):
                 outer_inp_mitmot.append(outs[idx + offset].zeros_like())
             else:
-                outer_inp_mitmot.append(dC_douts[idx + offset][::-1])
+                outer_inp_mitmot.append(cotangents[idx + offset][::-1])
             mitmot_inp_taps.append([])
             mitmot_out_taps.append([])
             inner_inp_mitmot.append(dC_dXts[out_pos])
@@ -3023,8 +3025,8 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         for idx in range(info.n_sit_sot):
             mitmot_inp_taps.append([0, 1])
             mitmot_out_taps.append([1])
-            if not isinstance(dC_douts[idx + offset].type, DisconnectedType):
-                outer_inp_mitmot.append(dC_douts[idx + offset][::-1])
+            if not isinstance(cotangents[idx + offset].type, DisconnectedType):
+                outer_inp_mitmot.append(cotangents[idx + offset][::-1])
             else:
                 if isinstance(dC_dinps_t[ins_pos].type, NullType):
                     # Cannot use dC_dinps_t[ins_pos].dtype, so we use floatX instead,
@@ -3254,7 +3256,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         for idx in range(info.n_untraced_sit_sot):
             disconnected = True
             connected_flags = self.connection_pattern(node)[idx + start]
-            for dC_dout, connected in zip(dC_douts, connected_flags, strict=True):
+            for dC_dout, connected in zip(cotangents, connected_flags, strict=True):
                 if not isinstance(dC_dout.type, DisconnectedType) and connected:
                     disconnected = False
             if disconnected:
@@ -3301,7 +3303,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
             disconnected = True
             for kdx in range(len(node.outputs)):
                 if connection_pattern[idx][kdx] and not isinstance(
-                    dC_douts[kdx].type, DisconnectedType
+                    cotangents[kdx].type, DisconnectedType
                 ):
                     disconnected = False
             if disconnected:

@@ -32,7 +32,7 @@ class MatrixPinv(Op):
         (z,) = output_storage
         z[0] = np.linalg.pinv(x, hermitian=self.hermitian)
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         r"""The gradient function should return
 
             .. math:: V\frac{\partial X^+}{\partial X},
@@ -46,7 +46,7 @@ class MatrixPinv(Op):
         """
         (x,) = inputs
         (z,) = outputs
-        (gz,) = g_outputs
+        (gz,) = cotangents
 
         x_dot_z = x @ z
         z_dot_x = z @ x
@@ -113,7 +113,7 @@ class MatrixInverse(Op):
         (z,) = output_storage
         z[0] = np.linalg.inv(x)
 
-    def pullback(self, inputs, outputs, g_outputs):
+    def pullback(self, inputs, outputs, cotangents):
         r"""The gradient function should return
 
             .. math:: V\frac{\partial X^{-1}}{\partial X},
@@ -128,7 +128,7 @@ class MatrixInverse(Op):
         """
         (x,) = inputs
         xi = self(x)
-        (gz,) = g_outputs
+        (gz,) = cotangents
         return [-(xi @ gz.T @ xi).T]
 
     def pushforward(self, inputs, outputs, eval_points):

@@ -1013,8 +1013,8 @@ class Subtensor(BaseSubtensor, COp):
         assert len(outshp) == node.outputs[0].ndim
         return [outshp]
 
-    def pullback(self, inputs, outputs, output_grads):
-        (gz,) = output_grads
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         x, *index_variables = inputs
         if x.dtype in discrete_dtypes:
             first = x.zeros_like(dtype=config.floatX)
@@ -1835,8 +1835,8 @@ class IncSubtensor(BaseSubtensor, COp):
 
         return rval
 
-    def pullback(self, inputs, outputs, output_grads):
-        (g_output,) = output_grads
+    def pullback(self, inputs, outputs, cotangents):
+        (g_output,) = cotangents
         x, y, *index_variables = inputs
 
         if x.dtype in discrete_dtypes:
@@ -2237,8 +2237,8 @@ class AdvancedSubtensor(BaseSubtensor, COp):
 
         return rval
 
-    def pullback(self, inputs, outputs, output_grads):
-        (gz,) = output_grads
+    def pullback(self, inputs, outputs, cotangents):
+        (gz,) = cotangents
         x, *index_variables = inputs
         if x.dtype in discrete_dtypes:
             # The output dtype is the same as x
@@ -2617,9 +2617,9 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
         _x, _y, *index_variables = inputs
         return self.make_node(eval_points[0], eval_points[1], *index_variables).outputs
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         x, y, *index_variables = inputs
-        (outgrad,) = output_grads
+        (outgrad,) = cotangents
         if x.dtype in discrete_dtypes:
             # The output dtype is the same as x
             gx = x.zeros_like(dtype=config.floatX)

@@ -93,8 +93,8 @@ class ViewOp(TypeCastingOp):
     def infer_shape(self, node, input_shapes):
         return input_shapes
 
-    def pullback(self, args, outputs, g_outs):
-        return g_outs
+    def pullback(self, inputs, outputs, cotangents):
+        return cotangents
 
 
 view_op = ViewOp()

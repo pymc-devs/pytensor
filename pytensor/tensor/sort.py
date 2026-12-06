@@ -61,10 +61,10 @@ class SortOp(Op):
     def infer_shape(self, node, inputs_shapes):
         return [inputs_shapes[0]]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         [a] = inputs
         indices = self.__get_argsort_indices(a)
-        return [output_grads[0][tuple(indices)]]
+        return [cotangents[0][tuple(indices)]]
 
     def __get_expanded_dim(self, a, i):
         index_shape = [1] * a.ndim
@@ -175,7 +175,7 @@ class ArgSortOp(Op):
     def infer_shape(self, node, inputs_shapes):
         return [inputs_shapes[0]]
 
-    def pullback(self, inputs, outputs, output_grads):
+    def pullback(self, inputs, outputs, cotangents):
         # No grad defined for integers.
         [inp] = inputs
         return [inp.zeros_like()]
