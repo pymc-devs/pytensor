@@ -130,8 +130,8 @@ class NotebookGenerator:
             with self.png_path.open("wb") as buff:
                 buff.write(preview)
         else:
-            logger.warning(
-                f"Didn't find any pictures in {self.basename}",
+            logger.info(
+                f"No pictures in {self.basename}, using the default thumbnail",
                 type="thumbnail_extractor",
             )
             shutil.copy(self.default_image_loc, self.png_path)
