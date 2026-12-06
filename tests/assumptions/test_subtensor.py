@@ -73,6 +73,16 @@ def test_incsubtensor_full_slice_set_forwards_value():
     assert af.check(y, DIAGONAL)
 
 
+def test_incsubtensor_full_slice_set_checks_core_broadcast():
+    base = pt.matrix("base", shape=(3, 3))
+    value = assume(pt.matrix("value"), diagonal=True)
+    static_broadcast = base[:].set(pt.ones((1, 1)))
+    symbolic_update = base[:].set(value)
+    _, af = make_fgraph(static_broadcast, symbolic_update)
+    assert af.get(static_broadcast, DIAGONAL) is FactState.UNKNOWN
+    assert af.get(symbolic_update, DIAGONAL) is FactState.TRUE
+
+
 def test_incsubtensor_partial_batch_set_with_both_tagged_forwards():
     base = pt.tensor3("base", shape=(5, 4, 4))
     value = pt.tensor3("value", shape=(2, 4, 4))
