@@ -436,10 +436,9 @@ def vectorize_graph(
     This is an extension to :func:`pytensor.graph.replace.vectorize_graph` that correctly handles
     mixed XTensor/TensorVariable graphs.
 
-    Vectorization rule for batch TensorVariables works like regular ``vectorize_graph``,
-    with batched axes assumed to be aligned positionally and present on the left of the new inputs.
-    They must be given labels with ``new_tensor_dims`` argument (left to right),
-    for correct interaction with XTensorVariables (and even if there are no XTensorVariables in the graph).
+    For plain Tensor replacements, any new batch axes are leading axes and
+    align from the right. Missing or statically singleton axes broadcast to the
+    common batch shape.
 
     Batched XTensorVariables may contain new dimensions anywhere.
     These can include dimensions in ``new_tensor_dims``, as well as other new dimensions
@@ -458,9 +457,10 @@ def vectorize_graph(
     replace: Mapping of Variable to Variable
         A dictionary mapping original variables to their vectorized counterparts.
     new_tensor_dims: Sequence of str, optional
-        A sequence of string labels for the new batch dimensions introduced by ``TensorVariable``
-        replacements. These dimensions correspond to the leading axes of the new tensor variables.
-        This argument is required if any ``TensorVariable`` replacements introduce new dimensions.
+        Labels for the common batch axes of the plain Tensor replacements, in
+        left-to-right order. Required when a plain Tensor replacement adds batch
+        axes. When none adds batch axes, this argument can order new dimensions
+        supplied by XTensor replacements.
 
     Returns
     -------
@@ -563,6 +563,8 @@ def vectorize_graph(
                 raise ValueError(
                     f"Vectorized input {new} is missing pre-existing dims {new.type.ndim=}, {old.type.ndim=}"
                 )
+            if n_new_dims == 0:
+                continue
             if n_new_dims > len(new_tensor_dims):
                 if not new_tensor_dims:
                     raise ValueError(
