@@ -1,8 +1,5 @@
-"""
-Sphinx plugin to run generate a gallery for notebooks
-
-Modified from the pymc project, which modified the seaborn project, which modified the mpld3 project.
-"""
+# Sphinx extension that writes the notebook gallery page and its thumbnails.
+# Modified from the pymc project, which modified the seaborn project, which modified the mpld3 project.
 
 import base64
 import json
@@ -15,6 +12,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib import image
 from sphinx.util import logging as sphinx_logging
 
@@ -112,8 +110,10 @@ def write_placeholder(outfile, title, width=275, height=275):
 
 
 def create_thumbnail(infile, width=275, height=275, cx=0.5, cy=0.5, border=4):
-    """Overwrite `infile` with a new file of the given size."""
+    """Overwrite `infile` with a centered square crop of itself, resized to `width` x `height`."""
     im = image.imread(infile)
+    if im.ndim == 2:
+        im = np.stack([im, im, im], axis=-1)
     rows, cols = im.shape[:2]
     size = min(rows, cols)
     if size == cols:
@@ -135,11 +135,10 @@ def create_thumbnail(infile, width=275, height=275, cx=0.5, cy=0.5, border=4):
     ax.imshow(thumb, aspect="auto", resample=True, interpolation="bilinear")
     fig.savefig(infile, dpi=dpi)
     plt.close(fig)
-    return fig
 
 
 class NotebookGenerator:
-    """Tools for generating an example page from a file."""
+    """Extract the gallery thumbnail of one notebook."""
 
     def __init__(self, filename, thumbnail_dir):
         self.basename = Path(filename).name
