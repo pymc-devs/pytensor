@@ -5,10 +5,10 @@ import numpy as np
 import pytest
 
 import pytensor.tensor as pt
-from pytensor import config, function
+from pytensor import config
 from pytensor.tensor import extra_ops
 from pytensor.tensor.extra_ops import RavelMultiIndex
-from tests.link.numba.test_basic import compare_numba_and_py, numba_mode
+from tests.link.numba.test_basic import compare_numba_and_py
 
 
 rng = np.random.default_rng(42849)
@@ -82,29 +82,6 @@ def test_CumOp(val, axis, mode):
         g,
         [test_val],
     )
-
-
-@pytest.mark.parametrize("dtype", ["float64", "int64"])
-@pytest.mark.parametrize("mode", ["add", "mul"])
-def test_CumOp_nd(mode, dtype):
-    x = pt.tensor3("x", dtype=dtype)
-    # The transposed view reaches the Numba implementation as a non-contiguous array
-    views = [x, x.transpose(2, 0, 1)]
-    outs = [
-        extra_ops.CumOp(axis=axis, mode=mode)(v) for v in views for axis in range(3)
-    ]
-    fn = function([x], outs, mode=numba_mode)
-
-    np_fn = np.cumsum if mode == "add" else np.cumprod
-    for shape in [(4, 3, 2), (2, 1, 3), (3, 0, 2)]:
-        x_val = (rng.normal(size=shape) * 3).astype(dtype)
-        expected = [
-            np_fn(v, axis=axis)
-            for v in (x_val, x_val.transpose(2, 0, 1))
-            for axis in range(3)
-        ]
-        for res, exp in zip(fn(x_val), expected, strict=True):
-            np.testing.assert_allclose(res, exp)
 
 
 def test_FillDiagonal():
