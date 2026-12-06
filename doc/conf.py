@@ -6,6 +6,7 @@ import pytensor
 from pathlib import Path
 
 sys.path.insert(0, str(Path("..").resolve() / "scripts"))
+sys.path.insert(0, str(Path("..").resolve()))
 
 # General configuration
 # ---------------------
