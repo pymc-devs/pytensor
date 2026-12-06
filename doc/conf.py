@@ -98,10 +98,6 @@ exclude_patterns = [
     "library/d3viz/index.ipynb",
 ]
 
-# The reST default role (used for this markup: `text`) to use for all
-# documents.
-default_role = "py:obj"
-
 # If true, '()' will be appended to :func: etc. cross-reference text.
 # add_function_parentheses = True
 
