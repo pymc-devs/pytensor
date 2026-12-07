@@ -1,13 +1,18 @@
+from functools import partial
+
 import numpy as np
 
 from pytensor.gradient import DisconnectedType, disconnected_type
 from pytensor.graph.basic import Apply
 from pytensor.graph.op import Op
+from pytensor.tensor import TensorLike
 from pytensor.tensor import basic as ptb
 from pytensor.tensor.basic import as_tensor_variable
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.linalg.dtype_utils import linalg_output_dtype
-from pytensor.tensor.type import matrix
+from pytensor.tensor.reshape import join_dims, split_dims
+from pytensor.tensor.type import discrete_dtypes, matrix
+from pytensor.tensor.variable import TensorVariable
 
 
 class MatrixPinv(Op):
@@ -158,39 +163,9 @@ class MatrixInverse(Op):
 inv = matrix_inverse = Blockwise(MatrixInverse())
 
 
-class TensorInv(Op):
-    """
-    Class wrapper for tensorinv() function;
-    PyTensor utilization of numpy.linalg.tensorinv;
-    """
+def tensorinv(a: TensorLike, ind: int = 2) -> TensorVariable:
+    """Compute the inverse of a tensor with respect to a tensor contraction.
 
-    __props__ = ("ind",)
-
-    def __init__(self, ind=2):
-        self.ind = ind
-
-    def make_node(self, a):
-        a = as_tensor_variable(a)
-        # `tensorinv` rotates the axes: the last `ndim - ind` dims come first.
-        out_shape = a.type.shape[self.ind :] + a.type.shape[: self.ind]
-        out = a.type.clone(shape=out_shape)()
-        return Apply(self, [a], [out])
-
-    def perform(self, node, inputs, outputs):
-        (a,) = inputs
-        (x,) = outputs
-        x[0] = np.linalg.tensorinv(a, self.ind)
-
-    def infer_shape(self, node, shapes):
-        sp = shapes[0][self.ind :] + shapes[0][: self.ind]
-        return [sp]
-
-
-def tensorinv(a, ind=2):
-    """
-    PyTensor utilization of numpy.linalg.tensorinv;
-
-    Compute the 'inverse' of an N-dimensional array.
     The result is an inverse for `a` relative to the tensordot operation
     ``tensordot(a, b, ind)``, i. e., up to floating-point accuracy,
     ``tensordot(tensorinv(a), a, ind)`` is the "identity" tensor for the
@@ -198,7 +173,7 @@ def tensorinv(a, ind=2):
 
     Parameters
     ----------
-    a : array_like
+    a : TensorLike
         Tensor to 'invert'. Its shape must be 'square', i. e.,
         ``prod(a.shape[:ind]) == prod(a.shape[ind:])``.
     ind : int, optional
@@ -207,7 +182,7 @@ def tensorinv(a, ind=2):
 
     Returns
     -------
-    b : ndarray
+    b : TensorVariable
         `a`'s tensordot inverse, shape ``a.shape[ind:] + a.shape[:ind]``.
 
     Raises
@@ -215,4 +190,24 @@ def tensorinv(a, ind=2):
     LinAlgError
         If `a` is singular or not 'square' (in the above sense).
     """
-    return TensorInv(ind)(a)
+    if ind <= 0:
+        raise ValueError("ind must be a positive integer")
+
+    a = as_tensor_variable(a)
+    shape = tuple(a.shape)
+    left_shape, right_shape = shape[:ind], shape[ind:]
+    n_left = len(left_shape)
+
+    if a.dtype in discrete_dtypes:
+        a = a.astype("float64")
+
+    packed = join_dims(a, start_axis=n_left)
+    packed = join_dims(packed, n_axes=n_left)
+    inverse = inv(packed)
+    inverse = split_dims(inverse, right_shape)
+    return split_dims(inverse, left_shape, axis=-1)
+
+
+def TensorInv(ind=2):
+    """Return a tensor inverse callable with a preset split axis."""
+    return partial(tensorinv, ind=ind)
