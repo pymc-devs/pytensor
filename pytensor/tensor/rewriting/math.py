@@ -2567,6 +2567,12 @@ def local_mul_zero(fgraph, node):
 def local_div_to_reciprocal(fgraph, node):
     numerator, denominator = node.inputs
     if isinstance(numerator, TensorConstant) and numerator.unique_value == 1.0:
+        # All-discrete division can compute in double before casting to floatX.
+        all_discrete = (
+            numerator.dtype in discrete_dtypes and denominator.dtype in discrete_dtypes
+        )
+        if not all_discrete:
+            denominator = denominator.astype(node.outputs[0].dtype)
         new_out = reciprocal(denominator)
         return [
             broadcast_like_elemwise(

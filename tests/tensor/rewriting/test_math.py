@@ -113,6 +113,7 @@ from pytensor.tensor.rewriting.math import (
     local_careduce_of_dimshuffle,
     local_div_by_one,
     local_div_switch_sink,
+    local_div_to_reciprocal,
     local_grad_log_erfc_neg,
     local_greedy_distributor,
     local_log_sqrt_sqr,
@@ -4115,7 +4116,7 @@ def test_local_useless_adds():
 
 
 def test_local_div_to_reciprocal():
-    # XXX TODO: This does *not* test `local_div_to_reciprocal`!
+    # A runtime-sized numerator preserves the division's broadcast shape.
     num_len_s = lscalar("num_len")
     denom_s = scalar("denom")
 
@@ -4129,6 +4130,15 @@ def test_local_div_to_reciprocal():
     out_val = f(3, 2.0)
     assert out_val.shape == (1, 3)
     utt.assert_allclose(out_val, 0.5)
+
+    # A wider numerator must determine the precision of the reciprocal.
+    x = fvector("x")
+    out = pt.constant([1.0], dtype="float64") / x
+    result = RewriteTester(
+        [x], [out], include=None, custom_rewrite=local_div_to_reciprocal
+    )
+    result.assert_graph(reciprocal(x.astype("float64")))
+    result.assert_eval(np.array([3, 1e-40], dtype="float32"), rtol=1e-14)
 
 
 class TestIntDivByOne:
