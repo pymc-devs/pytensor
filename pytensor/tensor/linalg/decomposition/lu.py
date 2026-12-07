@@ -253,7 +253,8 @@ class LUFactor(Op):
                 f"LU only allowed on matrix (2-D) inputs, got {A.type.ndim}-D input"
             )
 
-        LU = matrix(shape=A.type.shape, dtype=A.type.dtype)
+        out_dtype = linalg_output_dtype(A.type.dtype)
+        LU = matrix(shape=A.type.shape, dtype=out_dtype)
         pivots = vector(shape=(A.type.shape[0],), dtype="int32")
 
         return Apply(self, [A], [LU, pivots])
@@ -275,7 +276,7 @@ class LUFactor(Op):
 
         # Quick return for empty arrays
         if A.size == 0:
-            outputs[0][0] = np.empty_like(A)
+            outputs[0][0] = np.empty_like(A, dtype=node.outputs[0].dtype)
             outputs[1][0] = np.array([], dtype=np.int32)
             return
 

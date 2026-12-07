@@ -127,11 +127,11 @@ def mlx_funcify_Eigvalsh(op, node, **kwargs):
 
 @mlx_funcify.register(LUFactor)
 def mlx_funcify_LUFactor(op, node, **kwargs):
-    A_dtype = getattr(mx, node.inputs[0].dtype)
+    out_dtype = getattr(mx, node.outputs[0].dtype)
 
     def lu_factor(a):
         lu, pivots = mx.linalg.lu_factor(
-            a.astype(dtype=A_dtype, stream=mx.cpu), stream=mx.cpu
+            a.astype(dtype=out_dtype, stream=mx.cpu), stream=mx.cpu
         )
         return lu, pivots.astype(mx.int32, stream=mx.cpu)
 

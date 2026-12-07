@@ -366,7 +366,7 @@ def numba_funcify_LUFactor(op, node, **kwargs):
 
         return LU, piv
 
-    cache_version = 4
+    cache_version = 5
     return lu_factor, cache_version
 
 
