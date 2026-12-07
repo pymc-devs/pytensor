@@ -8,7 +8,6 @@ from pytensor.graph.replace import clone_replace
 from pytensor.tensor.basic import arange
 from pytensor.tensor.linalg import (
     MatrixInverse,
-    TensorInv,
     matrix_inverse,
     pinv,
     tensorinv,
@@ -162,27 +161,7 @@ def test_inverse_grad():
     utt.verify_grad(matrix_inverse, [r], rng=np.random)
 
 
-class TestTensorInv(utt.InferShapeTester):
-    def setup_method(self):
-        super().setup_method()
-        self.A = tensor4("A", dtype=config.floatX)
-        self.B = tensor3("B", dtype=config.floatX)
-        self.a = np.random.random((4, 6, 8, 3)).astype(config.floatX)
-        self.b = np.random.random((2, 15, 30)).astype(config.floatX)
-        self.b1 = np.random.random((30, 2, 15)).astype(
-            config.floatX
-        )  # for ind=1 since we need prod(b1.shape[:ind]) == prod(b1.shape[ind:])
-
-    def test_infer_shape(self):
-        A = self.A
-        Ai = tensorinv(A)
-        self._compile_and_check(
-            [A],  # pytensor.function inputs
-            [Ai],  # pytensor.function outputs
-            [self.a],  # value to substitute
-            TensorInv,
-        )
-
+class TestTensorInv:
     def test_static_shape(self):
         # `tensorinv` rotates the axes, so the input's shape must not leak
         # unrotated into the output's static shape.
@@ -191,21 +170,32 @@ class TestTensorInv(utt.InferShapeTester):
         assert tensorinv(A, ind=1).type.shape == (6, 8, 3, 4)
 
     def test_eval(self):
-        A = self.A
+        A = tensor4("A", dtype=config.floatX)
+        a = np.random.random((4, 6, 8, 3)).astype(config.floatX)
         Ai = tensorinv(A)
-        n_ainv = np.linalg.tensorinv(self.a)
+        n_ainv = np.linalg.tensorinv(a)
         tf_a = function([A], [Ai])
-        t_ainv = tf_a(self.a)
+        t_ainv = tf_a(a)
         assert _allclose(n_ainv, t_ainv)
 
-        B = self.B
+        B = tensor3("B", dtype=config.floatX)
+        b = np.random.random((2, 15, 30)).astype(config.floatX)
+        b1 = np.random.random((30, 2, 15)).astype(config.floatX)
         Bi = tensorinv(B)
         Bi1 = tensorinv(B, ind=1)
-        n_binv = np.linalg.tensorinv(self.b)
-        n_binv1 = np.linalg.tensorinv(self.b1, ind=1)
+        n_binv = np.linalg.tensorinv(b)
+        n_binv1 = np.linalg.tensorinv(b1, ind=1)
         tf_b = function([B], [Bi])
         tf_b1 = function([B], [Bi1])
-        t_binv = tf_b(self.b)
-        t_binv1 = tf_b1(self.b1)
+        t_binv = tf_b(b)
+        t_binv1 = tf_b1(b1)
         assert _allclose(t_binv, n_binv)
         assert _allclose(t_binv1, n_binv1)
+
+        c = (2 * np.eye(6, dtype="int16")).reshape(2, 3, 6)
+        C = tensor3("C", dtype="int16")
+        Ci = tensorinv(C)
+        expected = np.linalg.tensorinv(c)
+        actual = function([C], Ci)(c)
+        assert Ci.dtype == actual.dtype == expected.dtype
+        np.testing.assert_array_equal(actual, expected)
