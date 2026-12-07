@@ -2742,7 +2742,7 @@ def roll(x, shift, axis=None):
 
     _x = as_tensor_variable(x)
     if axis is None:
-        if _x.ndim > 1:
+        if _x.ndim != 1:
             y = _x.flatten()
             return roll(y, shift, axis=0).reshape(_x.shape)
         else:
