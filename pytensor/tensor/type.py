@@ -379,13 +379,18 @@ class TensorType(CType[np.ndarray], HasDataType, HasShape):
         r = np.all(a_eq_b)
         if r:
             return True
+        if a.dtype.kind in "biu":
+            return False
         # maybe the trouble is that there are NaNs
         a_missing = np.isnan(a)
         if a_missing.any():
+            if a.dtype.kind == "c" or b.dtype.kind == "c":
+                return np.array_equal(
+                    a.real, b.real, equal_nan=True
+                ) and np.array_equal(a.imag, b.imag, equal_nan=True)
             b_missing = np.isnan(b)
-            return np.all(a_eq_b + (a_missing == b_missing))
-        else:
-            return False
+            return np.all(a_eq_b | (a_missing & b_missing))
+        return False
 
     @staticmethod
     def values_eq_approx(
