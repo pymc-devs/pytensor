@@ -3585,6 +3585,22 @@ class TestLocalSumProd:
         result.assert_graph(pt.specify_shape(reduce_op(axis=0)(b), 3))
         result.assert_eval(b_val)
 
+    def test_local_careduce_of_alloc_empty_boolean(self):
+        x = pt.scalar("x", dtype="bool")
+        n = lscalar("n")
+        repeated = pt.alloc(x, n)
+        result = RewriteTester(
+            [x, n], [pt.any(repeated), pt.all(repeated)], **self.careduce_cfg
+        )
+        empty = pt.eq(n, 0)
+        result.assert_graph(
+            pt.switch(empty, np.bool_(False), x),
+            pt.switch(empty, np.bool_(True), x),
+        )
+        result.assert_eval(np.bool_(True), 0)
+        result.assert_eval(np.bool_(False), 0)
+        result.assert_eval(np.bool_(True), 2)
+
     def test_local_careduce_of_alloc_prod_without_zeros(self):
         # ProdWithoutZeros follows Prod's value ** size rule for a broadcast axis
         # (a repeated zero stays zero). The input has a zero so its zero handling

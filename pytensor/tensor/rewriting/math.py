@@ -2385,7 +2385,7 @@ def local_careduce_of_dimshuffle(fgraph, node):
     return [node.op.clone(axis=new_axis)(x)]
 
 
-@register_specialize
+@register_specialize("shape_unsafe")
 @node_rewriter([Sum, Prod, ProdWithoutZeros, Max, Min, All, Any])
 def local_careduce_of_alloc(fgraph, node):
     """
@@ -2400,8 +2400,8 @@ def local_careduce_of_alloc(fgraph, node):
     where ``x`` is broadcastable) repeats the same value. Reducing such an axis
     is a multiplication (``Sum``) or power (``Prod``/``ProdWithoutZeros``) by the
     axis size, and a no-op for idempotent reductions (``Max``/``Min``/``All``/
-    ``Any``). Reduced axes where ``x`` holds real data are reduced on ``x``
-    itself. Kept axes - including broadcast ones that aren't reduced - are
+    ``Any``) on nonempty axes. Axes where ``x`` holds real data are reduced on
+    ``x`` itself. Kept axes - including broadcast ones that aren't reduced - are
     re-materialized by an alloc on the output.
     """
     match node.inputs[0].owner_op_and_inputs:
@@ -2437,8 +2437,7 @@ def local_careduce_of_alloc(fgraph, node):
 
     # The remaining reduced axes are pure broadcasts of ``value``. ``Sum`` turns
     # them into a multiplication by their size, ``Prod``/``ProdWithoutZeros``
-    # into a power; idempotent reductions (max/min/all/any) are unaffected, as
-    # repeating a value doesn't change its maximum, minimum, or truth.
+    # into a power. A positive repeat count leaves max/min/all/any unchanged.
     size_shapes = [shapes[a] for a in axis if a < offset or value_bcast[a - offset]]
     if size_shapes and isinstance(node.op, Sum | Prod | ProdWithoutZeros):
         size = variadic_mul(*size_shapes)
@@ -2454,12 +2453,16 @@ def local_careduce_of_alloc(fgraph, node):
             # An empty ProdWithoutZeros reduction is 0, not 1
             value = switch(eq(size, 0), 0, value**size)
 
-    # With `initial`, a broadcast axis that is empty at runtime makes the result `initial`
-    if size_shapes and getattr(node.op, "initial", False):
+    # Empty max/min without initial raise, so dropping their axes is shape_unsafe.
+    has_initial = getattr(node.op, "initial", False)
+    if size_shapes and (has_initial or isinstance(node.op, All | Any)):
         dtype = node.outputs[0].dtype
+        empty_value = (
+            node.op.initial_value(dtype) if has_initial else node.op.scalar_op.identity
+        )
         value = switch(
             eq(variadic_mul(*size_shapes), 0),
-            np.asarray(node.op.initial_value(dtype), dtype=dtype),
+            np.asarray(empty_value, dtype=dtype),
             value,
         )
 
