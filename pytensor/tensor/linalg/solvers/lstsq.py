@@ -7,7 +7,7 @@ from pytensor.graph.op import Op
 from pytensor.tensor.basic import as_tensor_variable, moveaxis
 from pytensor.tensor.linalg.solvers.general import solve
 from pytensor.tensor.reshape import join_dims, split_dims
-from pytensor.tensor.type import dmatrix, dvector, iscalar
+from pytensor.tensor.type import discrete_dtypes, iscalar, matrix, vector
 
 
 class Lstsq(Op):
@@ -25,14 +25,23 @@ class Lstsq(Op):
         x = as_tensor_variable(x)
         y = as_tensor_variable(y)
         rcond = as_tensor_variable(rcond)
+
+        # NumPy's linalg promotion treats discrete operands as float64.
+        solution_dtype = np.result_type(
+            "float64" if x.dtype in discrete_dtypes else x.dtype,
+            "float64" if y.dtype in discrete_dtypes else y.dtype,
+        ).name
+        real_dtype = np.finfo(solution_dtype).dtype.name
+        solution = (vector if y.ndim == 1 else matrix)(dtype=solution_dtype)
+
         return Apply(
             self,
             [x, y, rcond],
             [
-                dvector() if y.ndim == 1 else dmatrix(),
-                dvector(),
+                solution,
+                vector(dtype=real_dtype),
                 iscalar(),
-                dvector(),
+                vector(dtype=real_dtype),
             ],
         )
 

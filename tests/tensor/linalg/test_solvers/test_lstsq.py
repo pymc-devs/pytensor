@@ -117,6 +117,19 @@ class TestLstsq:
             np.linalg.lstsq(a_value, b_vec_value, -1),
         )
 
+        a_complex = matrix("a_complex", dtype="complex64")
+        b_real = vector("b_real", dtype="float32")
+        a_complex_value = np.complex64(1j) * a_value.astype("float32")
+        b_real_value = b_vec_value.astype("float32")
+        outputs = lstsq(a_complex, b_real, rcond)
+        f = function([a_complex, b_real, rcond], outputs)
+        expected = np.linalg.lstsq(a_complex_value, b_real_value, -1)
+
+        assert [out.dtype for out in outputs] == [out.dtype.name for out in expected]
+        np.testing.assert_equal(
+            tuple(f(a_complex_value, b_real_value, -1)), expected, strict=True
+        )
+
     def test_wrong_coefficient_matrix(self):
         x = vector()
         y = vector()
