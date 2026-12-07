@@ -15,3 +15,13 @@ def test_add_broadcast_nonzero_scalar_breaks_zero_pattern(key):
     _, af = make_fgraph(add_with_nonzero, add_with_zero)
     assert af.get(add_with_nonzero, key) == FactState.UNKNOWN
     assert af.check(add_with_zero, key)
+
+
+def test_mul_broadcast_matrix_axis_breaks_triangularity():
+    column = pt.eye(2, 1)
+    expanded = pt.matrix("matrix", shape=(2, 2)) * column
+    batched = pt.tensor3("batch", shape=(3, 2, 1)) * column
+
+    _, af = make_fgraph(expanded, batched)
+    assert af.get(expanded, LOWER_TRIANGULAR) is FactState.UNKNOWN
+    assert af.check(batched, LOWER_TRIANGULAR)
