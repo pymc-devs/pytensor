@@ -100,12 +100,13 @@ def jax_funcify_LU(op, **kwargs):
 
 
 @jax_funcify.register(LUFactor)
-def jax_funcify_LUFactor(op, **kwargs):
+def jax_funcify_LUFactor(op, node, **kwargs):
     overwrite_a = op.overwrite_a
+    out_dtype = node.outputs[0].dtype
 
     def lu_factor(a):
         return jax.scipy.linalg.lu_factor(
-            a, check_finite=False, overwrite_a=overwrite_a
+            a.astype(out_dtype), check_finite=False, overwrite_a=overwrite_a
         )
 
     return lu_factor

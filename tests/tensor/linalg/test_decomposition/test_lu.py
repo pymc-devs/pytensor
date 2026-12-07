@@ -124,6 +124,19 @@ def test_lu_factor():
         rng=rng,
     )
 
+    A = matrix(dtype="int16")
+    A_val = np.array([[2, 1], [1, 2]], dtype=A.dtype)
+    LU, pivots = lu_factor(A)
+    expected = scipy.linalg.lu_factor(A_val)
+    assert LU.dtype == expected[0].dtype
+
+    f = function([A], [LU, pivots])
+    np.testing.assert_equal(tuple(f(A_val)), expected, strict=True)
+
+    LU_empty, _ = f(np.empty((0, 0), dtype=A.dtype))
+    assert LU_empty.shape == (0, 0)
+    assert LU_empty.dtype == LU.dtype
+
 
 def test_lu_factor_empty():
     A = matrix()
