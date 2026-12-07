@@ -214,6 +214,14 @@ class TestSubtensorDiagonalPreservation:
         _, af = make_fgraph(y)
         assert af.check(y, DIAGONAL)
 
+    def test_set_with_repeated_batch_and_row_index_is_unknown(self):
+        x = pt.tensor("x", shape=(3, 5, 5))
+        i = pt.iscalar("i")
+        v = pt.vector("v", shape=(5,))
+        y = rewrite_graph(assume(x, diagonal=True)[i, i].set(v), include=["merge"])
+        _, af = make_fgraph(y)
+        assert af.get(y, DIAGONAL) is FactState.UNKNOWN
+
     def test_set_off_diagonal_entries_is_unknown(self):
         d = pt.eye(5)
         v = pt.vector("v", shape=(5,))
