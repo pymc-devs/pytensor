@@ -26,7 +26,7 @@ from pytensor.scalar import xor as scalar_xor
 from pytensor.tensor import as_tensor_variable
 from pytensor.tensor.basic import get_scalar_constant_value, second
 from pytensor.tensor.elemwise import CAReduce, DimShuffle, Elemwise
-from pytensor.tensor.math import Any, Sum, exp
+from pytensor.tensor.math import Any, Sum, _get_atol_rtol, exp
 from pytensor.tensor.math import all as pt_all
 from pytensor.tensor.math import any as pt_any
 from pytensor.tensor.math import sum as pt_sum
@@ -569,10 +569,13 @@ class TestCAReduce(unittest_tools.InferShapeTester):
                     f"Test for CAReduce with scalar_op {scalar_op} not implemented"
                 )
 
+            f_xv = f(xv)
             if test_nan:
-                assert self.type.values_eq(f(xv), zv), (f(xv), zv)
+                atol, rtol = _get_atol_rtol(zv, f_xv)
+                np.testing.assert_allclose(
+                    f_xv, zv, atol=atol, rtol=rtol, equal_nan=True, strict=True
+                )
             else:
-                f_xv = f(xv)
                 assert f_xv.shape == zv.shape, (f_xv, zv)
                 utt.assert_allclose(zv, f_xv)
 

@@ -207,6 +207,13 @@ def test_may_share_memory():
     assert res is False
 
 
+def test_tensor_values_eq_complex_nan():
+    a = np.array([complex(np.nan, 1)])
+    assert TensorType.values_eq(a, a.copy())
+    assert not TensorType.values_eq(a, np.array([complex(np.nan, 2)]))
+    assert not TensorType.values_eq(a, np.array([complex(1, np.nan)]))
+
+
 def test_tensor_values_eq_approx():
     # test, inf, -inf and nan equal themselves
     a = np.asarray([-np.inf, -1, 0, 1, np.inf, np.nan])

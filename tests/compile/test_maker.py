@@ -423,6 +423,10 @@ class TestFunction:
         with pytest.raises(TypeError):
             h(0, [0.1])
 
+        np.testing.assert_array_equal(g(0, [np.nan, 1.0]), [np.nan, 1.0])
+        with pytest.raises(TypeError):
+            g(0, [np.nan, 0.1])
+
         # For the scalar: OK if allow_input_downcast is True,
         # or None and floatX==float32
         assert np.allclose(f(0.1, [0]), 0.1)
