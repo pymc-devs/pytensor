@@ -64,6 +64,17 @@ def test_solve_continuous_sylvester(shape: tuple[int], use_complex: bool):
     )
 
 
+def test_solve_sylvester_empty():
+    A, B, Q = pt.matrices("A", "B", "Q")
+    fn = function([A, B, Q], solve_sylvester(A, B, Q))
+
+    for m, n in [(0, 2), (2, 0)]:
+        A_val = np.eye(m, dtype=config.floatX)
+        B_val = np.eye(n, dtype=config.floatX)
+        Q_val = np.empty((m, n), dtype=config.floatX)
+        assert fn(A_val, B_val, Q_val).shape == Q_val.shape
+
+
 @pytest.mark.parametrize("shape", [(5, 5), (5, 5, 5)], ids=["matrix", "batched"])
 @pytest.mark.parametrize("use_complex", [False, True], ids=["float", "complex"])
 def test_solve_continuous_sylvester_grad(shape: tuple[int], use_complex):
