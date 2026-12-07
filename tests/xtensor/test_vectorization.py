@@ -148,6 +148,11 @@ class TestVectorizeGraph:
         )
         assert_equal_computations([out_vec], [expected])
 
+        x_unbatched = x.type("x_unbatched")
+        [out_vec] = vectorize_graph([out], {x: x_unbatched, y: y_unbatched})
+        expected = as_xtensor(y_unbatched[2:], dims=("b",)) + x_unbatched
+        assert_equal_computations([out_vec], [expected])
+
     def test_mixed_type_inputs_complex_broadcasting(self):
         a = xtensor("a", dims=("a",), shape=(3,))
         b = xtensor("b", dims=("b"), shape=(5,))

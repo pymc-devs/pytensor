@@ -393,7 +393,7 @@ def _vectorize_xnode(
     return op.vectorize_node(node, *batched_inputs, new_dim=new_dim)
 
 
-def _vectorize_single_dim(outputs, replace, new_dim: str):
+def _vectorize_single_dim(outputs, replace, new_dim: str | None):
     inputs = truncated_graph_inputs(outputs, ancestors_to_include=replace.keys())
     new_inputs = [replace.get(inp, inp) for inp in inputs]
 
@@ -639,6 +639,11 @@ def vectorize_graph(
     del replace
 
     seq_vect_outputs = seq_outputs
+    if not new_dims and aligned_replace:
+        seq_vect_outputs = _vectorize_single_dim(
+            seq_outputs, aligned_replace, new_dim=None
+        )
+
     remaining_new_dims = list(new_dims)
     while remaining_new_dims:
         new_dim = remaining_new_dims.pop()
