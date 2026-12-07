@@ -1688,6 +1688,9 @@ def test_take_basic():
     with pytest.raises(TypeError):
         take(matrix(), lvector(), axis=lscalar())
 
+    with pytest.raises(np.exceptions.AxisError):
+        take(matrix(), lvector(), axis=-3)
+
 
 @pytest.mark.parametrize(
     "a_shape, index, axis, mode",
