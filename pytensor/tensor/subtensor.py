@@ -6,7 +6,7 @@ from itertools import chain, groupby, zip_longest
 from typing import TypeVar, cast, overload
 
 import numpy as np
-from numpy.lib.array_utils import normalize_axis_tuple
+from numpy.lib.array_utils import normalize_axis_index, normalize_axis_tuple
 
 import pytensor
 from pytensor import scalar as ps
@@ -2923,8 +2923,8 @@ def take(a, indices, axis=None, mode="raise"):
     if axis is None:
         a = a.flatten()
         axis = 0
-    elif axis < 0:
-        axis += a.ndim
+    else:
+        axis = normalize_axis_index(axis, a.ndim)
 
     if mode == "clip":
         indices = clip(indices, 0, a.shape[axis] - 1)
