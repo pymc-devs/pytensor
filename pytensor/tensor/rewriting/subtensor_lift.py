@@ -1226,6 +1226,39 @@ def local_subtensor_of_join(fgraph, node):
     axis = join_var.owner.op.axis
     idx_tuple = indices_from_subtensor(idx, node.op.idx_list)
     if _axis_is_indexed_by_basic_index(idx_tuple, axis):
+        axis_idx = idx_tuple[axis]
+        if isinstance(axis_idx, Constant):
+            shapes = [component.type.shape for component in join_components]
+            # Removing Join must not suppress its non-join dimension checks.
+            compatible_shapes = all(
+                all(
+                    shape[dim] is not None and shape[dim] == shapes[0][dim]
+                    for shape in shapes
+                )
+                for dim in range(join_var.ndim)
+                if dim != axis
+            )
+            sizes = [shape[axis] for shape in shapes]
+            if compatible_shapes and all(size is not None for size in sizes):
+                index = int(axis_idx.data)
+                if index < 0:
+                    index += sum(sizes)
+                if index >= 0:
+                    for component, size in zip(join_components, sizes, strict=True):
+                        if index < size:
+                            # A discarded computed input may perform validation.
+                            if any(
+                                other.owner is not None
+                                for other in join_components
+                                if other is not component
+                            ):
+                                break
+                            new_indices = list(idx_tuple)
+                            new_indices[axis] = index
+                            out = component[tuple(new_indices)].astype(old_out.dtype)
+                            copy_stack_trace(old_out, out)
+                            return [out]
+                        index -= size
         return _lift_subtensor_non_axis(
             local_subtensor_lift_rewrite=local_subtensor_of_join,
             fgraph=fgraph,

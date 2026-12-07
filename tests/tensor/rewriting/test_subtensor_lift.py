@@ -64,6 +64,7 @@ from pytensor.tensor.rewriting.subtensor_lift import (
     local_subtensor_of_adv_subtensor,
     local_subtensor_of_batch_dims,
     local_subtensor_of_expand_dims,
+    local_subtensor_of_join,
     local_subtensor_shape_constant,
 )
 from pytensor.tensor.shape import Shape_i, SpecifyShape, _shape
@@ -1094,10 +1095,9 @@ class TestLocalSubtensorMakeVector:
             lambda x, y: concatenate([x, y], axis=1)[0, 1:],
             lambda x, y: concatenate([x[0], y[0]], axis=0)[1:],
         ),
-        # Not supported, indexing on axis of concatenation
         (
             lambda x, y: concatenate([x, y], axis=0)[0],
-            lambda x, y: concatenate([x, y], axis=0)[0],
+            lambda x, y: x[0],
         ),
         (
             lambda x, y: concatenate([x, y], axis=1)[:, 1:],
@@ -1119,9 +1119,138 @@ def test_local_subtensor_of_join(original_fn, expected_fn):
         [expected_opt_out, opt_out], print_type=True
     )
     np.testing.assert_allclose(
-        opt_out.eval({x: x_test, y: y_test}, mode=NO_OPTIMIZATION_MODE),
+        opt_out.eval(
+            {x: x_test, y: y_test}, mode=NO_OPTIMIZATION_MODE, on_unused_input="ignore"
+        ),
         out.eval({x: x_test, y: y_test}, mode=NO_OPTIMIZATION_MODE),
     )
+
+
+@pytest.mark.parametrize(
+    "idx, component, offset",
+    [
+        (0, 0, 0),
+        (1, 0, 1),
+        (2, 2, 0),
+        (4, 2, 2),
+        (-1, 2, 2),
+        (-3, 2, 0),
+        (-4, 0, 1),
+        (-5, 0, 0),
+    ],
+)
+def test_join_axis_constant_index(idx, component, offset):
+    xs = [pt.matrix(f"x{i}", shape=(size, 4)) for i, size in enumerate((2, 0, 3))]
+    out = concatenate(xs, axis=0)[idx]
+    result = RewriteTester(
+        xs, [out], include=None, custom_rewrite=local_subtensor_of_join
+    )
+    result.assert_graph(xs[component][offset])
+    result.assert_eval(
+        *(np.arange(size * 4, dtype="float64").reshape(size, 4) for size in (2, 0, 3))
+    )
+
+
+def test_join_axis_last_dimension_broadcasting():
+    x = pt.tensor("x", shape=(1, 2, 1))
+    y = pt.tensor("y", shape=(1, 3, 1))
+    out = concatenate([x, y], axis=-1 - 1)[:, -1, :]
+    result = RewriteTester(
+        [x, y], [out], include=None, custom_rewrite=local_subtensor_of_join
+    )
+    result.assert_graph(y[:, 2, :])
+    assert result.rewr_fg.outputs[0].type.shape == out.type.shape == (1, 1)
+    result.assert_eval(np.ones((1, 2, 1)), np.arange(3.0).reshape(1, 3, 1))
+
+
+@pytest.mark.parametrize("idx", [5, -6])
+def test_join_axis_out_of_bounds(idx):
+    x, y = (pt.matrix(name, shape=(2, 3)) for name in ("x", "y"))
+    out = concatenate([x, y], axis=0)[idx]
+    result = RewriteTester(
+        [x, y], [out], include=None, custom_rewrite=local_subtensor_of_join
+    )
+    result.assert_graph(out)
+    for fn in (result.orig_fn, result.rewr_fn):
+        with pytest.raises(IndexError):
+            fn(np.ones((2, 3)), np.ones((2, 3)))
+
+
+def test_join_axis_dtype_and_other_index():
+    x = pt.tensor("x", dtype="int32", shape=(2, 3))
+    y = pt.tensor("y", dtype="float64", shape=(2, 3))
+    out = concatenate([x, y], axis=0)[1, 1:]
+    result = RewriteTester(
+        [x, y], [out], include=None, custom_rewrite=local_subtensor_of_join
+    )
+    result.assert_graph(x[1, 1:].astype("float64"), strict_dtype=True)
+    result.assert_eval(np.arange(6, dtype="int32").reshape(2, 3), np.ones((2, 3)))
+
+
+def test_join_axis_fallbacks():
+    x = pt.matrix("x", shape=(2, None))
+    y = pt.matrix("y", shape=(2, None))
+    out = concatenate([x, y], axis=0)[0]
+    result = RewriteTester(
+        [x, y], [out], include=None, custom_rewrite=local_subtensor_of_join
+    )
+    result.assert_graph(out)
+    for fn in (result.orig_fn, result.rewr_fn):
+        with pytest.raises(ValueError):
+            fn(np.ones((2, 3)), np.ones((2, 4)))
+    a = pt.matrix("a", shape=(None, 3))
+    b = pt.matrix("b", shape=(2, 3))
+    for indexed in (concatenate([a, b], axis=0)[0], concatenate([a, b], axis=0)[-1]):
+        RewriteTester(
+            [a, b], [indexed], include=None, custom_rewrite=local_subtensor_of_join
+        ).assert_graph(indexed)
+    i = pt.iscalar("i")
+    out = concatenate([a, b], axis=0)[i]
+    RewriteTester(
+        [a, b, i], [out], include=None, custom_rewrite=local_subtensor_of_join
+    ).assert_graph(out)
+
+
+def test_join_axis_preserves_discarded_input_validation():
+    x = pt.matrix("x", shape=(2, 3))
+    y = pt.matrix("y")
+    checked_y = pt.specify_shape(y, (2, 3))
+    out = concatenate([x, checked_y], axis=0)[0]
+    result = RewriteTester(
+        [x, y], [out], include=None, custom_rewrite=local_subtensor_of_join
+    )
+    result.assert_graph(out)
+    for fn in (result.orig_fn, result.rewr_fn):
+        with pytest.raises(AssertionError):
+            fn(np.ones((2, 3)), np.ones((2, 4)))
+
+
+@pytest.mark.parametrize("mode", ["NUMBA", "CVM"])
+def test_join_axis_compilation_backends(mode):
+    x = pt.matrix("x", shape=(2, 3))
+    y = pt.matrix("y", shape=(3, 3))
+    out = concatenate([x, y], axis=0)[-1]
+    result = RewriteTester(
+        [x, y], [out], include=None, custom_rewrite=local_subtensor_of_join
+    )
+    result.assert_graph(y[2])
+    fn = function(
+        result.rewr_fg.inputs,
+        result.rewr_fg.outputs,
+        mode=mode,
+        on_unused_input="ignore",
+    )
+    values = (np.arange(6.0).reshape(2, 3), np.arange(9.0).reshape(3, 3))
+    np.testing.assert_array_equal(fn(*values)[0], result.orig_fn(*values)[0])
+
+
+def test_join_axis_multiple_clients():
+    x, y = (pt.matrix(name, shape=(2, 3)) for name in ("x", "y"))
+    joined = concatenate([x, y], axis=0)
+    outputs = [joined[0], joined[-1]]
+    RewriteTester(
+        [x, y], outputs, include=None, custom_rewrite=local_subtensor_of_join
+    ).assert_graph(*outputs)
 
 
 def test_local_subtensor_shape_constant():
