@@ -72,12 +72,14 @@ class TRSYL(Op):
         (trsyl,) = scipy_linalg.get_lapack_funcs(("trsyl",), (A, B, C))
 
         if A.size == 0 or B.size == 0:
-            return np.empty_like(C, dtype=out_dtype)
+            X[0] = np.empty_like(C, dtype=out_dtype)
+            return
 
         Y, scale, info = trsyl(A, B, C, overwrite_c=self.overwrite_c)
 
         if info < 0:
-            return np.full_like(C, np.nan, dtype=out_dtype)
+            X[0] = np.full_like(C, np.nan, dtype=out_dtype)
+            return
 
         Y *= scale
         X[0] = Y
