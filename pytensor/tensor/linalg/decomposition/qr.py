@@ -51,7 +51,7 @@ class QR(Op):
             case "r":
                 self.gufunc_signature = "(m,n)->(m,n)"
             case "raw":
-                self.gufunc_signature = "(m,n)->(n,m),(k),(m,n)"
+                self.gufunc_signature = "(m,n)->(m,n),(k),(k,n)"
             case _:
                 raise ValueError(
                     f"Invalid mode '{mode}'. Supported modes are 'full', 'economic', 'r', and 'raw'."
@@ -91,9 +91,9 @@ class QR(Op):
                 ]
             case "raw":
                 outputs = [
-                    tensor(shape=(M, M), dtype=out_dtype),
-                    tensor(shape=(K,), dtype=out_dtype),
                     tensor(shape=(M, N), dtype=out_dtype),
+                    tensor(shape=(K,), dtype=out_dtype),
+                    tensor(shape=(K, N), dtype=out_dtype),
                 ]
             case _:
                 raise NotImplementedError
@@ -124,9 +124,9 @@ class QR(Op):
             case "r":
                 R_shape = (M, N)
             case "raw":
-                Q_shape = (M, M)  # Actually this is H in this case
+                Q_shape = (M, N)  # Actually this is H in this case
                 tau_shape = (K,)
-                R_shape = (M, N)
+                R_shape = (K, N)
 
         if self.pivoting:
             P_shape = (N,)
@@ -348,8 +348,8 @@ def qr(
             - "economic" (or "reduced"): returns `Q` and `R` with dimensions `(M, K)` and `(K, N)`,
                                          where `K = min(M, N)`.
             - "r": returns only `R` with dimensions `(K, N)`.
-            - "raw": returns `H` and `tau` with dimensions `(N, M)` and `(K,)`, where `H` is the matrix of
-                     Householder reflections, and tau is the vector of Householder coefficients.
+            - "raw": returns `H`, `tau`, and `R` with dimensions `(M, N)`, `(K,)`, and `(K, N)`.
+                     `H` stores the packed Householder reflections and `tau` stores their coefficients.
 
     pivoting: bool, default False
         If True, also return a vector of rank-revealing permutations `P` such that `A[:, P] = QR`.
@@ -370,8 +370,11 @@ def qr(
         depending on whether a is real/complex. The determinant may be either +/- 1 in that case. If
         mode = 'raw', it is the matrix of Householder reflections. If mode = 'r', Q is not returned.
 
-    R or tau : TensorVariable, optional
-        Upper-triangular matrix. If mode = 'raw', it is the vector of Householder coefficients.
+    tau : TensorVariable, optional
+        Vector of Householder coefficients, returned in raw mode.
+
+    R : TensorVariable
+        Upper-triangular matrix.
 
     """
     # backwards compatibility from the numpy API

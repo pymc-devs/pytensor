@@ -411,15 +411,15 @@ def numba_funcify_QR(op, node, **kwargs):
                 R = np.zeros((m, n), dtype=out_dtype)
                 return R
             elif mode == "raw" and pivoting:
-                H = _full_fortran_order((m, m), 0, out_dtype)
+                H = _full_fortran_order((m, n), 0, out_dtype)
                 tau = np.zeros(k, dtype=out_dtype)
-                R = np.zeros((m, n), dtype=out_dtype)
+                R = np.zeros((k, n), dtype=out_dtype)
                 P = np.zeros(n, dtype=np.int32)
                 return H, tau, R, P
             else:
-                H = _full_fortran_order((m, m), 0, out_dtype)
+                H = _full_fortran_order((m, n), 0, out_dtype)
                 tau = np.zeros(k, dtype=out_dtype)
-                R = np.zeros((m, n), dtype=out_dtype)
+                R = np.zeros((k, n), dtype=out_dtype)
                 return H, tau, R
 
         if integer_input:
@@ -484,7 +484,7 @@ def numba_funcify_QR(op, node, **kwargs):
                 f"QR mode={mode}, pivoting={pivoting} not supported in numba mode."
             )
 
-    cache_version = 3
+    cache_version = 4
     return qr, cache_version
 
 

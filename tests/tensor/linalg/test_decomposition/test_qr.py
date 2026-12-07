@@ -23,14 +23,16 @@ from tests import unittest_tools as utt
 @pytest.mark.parametrize("pivoting", [True, False])
 def test_qr_modes(mode, names, pivoting):
     rng = np.random.default_rng(utt.fetch_seed())
-    A_val = rng.random((4, 4)).astype(config.floatX)
+    shape = (4, 3) if mode == "raw" else (4, 4)
+    A_val = rng.random(shape).astype(config.floatX)
 
     if pivoting:
         names = [*names, "pivots"]
 
     A = tensor("A", dtype=config.floatX, shape=(None, None))
 
-    f = function([A], qr(A, mode=mode, pivoting=pivoting))
+    outputs = qr(A, mode=mode, pivoting=pivoting)
+    f = function([A], outputs)
 
     outputs_pt = f(A_val)
     outputs_sp = scipy_linalg.qr(A_val, mode=mode, pivoting=pivoting)
@@ -38,6 +40,20 @@ def test_qr_modes(mode, names, pivoting):
     if mode == "raw":
         # The first output of scipy's qr is a tuple when mode is raw; flatten it for easier iteration
         outputs_sp = (*outputs_sp[0], *outputs_sp[1:])
+
+        expected_shapes = [out.shape for out in outputs_sp]
+        A_static = tensor("A_static", dtype=config.floatX, shape=shape)
+        static_outputs = qr(A_static, mode=mode, pivoting=pivoting)
+        assert [out.type.shape for out in static_outputs] == expected_shapes
+
+        shape_fn = function([A], [out.shape for out in outputs])
+        assert [tuple(out_shape) for out_shape in shape_fn(A_val)] == expected_shapes
+
+        empty = A_val[:, :0]
+        empty_sp = scipy_linalg.qr(empty, mode=mode, pivoting=pivoting)
+        assert [out.shape for out in f(empty)] == [
+            out.shape for out in (*empty_sp[0], *empty_sp[1:])
+        ]
     elif mode == "r" and not pivoting:
         # Here there's only one output from the pytensor function; wrap it in a list for iteration
         outputs_pt = [outputs_pt]
