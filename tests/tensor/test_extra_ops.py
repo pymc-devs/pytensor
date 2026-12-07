@@ -1411,6 +1411,13 @@ def test_linspace_retstep(dtype):
     np.testing.assert_allclose(actual_samples, expected_samples)
     np.testing.assert_allclose(actual_step, expected_step)
 
+    # Descending unsigned endpoints still give a negative step.
+    start = np.uint8(250)
+    _, unsigned_step = pt.linspace(start, np.uint8(1), num=3, retstep=True, dtype=dtype)
+    _, mixed_step = pt.linspace(start, np.bool_(True), num=3, retstep=True, dtype=dtype)
+    steps = function([], [unsigned_step, mixed_step])()
+    np.testing.assert_allclose(steps, [-124.5, -124.5])
+
 
 def test_concat_with_broadcast():
     rng = np.random.default_rng()

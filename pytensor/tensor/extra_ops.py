@@ -43,7 +43,13 @@ from pytensor.tensor.math import max as pt_max
 from pytensor.tensor.math import sum as pt_sum
 from pytensor.tensor.shape import Shape_i
 from pytensor.tensor.subtensor import advanced_inc_subtensor, set_subtensor
-from pytensor.tensor.type import TensorType, dvector, int_dtypes, integer_dtypes
+from pytensor.tensor.type import (
+    TensorType,
+    discrete_dtypes,
+    dvector,
+    int_dtypes,
+    integer_dtypes,
+)
 from pytensor.tensor.utils import normalize_reduce_axis, upcast_discrete_reduction_dtype
 from pytensor.tensor.variable import TensorVariable
 from pytensor.utils import LOCAL_BITWIDTH, PYTHON_INT_BITWIDTH
@@ -1602,6 +1608,10 @@ def _linspace_core(
     axis=0,
 ) -> TensorVariable | tuple[TensorVariable, TensorVariable]:
     div = (num - 1) if endpoint else num
+    # Promote discrete endpoints before subtraction to avoid wraparound.
+    if start.dtype in discrete_dtypes and stop.dtype in discrete_dtypes:
+        start = start.astype("float64")
+        stop = stop.astype("float64")
     delta = stop - start
     samples = ptb.shape_padright(ptb.arange(0, num), delta.ndim)
 
