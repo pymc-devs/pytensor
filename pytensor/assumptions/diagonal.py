@@ -87,15 +87,18 @@ def indexes_diagonal(node) -> bool:
     if not isinstance(op, AdvancedIncSubtensor | IncSubtensor):
         return False
 
-    # A full slice (``[:]``) over a batch axis is a no-op; drop it so the
-    # batched ``x[:, i, i]`` form is recognised, not just bare ``x[i, i]``.
-    idx_list = [p for p in op.idx_list if p != slice(None)]
-    if len(idx_list) < 2 or any(isinstance(p, slice) for p in idx_list):
+    # Omitted trailing indices are full slices.
+    idx_list = op.idx_list
+    if len(idx_list) < 2 or len(idx_list) != node.inputs[0].ndim:
         return False
 
+    row, col = idx_list[-2:]
     op_indices = node.inputs[2:]
-    first = op_indices[idx_list[0]]
-    return all(first is op_indices[p] for p in idx_list[1:])
+    return (
+        isinstance(row, int)
+        and isinstance(col, int)
+        and op_indices[row] is op_indices[col]
+    )
 
 
 register_assumption(DIAGONAL, Eye)(eye_zero_or_identity_rule)
