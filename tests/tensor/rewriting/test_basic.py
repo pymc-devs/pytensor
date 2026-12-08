@@ -9,7 +9,7 @@ import pytensor.tensor as pt
 from pytensor import shared
 from pytensor.compile import optdb
 from pytensor.compile.maker import function
-from pytensor.compile.mode import get_default_mode, get_mode
+from pytensor.compile.mode import Mode, get_default_mode, get_mode
 from pytensor.compile.ops import DeepCopyOp, deep_copy_op
 from pytensor.configdefaults import config
 from pytensor.graph import Op
@@ -58,6 +58,7 @@ from pytensor.tensor.math import (
     minimum,
     mul,
     neq,
+    sigmoid,
     softplus,
     sqrt,
     sub,
@@ -69,6 +70,7 @@ from pytensor.tensor.rewriting.basic import (
     assert_op,
     local_alloc_sink_dimshuffle,
     local_merge_alloc,
+    local_switch_factor_elemwise,
     local_useless_alloc,
     local_useless_elemwise,
     local_useless_switch,
@@ -1286,6 +1288,85 @@ class TestLocalMergeSwitchSameCond:
         s3 = pt.switch(c, u, v)
         g = rewrite(FunctionGraph([*mats, u, v], [op(s1, s2, s3)]))
         assert debugprint(g, file="str").count("Switch") == 1
+
+
+def test_switch_factor_elemwise():
+    include = (
+        "canonicalize",
+        "stabilize",
+        "specialize",
+        "local_switch_factor_elemwise",
+    )
+    condition = pt.vector("condition", dtype="bool")
+    left = pt.dvector("left")
+    right = pt.dvector("right")
+    scale = pt.dvector("scale", shape=(1,))
+    outputs = [
+        switch(condition, -softplus(left), -softplus(right)),
+        switch(condition, scale * left, scale * right),
+    ]
+    result = RewriteTester([condition, left, right, scale], outputs, include=include)
+    selected = switch(condition, left, right)
+    result.assert_graph(-softplus(selected), scale * selected, strict_dtype=True)
+    result.assert_eval(
+        [True, False, True, False],
+        [-1000.0, np.nan, np.inf, np.nan],
+        [np.nan, 40.0, np.nan, -40.0],
+        [2.0],
+    )
+
+    x = pt.fvector("x")
+    y = pt.fvector("y")
+    z = pt.dvector("z")
+    left, right = softplus(x), softplus(y)
+    shared_branch = switch(condition, left, right)
+    mixed_input_dtypes = switch(condition, exp(x), exp(z))
+    two_differing_inputs = switch(condition, x - y, y - x)
+    unchanged = [
+        shared_branch,
+        right,  # The right branch is also used as a graph output.
+        mixed_input_dtypes,
+        two_differing_inputs,
+    ]
+    result = RewriteTester(
+        [condition, x, y, z],
+        unchanged,
+        include=None,
+        custom_rewrite=local_switch_factor_elemwise,
+    )
+    result.assert_graph(*unchanged, strict_dtype=True)
+
+    # Specialization moves each exp inside its Alloc, and the switch broadcasts
+    # the scalar results. Factoring would evaluate exp once per mask element.
+    mask = pt.vector("mask", dtype="bool", shape=(8,))
+    a, b = pt.dscalars("a", "b")
+    allocated = switch(mask, exp(pt.alloc(a, 8)), exp(pt.alloc(b, 8)))
+    result = RewriteTester([mask, a, b], [allocated], include=include)
+    result.assert_graph(switch(mask, exp(a[None]), exp(b[None])), strict_dtype=True)
+    result.assert_eval([True, False] * 4, 1.5, -0.5)
+
+
+def test_switch_factor_elemwise_preserves_branch_stabilization():
+    value = pt.vector("value", dtype="bool")
+    logit = pt.dvector("logit")
+    p = sigmoid(logit)
+    lp = switch(value, log(p), log(1 - p))
+    result = RewriteTester([value, logit], [lp], include=("canonicalize", "stabilize"))
+    result.assert_graph(
+        switch(value, -softplus(-logit), -softplus(logit)), strict_dtype=True
+    )
+
+    rewritten_value, rewritten_logit = result.rewr_fg.inputs
+    [rewritten_lp] = result.rewr_fg.outputs
+    dl = pytensor.grad(rewritten_lp.sum(), rewritten_logit)
+    fn = function([rewritten_value, rewritten_logit], dl, mode=Mode(linker="py"))
+    tail = np.exp(-40.0)
+    np.testing.assert_allclose(
+        fn([True, False, True, False], [40.0, -40.0, -40.0, 40.0]),
+        [tail, -tail, 1.0, -1.0],
+        rtol=1e-14,
+        atol=0,
+    )
 
 
 class TestLocalOptAlloc:

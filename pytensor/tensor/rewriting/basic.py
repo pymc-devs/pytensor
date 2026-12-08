@@ -41,6 +41,7 @@ from pytensor.graph.rewriting.basic import (
     dfs_rewriter,
     in2out,
     node_rewriter,
+    out2in,
 )
 from pytensor.graph.rewriting.db import RewriteDatabase
 from pytensor.graph.rewriting.unify import OpPattern, OpPatternOpTypeType
@@ -1199,6 +1200,74 @@ def local_merge_switch_same_cond(fgraph, node):
             node.op(*[s.owner.inputs[2] for s in node.inputs]),
         )
     ]
+
+
+@node_rewriter([switch])
+def local_switch_factor_elemwise(fgraph, node):
+    """Share the arms' elementwise operation when exactly one argument differs.
+
+    switch(c, f(x, z), f(y, z)) -> f(switch(c, x, y), z)
+
+    Switches typically select between complete expressions. Run after
+    specialization so those expressions can simplify and stabilize first,
+    as they did before factoring was introduced.
+
+    For a Bernoulli log-probability with ``p = sigmoid(logit)``, stabilization
+    turns ``switch(c, log(p), log(1 - p))`` into
+    ``switch(c, -softplus(-logit), -softplus(logit))``. Factoring shares the
+    negation first and then the softplus.
+
+    This could also factor shared ``Blockwise`` operations when the condition
+    broadcasts across the output core dimensions and the switched inputs have
+    matching core shapes. The benchmark catalogue yielded no candidates for
+    this extension.
+    """
+    condition, left, right = node.inputs
+    op = left.owner_op
+    if not (
+        isinstance(op, Elemwise)
+        and len(fgraph.clients[left]) == 1
+        and len(fgraph.clients[right]) == 1
+        and op == right.owner_op
+        and op.scalar_op.nout == 1
+    ):
+        return None
+
+    left_inputs = left.owner.inputs
+    right_inputs = right.owner.inputs
+    if len(left_inputs) != len(right_inputs):
+        return None
+
+    # Both branch ops run on smaller shapes than the factored op would.
+    if broadcasted_by(left, node.out) and broadcasted_by(right, node.out):
+        return None
+
+    differing_inputs = [
+        index
+        for index, (x, y) in enumerate(zip(left_inputs, right_inputs, strict=True))
+        if x is not y
+    ]
+    if len(differing_inputs) != 1:
+        return None
+
+    [index] = differing_inputs
+    x, y = left_inputs[index], right_inputs[index]
+    if x.dtype != y.dtype:
+        return None
+
+    inputs = list(left_inputs)
+    inputs[index] = switch(condition, x, y)
+    result = op(*inputs)
+    copy_stack_trace(node.out, result)
+    return [result]
+
+
+compile.optdb.register(
+    "local_switch_factor_elemwise",
+    out2in(local_switch_factor_elemwise),
+    "fast_run",
+    position=2.1,
+)
 
 
 @register_infer_shape
