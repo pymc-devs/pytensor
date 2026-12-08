@@ -1,3 +1,4 @@
+import operator
 from collections.abc import Collection, Iterable, Sequence
 from textwrap import dedent
 
@@ -35,6 +36,7 @@ from pytensor.tensor.math import (
     lt,
     maximum,
     minimum,
+    neq,
     prod,
     sign,
     switch,
@@ -460,7 +462,8 @@ def diff(x, n=1, axis=-1):
 
     The first order difference is given by ``out[i] = a[i + 1] - a[i]``
     along the given `axis`, higher order differences are calculated by
-    using `diff` recursively. This is heavily inspired by ``numpy.diff``.
+    using `diff` recursively. Boolean differences indicate whether adjacent
+    values differ, matching ``numpy.diff``.
 
     Parameters
     ----------
@@ -485,8 +488,9 @@ def diff(x, n=1, axis=-1):
     slice1 = tuple(slice1)
     slice2 = tuple(slice2)
 
+    difference = neq if x.dtype == "bool" else operator.sub
     for _ in range(n):
-        x = x[slice1] - x[slice2]
+        x = difference(x[slice1], x[slice2])
 
     return x
 
