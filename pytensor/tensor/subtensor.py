@@ -53,6 +53,7 @@ from pytensor.tensor.shape import (
     Shape_i,
     specify_broadcastable,
 )
+from pytensor.tensor.special import Softmax
 from pytensor.tensor.type import (
     TensorType,
     complex_dtypes,
@@ -271,6 +272,7 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
 
     - Unsigned-integer dtype (a ``uint`` may be 0).
     - ``Shape`` / ``Shape_i`` outputs (a dimension may be 0).
+    - Real ``Softmax`` outputs, which can underflow to positive zero.
     - ``Cast`` of a non-negative input when the cast cannot overflow to a
       negative value.
     - A unary scalar op declaring ``non_negative`` (``abs``, ``sqr``, ``exp``, ...),
@@ -306,6 +308,8 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
     op = var.owner_op
     if not strict and isinstance(op, Shape | Shape_i):
         return True
+    if not strict and isinstance(op, Softmax):
+        return var.type.numpy_dtype.kind == "f"  # type: ignore[no-any-return]
     if isinstance(op, MakeVector):
         return all(_is_provably_positive(i, strict) for i in var.owner.inputs)
     if isinstance(

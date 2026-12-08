@@ -72,6 +72,7 @@ from pytensor.tensor.math import (
     ge,
     gt,
     int_div,
+    isnan,
     ive,
     kve,
     le,
@@ -1927,6 +1928,7 @@ def local_elemwise_sub_zeros(fgraph, node):
 
 
 @register_canonicalize("nan_unsafe")
+@register_stabilize("nan_unsafe")
 @register_specialize("nan_unsafe")
 @node_rewriter([ge, gt, le, lt])
 def non_negative_comparison(fgraph, node):
@@ -1935,7 +1937,9 @@ def non_negative_comparison(fgraph, node):
     inclusive = isinstance(scalar_op, ps.GE | ps.LE)
     for reverse in (False, True):
         value, bound = node.inputs[::-1] if reverse else node.inputs
-        if not isinstance(bound, TensorConstant) or bound.dtype in complex_dtypes:
+        if isinstance(bound.owner_op, DimShuffle):
+            [bound] = bound.owner.inputs
+        if not isinstance(bound, TensorConstant):
             continue
         bound_value = bound.unique_value
         if bound_value is None:
@@ -1944,15 +1948,59 @@ def non_negative_comparison(fgraph, node):
         lower_bound = isinstance(scalar_op, ps.GE | ps.GT) != reverse
         # At zero, the non-negative expression can still equal the bound.
         resolved = bound_value <= 0 if lower_bound == inclusive else bound_value < 0
-        if not resolved:
-            continue
-        if _is_provably_non_negative(value):
+        if resolved and _is_provably_non_negative(value):
             return [
                 broadcast_like_elemwise(
                     np.array(lower_bound), node, fgraph=fgraph, stack_trace=True
                 )
             ]
     return None
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([sigmoid])
+def local_sigmoid_upper_bound(fgraph, node):
+    """Simplify direct comparisons with a real sigmoid while preserving NaNs.
+
+    sigmoid(x) <= c -> ~isnan(x)   when c >= 1
+    sigmoid(x) > c  -> False       when c >= 1
+    sigmoid(x) < c  -> ~isnan(x)   when c > 1
+    sigmoid(x) >= c -> False       when c > 1
+
+    The same rules apply with the operands reversed. Using the logit keeps
+    the comparison from sharing the sigmoid with ``1 - sigmoid(x)``.
+    """
+    [value] = node.outputs
+    if value.type.numpy_dtype.kind != "f":
+        return None
+
+    [logit] = node.inputs
+    replacements = {}
+    for comparison, value_index in fgraph.clients[value]:
+        if comparison.op not in (le, ge, lt, gt):
+            continue
+        bound = comparison.inputs[1 - value_index]
+        if not all(bound.type.broadcastable):
+            continue
+        if isinstance(bound.owner_op, DimShuffle):
+            [bound] = bound.owner.inputs
+        if not isinstance(bound, TensorConstant):
+            continue
+        bound_value = bound.unique_value
+        if bound_value is None:
+            continue
+
+        scalar_op = comparison.op.scalar_op
+        upper_bound = isinstance(scalar_op, ps.LE | ps.LT) != bool(value_index)
+        inclusive = isinstance(scalar_op, ps.LE | ps.GE)
+        resolved = bound_value >= 1 if upper_bound == inclusive else bound_value > 1
+        if resolved:
+            result = ~isnan(logit) if upper_bound else np.array(False)
+            replacements[comparison.out] = broadcast_like_elemwise(
+                result, comparison, fgraph=fgraph, stack_trace=True
+            )
+    return replacements or None
 
 
 @register_useless

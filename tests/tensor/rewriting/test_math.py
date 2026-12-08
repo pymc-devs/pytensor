@@ -1258,6 +1258,32 @@ class TestNonNegativeComparison:
         result.assert_graph(*outputs)
 
 
+def test_sigmoid_upper_bound():
+    x = pt.dvector("x", shape=(7,))
+    p = sigmoid(x)
+    one = pt.constant([1.0])
+    two = pt.constant([2.0])
+    non_nan_checks = [p <= one, ge(one, p), p < two, gt(two, p)]
+    always_false_checks = [p > one, lt(one, p), p >= two, le(two, p)]
+    unchanged_checks = [p < one, p >= one, p <= pt.constant([0.9]), x <= one]
+    non_nan = ~pt.isnan(x)
+    false = pt.alloc(np.array(False), 7)
+    expected = (
+        [non_nan] * len(non_nan_checks)
+        + [false] * len(always_false_checks)
+        + unchanged_checks
+    )
+
+    result = RewriteTester(
+        [x],
+        [*non_nan_checks, *always_false_checks, *unchanged_checks],
+        include=("canonicalize", "stabilize"),
+        exclude=("nan_unsafe",),
+    )
+    result.assert_graph(*expected, strict_dtype=True)
+    result.assert_eval(np.array([-np.inf, -1000.0, 0.0, 1000.0, 0.5, np.inf, np.nan]))
+
+
 class TestLocalUselessElemwiseComparison:
     def setup_method(self):
         self.rng = np.random.default_rng(utt.fetch_seed())
