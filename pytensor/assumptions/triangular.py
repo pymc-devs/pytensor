@@ -80,14 +80,30 @@ def _alloc_diag_upper(key, op, feature, fgraph, node, input_states):
 
 register_assumption(LOWER_TRIANGULAR, Alloc)(alloc_has_zero_off_diagonal)
 register_assumption(UPPER_TRIANGULAR, Alloc)(alloc_has_zero_off_diagonal)
-register_assumption(LOWER_TRIANGULAR, BlockDiagonal)(all_inputs_have_key)
-register_assumption(UPPER_TRIANGULAR, BlockDiagonal)(all_inputs_have_key)
+
+
+def _square_inputs_have_key(key, op, feature, fgraph, node, input_states):
+    """Like ``all_inputs_have_key``, but only when every input is known to be square.
+
+    ``block_diag`` and ``kron`` of rectangular triangular blocks are not triangular
+    (e.g. ``block_diag(eye(1, 2), eye(3, 2))`` has entries on both sides of the
+    diagonal), so an unknown or non-square static shape yields no fact.
+    """
+    for inp in node.inputs:
+        shape = inp.type.shape
+        if len(shape) != 2 or shape[0] is None or shape[0] != shape[1]:
+            return true_if(False)
+    return all_inputs_have_key(key, op, feature, fgraph, node, input_states)
+
+
+register_assumption(LOWER_TRIANGULAR, BlockDiagonal)(_square_inputs_have_key)
+register_assumption(UPPER_TRIANGULAR, BlockDiagonal)(_square_inputs_have_key)
 register_assumption(LOWER_TRIANGULAR, MatrixInverse)(propagate_first)
 register_assumption(UPPER_TRIANGULAR, MatrixInverse)(propagate_first)
 register_assumption(LOWER_TRIANGULAR, Dot)(all_inputs_have_key)
 register_assumption(UPPER_TRIANGULAR, Dot)(all_inputs_have_key)
-register_assumption(LOWER_TRIANGULAR, KroneckerProduct)(all_inputs_have_key)
-register_assumption(UPPER_TRIANGULAR, KroneckerProduct)(all_inputs_have_key)
+register_assumption(LOWER_TRIANGULAR, KroneckerProduct)(_square_inputs_have_key)
+register_assumption(UPPER_TRIANGULAR, KroneckerProduct)(_square_inputs_have_key)
 register_assumption(LOWER_TRIANGULAR, Sqrtm)(propagate_first)
 register_assumption(UPPER_TRIANGULAR, Sqrtm)(propagate_first)
 register_assumption(LOWER_TRIANGULAR, Subtensor)(subtensor_propagates_matrix_property)

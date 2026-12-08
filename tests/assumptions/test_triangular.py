@@ -64,6 +64,37 @@ def test_kron_of_eyes_is_triangular(key):
     assert af.check(k, key)
 
 
+@pytest.mark.parametrize("key", [LOWER_TRIANGULAR, UPPER_TRIANGULAR])
+def test_block_diag_of_rectangular_blocks_is_not_triangular(key):
+    # block_diag(eye(1, 2), eye(3, 2)) has a nonzero entry at (0, 1), above the
+    # diagonal, and one at (3, 2), below it, even though each block is triangular.
+    bd = pt.linalg.block_diag(pt.eye(1, 2), pt.eye(3, 2))
+    _, af = make_fgraph(bd)
+    assert not af.check(bd, key)
+
+
+@pytest.mark.parametrize("key", [LOWER_TRIANGULAR, UPPER_TRIANGULAR])
+def test_kron_of_rectangular_blocks_is_not_triangular(key):
+    k = pt.linalg.kron(pt.eye(2, 3), pt.eye(3, 2))
+    _, af = make_fgraph(k)
+    assert not af.check(k, key)
+
+
+def test_solve_with_block_diag_of_rectangular_blocks_matches_unoptimized():
+    import numpy as np
+
+    from pytensor import function
+    from pytensor.compile.mode import Mode
+
+    x = pt.matrix("x", dtype="float64", shape=(3, 2))
+    a = pt.eye(4) + pt.linalg.block_diag(pt.eye(1, 2), x * pt.eye(3, 2))
+    sol = pt.linalg.solve(a, pt.ones(4))
+    x_val = np.ones((3, 2))
+    expected = function([x], sol, mode=Mode("py", None))(x_val)
+    got = function([x], sol, mode=Mode("py", "fast_run"))(x_val)
+    np.testing.assert_allclose(got, expected)
+
+
 @pytest.mark.parametrize(
     "eye_args, lower, upper",
     [
