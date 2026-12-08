@@ -2393,6 +2393,28 @@ def local_careduce_of_dimshuffle(fgraph, node):
     return [node.op.clone(axis=new_axis)(x)]
 
 
+@register_canonicalize("shape_unsafe")
+@node_rewriter([All, Any])
+def local_all_any_alloc_identity(fgraph, node):
+    """Fold total Boolean reductions when the fill also equals the empty result.
+
+    all(alloc(True, n, m)) -> True
+    any(alloc(False, n, m)) -> False
+    """
+    [allocated] = node.inputs
+    if node.out.ndim != 0 or not isinstance(allocated.owner_op, Alloc):
+        return None
+
+    fill = allocated.owner.inputs[0]
+    if (
+        isinstance(fill, TensorConstant)
+        and fill.ndim == 0
+        and fill.data == bool(node.op.scalar_op.identity)
+    ):
+        return [fill]
+    return None
+
+
 @register_specialize("shape_unsafe")
 @node_rewriter([Sum, Prod, ProdWithoutZeros, Max, Min, All, Any])
 def local_careduce_of_alloc(fgraph, node):
@@ -2417,6 +2439,14 @@ def local_careduce_of_alloc(fgraph, node):
             pass
         case _:
             return None
+
+    # A total Boolean identity fold can skip the empty-size check below.
+    if (
+        isinstance(value, TensorConstant)
+        and isinstance(node.op, All | Any)
+        and (folded := local_all_any_alloc_identity.transform(fgraph, node))
+    ):
+        return folded
 
     ndim = len(shapes)
     axis = node.op.axis
