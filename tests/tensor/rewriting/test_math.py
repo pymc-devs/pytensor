@@ -2163,6 +2163,26 @@ class TestExpLog:
         np.testing.assert_almost_equal(f(data_valid), expected)
         assert np.all(np.isnan(f(data_invalid)))
 
+    def test_log1mexp_log1p_neg(self):
+        p = pt.dvector("p")
+        in_support = pt.vector("in_support", dtype="bool")
+        log_cdf = log1p(-p)
+        outputs = [log1mexp(log_cdf), log1mexp(switch(in_support, log_cdf, -np.inf))]
+        result = RewriteTester(
+            [p, in_support], outputs, include=("canonicalize", "specialize")
+        )
+        expected = switch(p <= np.array([1.0]), log(p), np.array([np.nan]))
+        result.assert_graph(
+            expected, switch(in_support, expected, np.array([-0.0])), strict_dtype=True
+        )
+
+        probabilities = np.array([-0.1, 0.0, 1e-20, 1.0, 1.1, np.nan])
+        support = np.array([True, False, True, True, True, False])
+        expected = [np.nan, -np.inf, np.log(1e-20), 0.0, np.nan, np.nan]
+        result.assert_close(
+            [probabilities, support], [expected, np.where(support, expected, -0.0)]
+        )
+
     def test_log1mexp_log1mexp(self):
         # log1mexp(log1mexp(x)) -> x
         data_valid = -np.random.random((4, 3)).astype("float32")
@@ -2205,6 +2225,45 @@ class TestExpLog:
             and isinstance(node.op.scalar_op, ps.Switch)
         ]
         assert len(ops_graph) == expected_switches
+
+    @pytest.mark.parametrize("constant_first", [False, True])
+    @pytest.mark.parametrize("scalar_condition", [False, True])
+    def test_guarded_inverse_through_switch(self, constant_first, scalar_condition):
+        make_condition = pt.scalar if scalar_condition else pt.vector
+        condition = make_condition("condition", dtype="bool")
+        x = pt.dvector("x")
+        log_density = log(x)
+        outside_support = np.float32(-np.inf)
+        branches = (
+            (outside_support, log_density)
+            if constant_first
+            else (log_density, outside_support)
+        )
+        out = exp(switch(condition, *branches))
+        folded = np.array([0.0], dtype=out.dtype)
+        transformed = switch(x >= np.array([0.0]), x, np.array([np.nan]))
+        expected_branches = (
+            (folded, transformed) if constant_first else (transformed, folded)
+        )
+
+        selected = switch(condition, x, np.array([-1.0]))
+        outputs = [out, log1p(exp(selected))]
+
+        result = RewriteTester(
+            [condition, x],
+            outputs,
+            include=("canonicalize", "stabilize", "specialize"),
+        )
+        result.assert_graph(
+            switch(condition, *expected_branches), softplus(selected), strict_dtype=True
+        )
+        conditions = (
+            (False, True)
+            if scalar_condition
+            else ([True, False, True], [False, True, False])
+        )
+        for value in conditions:
+            result.assert_eval(value, np.array([0.0, 0.5, 2.0]))
 
 
 def test_log_sqrt():

@@ -103,6 +103,7 @@ from pytensor.tensor.math import abs as pt_abs
 from pytensor.tensor.math import pow as pt_pow
 from pytensor.tensor.rewriting.basic import (
     broadcast_like_elemwise,
+    constant_folding,
     local_second_sink,
     register_canonicalize,
     register_specialize,
@@ -519,39 +520,77 @@ for pair in (
             break  # Same Op, no need to define two rewrites
 
 
-@register_canonicalize
-@register_specialize
-@node_rewriter([log, log1p, exp, expm1])
-def local_exp_log(fgraph, node):
-    x = node.inputs[0]
+def rewrite_unary_inverse_through_switch(fgraph, node, simplify):
+    """Apply a unary inverse directly or through one switch.
 
-    if not (x.owner and isinstance(x.owner.op, Elemwise)):
-        return
+    f(switch(c, g(x), k)) -> switch(c, simplify(f(g(x))), fold(f(k)))
 
-    prev_op = x.owner.op.scalar_op
-    node_op = node.op.scalar_op
+    Lift only when at least one arm matches an inverse simplification and both
+    arms can be reduced immediately. The other arm can simplify or fold to a
+    constant.
 
-    # Case for log(exp(x)) -> x
-    if isinstance(prev_op, ps.Exp) and isinstance(node_op, ps.Log):
-        new_out = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        # Exp may have cast integer input to float
-        if new_out.dtype != old_out.dtype:
-            new_out = cast(new_out, old_out.dtype)
-        return [new_out]
+    Moving a unary operation across the switch can hide a simplification with
+    its consumer. Keeping ``exp`` outside the switch in
+    ``log1p(exp(switch(c, x, k)))`` lets the composition stabilize to
+    ``softplus(switch(c, x, k))``.
+    """
+    [value] = node.inputs
+    inner_op = value.owner_op
+    if not isinstance(inner_op, Elemwise):
+        return None
 
-    # Case for log1p(expm1(x)) -> x
-    if isinstance(prev_op, ps.Expm1) and isinstance(node_op, ps.Log1p):
-        new_out = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        # Expm1 may have cast integer input to float
-        if new_out.dtype != old_out.dtype:
-            new_out = cast(new_out, old_out.dtype)
-        return [new_out]
-
+    outer_op = node.op.scalar_op
     dtype = node.out.dtype
-    value = x
-    match node_op, prev_op:
+
+    if isinstance(inner_op.scalar_op, ps.Switch):
+        if value.type.numpy_dtype.kind == "c":
+            return None
+
+        condition, *branches = value.owner.inputs
+        # A promoted inner result may have rounded at its original dtype.
+        replacements = [
+            simplify(outer_op, branch, dtype) if branch.dtype == value.dtype else None
+            for branch in branches
+        ]
+        if all(replacement is None for replacement in replacements):
+            return None
+
+        for index, (branch, replacement) in enumerate(
+            zip(branches, replacements, strict=True)
+        ):
+            if replacement is not None:
+                continue
+            if not (
+                isinstance(branch, TensorConstant) and all(branch.type.broadcastable)
+            ):
+                return None
+            # Fold the constant arm after the original switch's dtype promotion.
+            argument = constant(branch.data, dtype=value.dtype)
+            folded = constant_folding.transform(fgraph, node.op(argument).owner)
+            if not folded:
+                return None
+            [replacements[index]] = folded
+
+        result = switch(condition, *replacements)
+    else:
+        result = simplify(outer_op, value, dtype)
+        if result is None:
+            return None
+
+    copy_stack_trace(node.out, result)
+    return [result]
+
+
+def exp_log_replacement(outer_op, value, dtype):
+    inner_op = value.owner_op
+    if not isinstance(inner_op, Elemwise):
+        return None
+
+    match outer_op, inner_op.scalar_op:
+        case (ps.Log(), ps.Exp()) | (ps.Log1p(), ps.Expm1()):
+            # log(exp(x)) -> x and log1p(expm1(x)) -> x
+            [x] = value.owner.inputs
+            return cast(x, dtype)
         case ps.Log(), ps.Mul() if (
             len(value.owner.inputs) == 2 and value.type.numpy_dtype.kind != "c"
         ):
@@ -560,13 +599,13 @@ def local_exp_log(fgraph, node):
             for factor, coefficient in ((left, right), (right, left)):
                 match factor.owner_op_and_inputs:
                     case Elemwise(ps.Exp()), x:
-                        return [add(log(cast(coefficient, dtype)), cast(x, dtype))]
+                        return add(log(cast(coefficient, dtype)), cast(x, dtype))
         case ps.Log(), ps.TrueDiv() if value.type.numpy_dtype.kind != "c":
             numerator, denominator = value.owner.inputs
             match numerator.owner_op_and_inputs:
                 case Elemwise(ps.Exp()), x:
                     # log(exp(x) / c) -> x - log(c)
-                    return [sub(cast(x, dtype), log(cast(denominator, dtype)))]
+                    return sub(cast(x, dtype), log(cast(denominator, dtype)))
                 case Elemwise(ps.Mul()), left, right:
                     # log(c * exp(x) / d) -> x + log(c / d)
                     # Keep the quotient together since c and d can both be negative.
@@ -576,22 +615,59 @@ def local_exp_log(fgraph, node):
                                 ratio = true_div(
                                     cast(coefficient, dtype), cast(denominator, dtype)
                                 )
-                                return [add(cast(x, dtype), log(ratio))]
+                                return add(cast(x, dtype), log(ratio))
             match denominator.owner_op_and_inputs:
                 case Elemwise(ps.Exp()), x:
-                    return [sub(log(cast(numerator, dtype)), cast(x, dtype))]
+                    return sub(log(cast(numerator, dtype)), cast(x, dtype))
+        case ps.Exp(), ps_math.Softplus():
+            # exp(softplus(x)) -> 1 + exp(x)
+            [x] = value.owner.inputs
+            return add(np.asarray(1, dtype=dtype), exp(x))
+        case ps.Expm1(), ps_math.Softplus():
+            # expm1(softplus(x)) -> exp(x)
+            [x] = value.owner.inputs
+            return exp(x)
+    return None
 
-    # Case for exp(softplus(x)) aka exp(log1pexp) -> 1 + exp(x)
-    if isinstance(prev_op, ps_math.Softplus) and isinstance(node_op, ps.Exp):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        one = np.asarray(1, dtype=old_out.dtype)
-        return [add(one, exp(x))]
 
-    # Case for expm1(softplus(x)) aka expm1(log1pexp) -> exp(x)
-    if isinstance(prev_op, ps_math.Softplus) and isinstance(node_op, ps.Expm1):
-        x = x.owner.inputs[0]
-        return [exp(x)]
+@register_canonicalize
+@register_specialize
+@node_rewriter([log, log1p, exp, expm1])
+def local_exp_log(fgraph, node):
+    """Simplify exp and log compositions that need no new domain guard.
+
+    Through a switch, at least one arm must match a pair below and the other
+    must simplify or fold immediately.
+
+    log(exp(x)) -> x
+    log(c * exp(x)) -> log(c) + x
+    log(exp(x) / c) -> x - log(c)
+    log(c / exp(x)) -> log(c) - x
+    log(c * exp(x) / d) -> x + log(c / d)
+    log1p(expm1(x)) -> x
+    exp(softplus(x)) -> 1 + exp(x)
+    expm1(softplus(x)) -> exp(x)
+    """
+    return rewrite_unary_inverse_through_switch(fgraph, node, exp_log_replacement)
+
+
+def negated_float_argument(value):
+    """Return the argument of an exact, type-preserving floating-point negation."""
+    if value.type.numpy_dtype.kind != "f":
+        return None
+
+    match value.owner_op_and_inputs:
+        case (
+            (Elemwise(ps.Neg()), x)
+            | (
+                Elemwise(ps.Mul()),
+                TensorConstant(unique_value=-1),
+                x,
+            )
+            | (Elemwise(ps.Mul()), x, TensorConstant(unique_value=-1))
+        ) if x.type == value.type:
+            return x
+    return None
 
 
 @register_canonicalize
@@ -708,92 +784,93 @@ def local_log_sqrt_sqr(fgraph, node):
     return [new_out]
 
 
+def exp_log_with_domain_replacement(outer_op, value, dtype):
+    inner_op = value.owner_op
+    if not (isinstance(inner_op, Elemwise) and value.type.numpy_dtype.kind != "c"):
+        return None
+
+    match outer_op, inner_op.scalar_op:
+        case ps.Exp(), ps.Log():
+            # exp(log(x)) -> x
+            [x] = value.owner.inputs
+            valid, result = ge(x, 0), x
+        case ps.Exp(), ps.Log1p():
+            # exp(log1p(x)) -> 1 + x
+            [x] = value.owner.inputs
+            one = np.asarray(1, dtype=dtype)
+            # For x = -p, use p <= 1 instead of -p >= -1 so the sigmoid
+            # upper-bound rewrite can see p directly.
+            match x.owner_op_and_inputs:
+                case (Elemwise(ps.Neg()), p) | (
+                    Elemwise(ps.Mul()),
+                    TensorConstant(unique_value=-1),
+                    p,
+                ) if p.type == x.type and p.type.numpy_dtype.kind == "f":
+                    valid, result = le(p, 1), sub(one, p)
+                case _:
+                    valid, result = ge(x, -1), add(one, x)
+        case ps.Expm1(), ps.Log():
+            # expm1(log(x)) -> x - 1
+            [x] = value.owner.inputs
+            valid, result = ge(x, 0), sub(x, np.asarray(1, dtype=dtype))
+        case ps.Expm1(), ps.Log1p():
+            # expm1(log1p(x)) -> x
+            [x] = value.owner.inputs
+            valid, result = ge(x, -1), x
+        case ps.Exp(), ps_math.Log1mexp():
+            # exp(log1mexp(x)) -> -expm1(x)
+            [x] = value.owner.inputs
+            valid, result = le(x, 0), neg(expm1(x))
+        case ps.Expm1(), ps_math.Log1mexp():
+            # expm1(log1mexp(x)) -> -exp(x)
+            [x] = value.owner.inputs
+            valid, result = le(x, 0), neg(exp(x))
+        case ps_math.Softplus(), ps.Log():
+            # softplus(log(x)) -> log1p(x)
+            [x] = value.owner.inputs
+            valid, result = ge(x, 0), log1p(x)
+        case ps_math.Log1mexp(), ps.Log():
+            # log1mexp(log(x)) -> log1p(-x)
+            [x] = value.owner.inputs
+            valid, result = ge(x, 0), log1p(-x)
+        case ps_math.Log1mexp(), ps.Log1p():
+            # log1mexp(log1p(-p)) -> log(p), retaining the upper bound on p.
+            [x] = value.owner.inputs
+            p = negated_float_argument(x)
+            if p is None:
+                valid, result = ge(x, -1), log(-cast(x, dtype))
+            else:
+                valid, result = le(p, 1), log(p)
+        case ps_math.Log1mexp(), ps_math.Log1mexp():
+            # log1mexp(log1mexp(x)) -> x
+            [x] = value.owner.inputs
+            valid, result = le(x, 0), x
+        case _:
+            return None
+
+    return switch(valid, result, np.asarray(np.nan, dtype=dtype))
+
+
 @register_specialize
 @node_rewriter([exp, expm1, log1pexp, log1mexp])
 def local_exp_log_nan_switch(fgraph, node):
-    # Rewrites of the kind exp(log...(x)) that require a `nan` switch
-    x = node.inputs[0]
+    """Simplify exp and log compositions while preserving their real domains.
 
-    if not (x.owner and isinstance(x.owner.op, Elemwise)):
-        return
+    Computing log survival from a support-masked log CDF can produce two log
+    complements when the log CDF is itself written as a complement. Cancel the
+    two complements on the valid arm before differentiation to preserve
+    far-tail gradients.
 
-    prev_op = x.owner.op.scalar_op
-    node_op = node.op.scalar_op
-
-    # Case for exp(log(x)) -> x
-    if isinstance(prev_op, ps.Log) and isinstance(node_op, ps.Exp):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        new_out = switch(ge(x, 0), x, np.asarray(np.nan, old_out.dtype))
-        return [new_out]
-
-    # Case for exp(log1p(x)) -> x + 1
-    if isinstance(prev_op, ps.Log1p) and isinstance(node_op, ps.Exp):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        one = np.asarray(1, dtype=old_out.dtype)
-        # For x = -p, emit p <= 1 instead of -p >= -1 so the upper-bound
-        # rewrite can see p directly.
-        match x.owner_op_and_inputs:
-            case (Elemwise(ps.Neg()), p) | (
-                Elemwise(ps.Mul()),
-                TensorConstant(unique_value=-1),
-                p,
-            ) if p.type == x.type and p.type.numpy_dtype.kind == "f":
-                valid, result = le(p, 1), sub(one, p)
-                return [switch(valid, result, np.asarray(np.nan, old_out.dtype))]
-        new_out = switch(ge(x, -1), add(one, x), np.asarray(np.nan, old_out.dtype))
-        return [new_out]
-
-    # Case for expm1(log(x)) -> x - 1
-    if isinstance(prev_op, ps.Log) and isinstance(node_op, ps.Expm1):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        one = np.asarray(1, dtype=old_out.dtype)
-        new_out = switch(ge(x, 0), sub(x, one), np.asarray(np.nan, old_out.dtype))
-        return [new_out]
-
-    # Case for expm1(log1p(x)) -> x
-    if isinstance(prev_op, ps.Log1p) and isinstance(node_op, ps.Expm1):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        new_out = switch(ge(x, -1), x, np.asarray(np.nan, old_out.dtype))
-        return [new_out]
-
-    # Case for exp(log1mexp(x)) -> -expm1(x)
-    if isinstance(prev_op, ps_math.Log1mexp) and isinstance(node_op, ps.Exp):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        new_out = switch(le(x, 0), neg(expm1(x)), np.asarray(np.nan, old_out.dtype))
-        return [new_out]
-
-    # Case for expm1(log1mexp(x)) -> -exp(x)
-    if isinstance(prev_op, ps_math.Log1mexp) and isinstance(node_op, ps.Expm1):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        new_out = switch(le(x, 0), neg(exp(x)), np.asarray(np.nan, old_out.dtype))
-        return [new_out]
-
-    # Case for log1pexp(log(x)) -> log1p(x)   (log1pexp aka softplus)
-    if isinstance(prev_op, ps.Log) and isinstance(node_op, ps_math.Softplus):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        new_out = switch(ge(x, 0), log1p(x), np.asarray(np.nan, old_out.dtype))
-        return [new_out]
-
-    # Case for log1mexp(log(x)) -> log1p(-x)
-    if isinstance(prev_op, ps.Log) and isinstance(node_op, ps_math.Log1mexp):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        new_out = switch(ge(x, 0), log1p(-x), np.asarray(np.nan, old_out.dtype))
-        return [new_out]
-
-    # Case for log1mexp(log1mexp(x)) -> x
-    if isinstance(prev_op, ps_math.Log1mexp) and isinstance(node_op, ps_math.Log1mexp):
-        x = x.owner.inputs[0]
-        old_out = node.outputs[0]
-        new_out = switch(le(x, 0), x, np.asarray(np.nan, old_out.dtype))
-        return [new_out]
+    exp(log(x)) -> switch(x >= 0, x, nan)
+    exp(switch(c, log(x), -inf)) -> switch(c, switch(x >= 0, x, nan), 0)
+    exp(log1p(-p)) -> switch(p <= 1, 1 - p, nan)
+    log1mexp(log1p(-p)) -> switch(p <= 1, log(p), nan)
+    log1mexp(log1mexp(x)) -> switch(x <= 0, x, nan)
+    log1mexp(switch(c, log1mexp(x), -inf)) -> switch(c, switch(x <= 0, x, nan), -0.0)
+    """
+    return rewrite_unary_inverse_through_switch(
+        fgraph, node, exp_log_with_domain_replacement
+    )
 
 
 @register_canonicalize
