@@ -878,19 +878,19 @@ class TestSubtensor(utt.OptimizationTestMixin):
         # the boolean mask should have the correct shape
         # - too large, padded with True
         mask = np.array([True, False, True])
-        # Single-axis bool reads rewrite ``[T, F, T]`` -> ``[0, 2]`` ->
-        # ``[0:4:2]`` via ``local_adv_idx_to_slice`` (shape_unsafe),
-        # silently truncating the gather. Exclude it so the IndexError from
-        # the out-of-bounds gather still surfaces.
-        shape_safe_read_mode = get_default_mode().excluding("shape_unsafe")
+        # Single-axis bool reads and writes rewrite ``[T, F, T]`` -> ``[0, 2]`` ->
+        # ``[0:4:2]`` via ``local_adv_idx_to_slice`` (shape_unsafe), silently
+        # truncating them. Exclude it so the IndexError from the out-of-bounds
+        # index still surfaces.
+        shape_safe_mode = get_default_mode().excluding("shape_unsafe")
         with pytest.raises(IndexError):
-            test_array[mask].eval(mode=shape_safe_read_mode)
+            test_array[mask].eval(mode=shape_safe_mode)
         with pytest.raises(IndexError):
-            test_array[mask, ...].eval(mode=shape_safe_read_mode)
+            test_array[mask, ...].eval(mode=shape_safe_mode)
         with pytest.raises(IndexError):
-            inc_subtensor(test_array[mask], 1).eval()
+            inc_subtensor(test_array[mask], 1).eval(mode=shape_safe_mode)
         with pytest.raises(IndexError):
-            inc_subtensor(test_array[mask, ...], 1).eval()
+            inc_subtensor(test_array[mask, ...], 1).eval(mode=shape_safe_mode)
         mask = np.array([[True, False, False, True], [False, True, False, True]])
         with pytest.raises(IndexError):
             test_array[mask].eval()
@@ -1015,9 +1015,9 @@ class TestSubtensor(utt.OptimizationTestMixin):
         assert np.allclose(gval, good), (gval, good)
 
     def test_ok_list(self):
-        # ``local_adv_idx_to_slice`` (shape_unsafe) rewrites
-        # constant-step gathers like ``[1, 0]`` to a basic slice — exclude it
-        # here so the AdvancedSubtensor1 op survives for inspection.
+        # ``local_adv_idx_to_slice`` (shape_unsafe) rewrites constant-step gathers
+        # and their gradient writes like ``[1, 0]`` to basic slices — exclude it
+        # here so the advanced ops survive for inspection.
         shape_safe_mode = self.mode.excluding("shape_unsafe")
         for data, idx in [
             (random(4), [1, 0]),
@@ -1049,7 +1049,7 @@ class TestSubtensor(utt.OptimizationTestMixin):
             # Test reuse of output memory
             # test the grad
             gn = pytensor.grad(t.sum(), n)
-            g = self.function([], gn, op=AdvancedIncSubtensor)
+            g = self.function([], gn, op=AdvancedIncSubtensor, mode=shape_safe_mode)
             utt.verify_grad(
                 lambda m: m[[1, 3]],
                 [np.random.random((5, 5)).astype(self.dtype)],
@@ -2783,6 +2783,7 @@ class TestInferShape(utt.InferShapeTester):
             ],
             [admat_val, [[1, 2, 3, 4]]],
             AdvancedIncSubtensor,
+            excluding=["shape_unsafe"],
         )
 
         aivec_val = [1, 3, 2]
@@ -2815,6 +2816,7 @@ class TestInferShape(utt.InferShapeTester):
             [adtens4_val, [[[[1, 2, 3, 4, 5]]]]],
             AdvancedIncSubtensor,
             warn=False,
+            excluding=["shape_unsafe"],
         )
 
         aivec_val = [1, 3, 2]
@@ -2839,6 +2841,7 @@ class TestInferShape(utt.InferShapeTester):
             [advanced_set_subtensor1(admat, bdmat, aivec_val)],
             [admat_val, [[1, 2, 3, 4], [5, 6, 7, 8]]],
             AdvancedIncSubtensor,
+            excluding=["shape_unsafe"],
         )
 
         aivec_val = [1, 3, 2]
@@ -2870,6 +2873,7 @@ class TestInferShape(utt.InferShapeTester):
             [adtens4_val, [[[[1, 2, 3, 4, 5]]], [[[6, 7, 8, 9, 10]]]]],
             AdvancedIncSubtensor,
             warn=False,
+            excluding=["shape_unsafe"],
         )
 
         aivec_val = [1, 2, 1]
