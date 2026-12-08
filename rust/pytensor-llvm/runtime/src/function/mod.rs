@@ -15,11 +15,13 @@
 
 pub mod capi;
 
-use crate::abi::{KernelFn, OwnedBuf, PT_OWNED, PtArray, c_strides, checked_nbytes, overlaps};
+use crate::abi::{
+    KernelFn, OwnedBuf, PT_OWNED, PT_PROVIDED, PtArray, c_strides, checked_nbytes, overlaps,
+};
 use crate::array::{OwnedArray, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
-use crate::runtime::parallel::CallerWaits;
 use crate::runtime::error::{PtErrorSite, SITE_ALLOC, SITE_ARGUMENT, SITE_INTERNAL};
+use crate::runtime::parallel::CallerWaits;
 use crate::runtime::{PtCtx, runtime};
 use std::sync::atomic::Ordering;
 
@@ -369,6 +371,7 @@ impl Function {
                 arg.shape = header;
                 // SAFETY: the header has 2 * nd entries.
                 arg.strides = unsafe { header.add(nd) };
+                arg.flags = PT_PROVIDED;
                 let target = &s.targets[o];
                 arg.data = if target.direct {
                     target.array.data

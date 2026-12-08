@@ -8,7 +8,6 @@ pub mod layout;
 
 use self::function::Function;
 use self::kernels::*;
-use crate::abi::OutputMode;
 use crate::dtype::DType;
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -41,8 +40,7 @@ pub(crate) fn descr<'py>(py: Python<'py>, dt: DType) -> Bound<'py, PyArrayDescr>
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use crate::runtime::{
-        ERR_ARGUMENT, ERR_ASSERTION, ERR_INDEX, ERR_LINALG, ERR_RUNTIME, ERR_VALUE,
-        PT_RECOVERABLE,
+        ERR_ARGUMENT, ERR_ASSERTION, ERR_INDEX, ERR_LINALG, ERR_RUNTIME, ERR_VALUE, PT_RECOVERABLE,
     };
     m.add("ERR_RUNTIME", ERR_RUNTIME)?;
     m.add("ERR_VALUE", ERR_VALUE)?;
@@ -58,7 +56,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("RUNTIME_OFFSETS", offsets)?;
     // The kernel ABI's array, for code that builds or reads one (generated code, the
     // numba wrapper): its size, the byte offset of each field, and the bits of `flags`.
-    use crate::abi::{PT_OWNED, PT_SCRATCH, PT_WANT_SCRATCH, PtArray};
+    use crate::abi::{PT_OWNED, PT_PROVIDED, PT_SCRATCH, PT_WANT_SCRATCH, PtArray};
     use std::mem::offset_of;
     let fields = pyo3::types::PyDict::new(m.py());
     for (name, offset) in [
@@ -77,7 +75,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PT_WANT_SCRATCH", PT_WANT_SCRATCH)?;
     m.add("PT_OWNED", PT_OWNED)?;
     m.add("PT_SCRATCH", PT_SCRATCH)?;
-    m.add_class::<OutputMode>()?;
+    m.add("PT_PROVIDED", PT_PROVIDED)?;
     m.add_class::<RustKernel>()?;
     m.add_class::<Dot>()?;
     m.add_class::<Sort>()?;

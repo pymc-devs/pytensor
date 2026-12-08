@@ -3,7 +3,9 @@
 //! dynamic stride. Kernels get the layouts of their inputs, and declare the layouts of
 //! their outputs, as these. (The exchange with Python is in `python::layout`.)
 
-#[derive(Clone, Debug, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Stride {
     /// the product of the lengths of the axes inside it, times the itemsize
     Packed,
@@ -13,7 +15,7 @@ pub enum Stride {
     Static(i64),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
     /// all axes, outermost first
     pub order: Vec<usize>,

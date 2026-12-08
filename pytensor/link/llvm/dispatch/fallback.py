@@ -19,7 +19,6 @@ calls faer for large products).
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Any
 
 from pytensor.compile.builders import FinalizedOpFromGraph
@@ -50,7 +49,7 @@ def layout(
 ) -> list[Layout | None]:
     """The layouts of the outputs of the call: what the Rust kernel chooses for these
     input layouts, else numba's (the default, C)."""
-    kernel = _rust(node, input_layouts, ctx.options.linalg_parallel)
+    kernel = rust_kernel(node.op, node, input_layouts, ctx.options.linalg_parallel)
     if kernel is None:
         return default_layouts(node)
     return _rust_layouts(kernel, node)
@@ -73,7 +72,7 @@ def emit(
         for k, output in enumerate(outputs)
         if isinstance(output, TensorOutput) and output.destroyed_inputs
     }
-    rust = _rust(node, in_layouts, options.linalg_parallel, into_inputs)
+    rust = rust_kernel(node.op, node, in_layouts, options.linalg_parallel)
     if rust is not None:
         # (the kernel's arguments: the inputs with data)
         argument: dict[int, int] = {}
@@ -84,9 +83,7 @@ def emit(
             {argument[i] for positions in into_inputs.values() for i in positions}
         )
         # (with the config that lets it overwrite them)
-        kernel = Kernel.rust(
-            rust, rust.config_for(overwritten) if overwritten else None
-        )
+        kernel = Kernel.rust(rust, overwritten)
         if overwritten:
             for k in into_inputs:
                 outputs[k].overwrote = True  # type: ignore[union-attr]
@@ -116,25 +113,11 @@ def emit(
     call_node_kernel(cg, kernel, node, inputs, outputs)
 
 
-def _rust(
-    node: Apply,
-    in_layouts: Sequence[Layout | None],
-    linalg_parallel: bool,
-    into_inputs: Collection[int] = frozenset(),
-) -> Any:
-    """The node's Rust kernel (a `pytensor_llvm.runtime` kernel), made for its inputs'
-    layouts, or None. The outputs `into_inputs` are passed in a slot, which the kernel
-    fills with the input they may be written into or new memory."""
-    return rust_kernel(
-        node.op, node, in_layouts, linalg_parallel, frozenset(into_inputs)
-    )
-
-
 def _rust_layouts(kernel: Any, node: Apply) -> list[Layout | None]:
     """The layouts a Rust kernel chose for the outputs of `node` when it was made for
     its inputs' layouts."""
     layouts: list[Layout | None] = []
-    for var, (_, spec) in zip(node.outputs, kernel.outputs(), strict=True):
+    for var, spec in zip(node.outputs, kernel.output_layouts(), strict=True):
         shape = tuple(None if s is None else int(s) for s in var.type.shape)
         layouts.append(Layout.from_spec(spec, shape))
     return layouts

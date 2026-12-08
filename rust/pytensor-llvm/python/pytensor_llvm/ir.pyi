@@ -173,12 +173,50 @@ class CompiledModule:
     @property
     def total_s(self) -> float: ...
 
+class Target:
+    """What code is generated for: triple, CPU, features, and what the IR depends on
+    (pointer width, SIMD registers, libmvec variants). Equal targets generate the same
+    code."""
+
+    def __init__(
+        self,
+        triple: str | None = None,
+        cpu: str | None = None,
+        features: str | None = None,
+        vector_variants: Sequence[tuple[str, int]] | None = None,
+    ) -> None: ...
+    @staticmethod
+    def host() -> Target:
+        """The host, with its CPU and features: the default target."""
+    @property
+    def triple(self) -> str: ...
+    @property
+    def cpu(self) -> str: ...
+    @property
+    def features(self) -> str: ...
+    @property
+    def pointer_bits(self) -> int: ...
+    @property
+    def simd(self) -> tuple[int, int]:
+        """The SIMD registers: (width in bits, number of registers)."""
+    @property
+    def vector_variants(self) -> list[tuple[str, int]]: ...
+    @property
+    def runs_here(self) -> bool:
+        """Can code for it be linked into this process?"""
+
 class Module:
     def __init__(
-        self, name: str, fastmath: bool = True, debug_info: bool = False
+        self,
+        name: str,
+        fastmath: bool = True,
+        debug_info: bool = False,
+        target: Target | None = None,
     ) -> None: ...
     @property
     def name(self) -> str: ...
+    @property
+    def target(self) -> Target: ...
     label: str
     def function(
         self,
@@ -189,6 +227,13 @@ class Module:
         inline: Inline = ...,
         debug_name: str | None = None,
     ) -> Function: ...
+    def symbol(self, name: str) -> str:
+        """The symbol the exported function or global `name` has once the module is
+        compiled, for code of other modules of its package to call (`external`)."""
+    def external(self, name: str, params: Sequence[Type], ret: Type) -> Function:
+        """A function defined outside the module under the symbol `name`: of another
+        module of the package (`symbol`) or of the runtime (`ptl_kernel_*`). Resolved
+        when the package is linked; it has no body."""
     def ir(self) -> str:
         """The module as LLVM IR text."""
     def verify(self) -> None: ...
@@ -197,8 +242,6 @@ class Module:
 def compile_many(
     modules: Sequence[Module], opt_level: int = 3
 ) -> list[CompiledModule]: ...
-def target_simd() -> tuple[int, int]:
-    """The JIT target's SIMD registers: (width in bits, number of registers)."""
 
 def call_kernel(
     address: int, inputs: Sequence[np.ndarray], outputs: Sequence[Any], config: int = 0
@@ -258,6 +301,13 @@ class Builder:
     def const_bool(self, value: bool) -> Value: ...
     def const_float(self, ty: Type, value: float) -> Value: ...
     def const_int(self, ty: Type, value: int) -> Value: ...
+    def const_bytes(self, data: bytes, align: int = 1) -> Value:
+        """Pointer to private constant bytes `data`, aligned to `align` bytes: the
+        contents of an array constant, or a kernel saved to be loaded at run time."""
+    def global_ptr(self, name: str, exported: bool = False) -> Value:
+        """Pointer to a new global `name` holding a pointer, NULL at first: an entry of
+        the module's link table. An `exported` one keeps a symbol, so its address can be
+        looked up once compiled (`CompiledModule.address(name)`)."""
     def const_array(self, ty: Type, values: Sequence[float]) -> Value:
         """Pointer to a private constant array of `ty` (a float or integer type) holding
         `values`."""

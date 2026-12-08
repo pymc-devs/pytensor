@@ -7,7 +7,7 @@
 
 use super::builder::{Builder, BuilderState};
 use super::ty::{PyType, Ty};
-use crate::jit::target::{init_llvm, target_machine, vfabi_variants};
+use crate::jit::target::{Target, init_llvm};
 use llvm_sys::LLVMLinkage;
 use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
 use llvm_sys::core as c;
@@ -82,6 +82,8 @@ pub struct ModuleState {
     pub module: LLVMModuleRef,
     pub name: String,
     pub fastmath: bool,
+    /// what code is generated for (`Target`)
+    pub target: Arc<Target>,
     /// set once compiled: no more building
     pub finished: Cell<bool>,
     /// libmvec declarations that must survive until the vectorizer ran
@@ -90,6 +92,8 @@ pub struct ModuleState {
     /// debug information, if asked for (`debug.rs`)
     pub debug: Option<super::debug::DebugInfo>,
     functions: RefCell<Vec<(String, LLVMValueRef, bool)>>,
+    /// the exported globals (`Builder.global_ptr`), by name
+    globals: RefCell<Vec<(String, LLVMValueRef)>>,
     /// a readable name for the generated code in perf maps (not part of the IR, so not
     /// of the module's key)
     label: RefCell<Option<String>>,
@@ -110,6 +114,16 @@ impl ModuleState {
         let r = t.to_llvm(self.ctx);
         self.types.borrow_mut().insert(t.clone(), r);
         r
+    }
+
+    pub fn add_exported_global(&self, name: &str, g: LLVMValueRef) {
+        self.globals.borrow_mut().push((name.to_string(), g));
+    }
+
+    /// The symbol of the exported function or global `name` once compiled: unique in
+    /// the process, so unique in any package (`Module.symbol`).
+    pub fn symbol(&self, name: &str) -> String {
+        format!("pt{}_{name}", self.id)
     }
 
     pub fn check_open(&self) -> PyResult<()> {
@@ -329,11 +343,28 @@ pub struct Module {
 impl Module {
     /// `debug_info`: give every instruction a debug location, the Python code that
     /// emitted it (see `debug.rs`); functions are named by their `debug_name`.
+    /// `target`: what code is generated for (`Target`), default the host.
     #[new]
-    #[pyo3(signature = (name, fastmath = true, debug_info = false))]
-    fn new(name: &str, fastmath: bool, debug_info: bool) -> Self {
+    #[pyo3(signature = (name, fastmath = true, debug_info = false, target = None))]
+    fn new(
+        name: &str,
+        fastmath: bool,
+        debug_info: bool,
+        target: Option<PyRef<'_, super::PyTarget>>,
+    ) -> PyResult<Self> {
         static IDS: AtomicU64 = AtomicU64::new(0);
         init_llvm();
+        let target = match target {
+            Some(t) => t.0.clone(),
+            None => Target::host().clone(),
+        };
+        // The IR assumes 8-byte pointers so far (link table entries, `PtArray` fields).
+        if target.pointer_bits != 64 {
+            return err(format!(
+                "{}: only targets with 64-bit pointers are supported",
+                target.triple
+            ));
+        }
         // SAFETY: creating a fresh context and a module in it.
         let (ctx, module) = unsafe {
             let ctx = c::LLVMContextCreate();
@@ -347,24 +378,83 @@ impl Module {
             module,
             name: name.to_string(),
             fastmath,
+            target,
             finished: Cell::new(false),
             vector_decls: RefCell::new(vec![]),
             types: RefCell::new(HashMap::new()),
             debug: debug_info.then(|| super::debug::DebugInfo::new(ctx, module, name)),
             functions: RefCell::new(vec![]),
+            globals: RefCell::new(vec![]),
             label: RefCell::new(None),
             builders: RefCell::new(vec![]),
         };
-        Module {
+        Ok(Module {
             m: Arc::new(Shared {
                 state: Mutex::new(state),
             }),
-        }
+        })
+    }
+
+    /// What the module's code is generated for.
+    #[getter]
+    fn target(&self, py: Python<'_>) -> PyResult<super::PyTarget> {
+        Ok(super::PyTarget(self.m.lock(py)?.target.clone()))
     }
 
     #[getter]
     fn name(&self, py: Python<'_>) -> PyResult<String> {
         Ok(self.m.lock(py)?.name.clone())
+    }
+
+    /// The symbol the exported function or global `name` has once the module is
+    /// compiled, for code of other modules of its package to call or read by name
+    /// (`external`).
+    fn symbol(&self, py: Python<'_>, name: &str) -> PyResult<String> {
+        Ok(self.m.lock(py)?.symbol(name))
+    }
+
+    /// A function defined outside the module, under the symbol `name`, with `params`
+    /// and `ret`: one of another module of the package (`symbol`) or of the runtime
+    /// (e.g. `ptl_kernel_dot_float64`). Calls of it are resolved when the package is
+    /// linked. Declared once; it has no body.
+    fn external(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        params: Vec<PyType>,
+        ret: PyType,
+    ) -> PyResult<Function> {
+        let st = self.m.lock(py)?;
+        st.check_open()?;
+        let params: Vec<Ty> = params.into_iter().map(|t| t.0).collect();
+        let ret = ret.0;
+        let n = cstring(name);
+        // SAFETY: looking up / declaring a function of this module, with types of its
+        // context.
+        let (raw, fnty) = unsafe {
+            let mut ps: Vec<LLVMTypeRef> = params.iter().map(|t| st.llvm_type(t)).collect();
+            let fnty = c::LLVMFunctionType(st.llvm_type(&ret), ps.as_mut_ptr(), ps.len() as u32, 0);
+            let existing = c::LLVMGetNamedFunction(st.module, n.as_ptr());
+            if existing.is_null() {
+                (c::LLVMAddFunction(st.module, n.as_ptr(), fnty), fnty)
+            } else if c::LLVMGlobalGetValueType(existing) != fnty
+                || c::LLVMCountBasicBlocks(existing) != 0
+            {
+                return err(format!("{name} is declared otherwise in this module"));
+            } else {
+                (existing, fnty)
+            }
+        };
+        Ok(Function {
+            m: self.m.clone(),
+            raw: st.handle(raw),
+            fnty: st.handle(fnty),
+            name: name.to_string(),
+            params,
+            ret,
+            exported: false,
+            has_builder: AtomicBool::new(true),
+        })
     }
 
     /// Readable name of the code in perf maps (default: the module name).
@@ -460,8 +550,8 @@ impl Module {
         verify(&*self.m.lock(py)?)
     }
 
-    /// Verify, optimize, generate machine code and link it into the JIT. Afterwards the
-    /// module can't change.
+    /// Verify, optimize, generate machine code and link it into the JIT, as a package of
+    /// its own. Afterwards the module can't change. Its target must run in this process (`Target.runs_here`).
     #[pyo3(signature = (opt_level = 3))]
     fn compile(&self, py: Python<'_>, opt_level: u32) -> PyResult<CompiledModule> {
         let mut r = compile_modules(py, &[self], opt_level)?;
@@ -474,8 +564,8 @@ fn label_of(st: &ModuleState) -> String {
 }
 
 impl Module {
-    /// Finish the module for compilation: verify, give exported functions unique symbol
-    /// names (by the module's id).
+    /// Finish the module for compilation: verify, give exported functions and globals
+    /// their symbols (`ModuleState::symbol`).
     fn prepare(&self, py: Python<'_>) -> PyResult<Prepared> {
         let st = self.m.lock(py)?;
         st.check_open()?;
@@ -505,17 +595,24 @@ impl Module {
             return err(format!("module {} exports no function", st.name));
         }
         let mut symbols = Vec::new();
-        for (name, f) in &exported {
-            let sym = format!("pt{}_{name}", st.id);
+        for (name, f) in exported.iter().chain(st.globals.borrow().iter()) {
+            let sym = st.symbol(name);
             let s = cstring(&sym);
-            // SAFETY: renaming a function of this (now immutable) module.
+            // SAFETY: renaming a function or global of this (now immutable) module.
             unsafe { c::LLVMSetValueName2(*f, s.as_ptr(), sym.len()) };
             symbols.push((name.clone(), sym));
+        }
+        if !st.target.runs_here {
+            return err(format!(
+                "module {} is generated for {} ({}), which can't run in this process",
+                st.name, st.target.triple, st.target.cpu
+            ));
         }
         Ok(Prepared {
             symbols,
             name: label_of(&st),
             ir: text,
+            target: st.target.clone(),
         })
     }
 }
@@ -525,10 +622,20 @@ struct Prepared {
     name: String,
     /// the IR before optimization
     ir: String,
+    target: Arc<Target>,
 }
 
+/// The exported function that sets a module up once it is linked, if it has one:
+/// `int32 init(char *error, int64 error_len)`, 0 if it succeeded, else 1 with a message
+/// in `error`. Generated code loads the configs of the Rust kernels it calls there.
+pub const INIT: &str = "init";
+/// The exported function that undoes `INIT` before the module's code goes, if it has
+/// one: `void fini()`. It must also undo an `INIT` that failed part way.
+pub const FINI: &str = "fini";
+
 /// Compile several modules: prepared one by one, optimized and code-generated in
-/// parallel (without the GIL), linked one by one.
+/// parallel (without the GIL), linked together as one package (`jit::Jit::link`), and
+/// set up (`INIT`).
 pub fn compile_modules(
     py: Python<'_>,
     modules: &[&Module],
@@ -547,36 +654,81 @@ pub fn compile_modules(
             .map(|m| {
                 let t = std::time::Instant::now();
                 let r = match m.state.lock() {
-                    Ok(st) => codegen(st.module, opt_level),
+                    Ok(st) => codegen(st.module, &st.target, opt_level),
                     Err(_) => Err("an earlier panic left the module broken".to_string()),
                 };
                 r.map(|obj| (obj, t.elapsed().as_secs_f64()))
             })
             .collect()
     });
-    let mut j = crate::jit::jit().lock().unwrap_or_else(|e| e.into_inner());
-    let mut linked = Vec::with_capacity(prepared.len());
-    for (p, r) in prepared.iter().zip(results) {
-        let (obj, secs) = r.map_err(PyRuntimeError::new_err)?;
-        let code = j
-            .add_object(&p.symbols[0].1, &obj, &p.name)
-            .map_err(PyRuntimeError::new_err)?;
-        linked.push((code, secs));
+    let mut objects = Vec::with_capacity(prepared.len());
+    for r in results {
+        objects.push(r.map_err(PyRuntimeError::new_err)?);
     }
+    let symbols: Vec<&str> = prepared
+        .iter()
+        .flat_map(|p| p.symbols.iter().map(|(_, sym)| sym.as_str()))
+        .collect();
+    let (mut package, mut addresses) = {
+        let linked: Vec<crate::jit::Object<'_>> = prepared
+            .iter()
+            .zip(&objects)
+            .map(|(p, (obj, _))| crate::jit::Object {
+                bytes: obj,
+                symbol: &p.symbols[0].1,
+                label: &p.name,
+            })
+            .collect();
+        let mut j = crate::jit::jit().lock().unwrap_or_else(|e| e.into_inner());
+        j.link(&linked, &symbols).map_err(PyRuntimeError::new_err)?
+    };
+    let addresses: Vec<HashMap<String, usize>> = prepared
+        .iter()
+        .map(|p| {
+            p.symbols
+                .iter()
+                .map(|(name, sym)| (name.clone(), addresses.remove(sym).unwrap()))
+                .collect()
+        })
+        .collect();
+    // Set the modules up (`INIT`), and have the package undo it before its code goes
+    // (`FINI`). A module whose setup fails is undone with the others when the package
+    // is dropped.
+    for (p, a) in prepared.iter().zip(&addresses) {
+        if let Some(&fini) = a.get(FINI) {
+            // SAFETY: the module's exported `FINI`, a `void()` function.
+            unsafe { package.add_fini(std::mem::transmute::<usize, extern "C" fn()>(fini)) };
+        }
+        if let Some(&init) = a.get(INIT) {
+            let mut error = [0u8; 512];
+            // SAFETY: the module's exported `INIT`, an `i32(char*, i64)` function,
+            // given a buffer of that many bytes.
+            let rc = unsafe {
+                let init: extern "C" fn(*mut u8, i64) -> i32 = std::mem::transmute(init);
+                init(error.as_mut_ptr(), error.len() as i64)
+            };
+            if rc != 0 {
+                let end = error.iter().position(|&c| c == 0).unwrap_or(error.len());
+                return Err(PyRuntimeError::new_err(format!(
+                    "setting up module {} failed: {}",
+                    p.name,
+                    String::from_utf8_lossy(&error[..end])
+                )));
+            }
+        }
+    }
+    let package = Arc::new(package);
     let total_s = t0.elapsed().as_secs_f64();
     let mut out = Vec::with_capacity(prepared.len());
-    for (p, (code, compile_s)) in prepared.into_iter().zip(linked) {
-        let mut addresses = HashMap::new();
-        for (name, sym) in p.symbols {
-            addresses.insert(name, j.lookup(&sym).map_err(PyRuntimeError::new_err)?);
-        }
+    for ((p, (_, compile_s)), addresses) in prepared.into_iter().zip(objects).zip(addresses) {
         out.push(CompiledModule {
             addresses,
             compile_s,
             total_s,
             ir: p.ir,
+            target: p.target,
             opt_level,
-            _code: code,
+            _package: package.clone(),
         });
     }
     Ok(out)
@@ -596,17 +748,19 @@ pub fn compile_many(
 
 /// A compiled module: addresses of its exported functions.
 ///
-/// It owns the module's code in the JIT: when the last reference to it goes, the code
-/// is removed (`jit::Code`). Whatever may call into the code must keep it, e.g. a
-/// program's function does through its keepalive.
+/// It shares the code of its package in the JIT with the modules compiled with it: when
+/// the last of them goes, the code is removed (`jit::Package`). Whatever may call into
+/// the code must keep one of them, e.g. a program's function does through its
+/// keepalive.
 #[pyclass(module = "pytensor_llvm.ir", frozen)]
 pub struct CompiledModule {
     addresses: HashMap<String, usize>,
     compile_s: f64,
     total_s: f64,
     ir: String,
+    target: Arc<Target>,
     opt_level: u32,
-    _code: crate::jit::Code,
+    _package: Arc<crate::jit::Package>,
 }
 
 #[pymethods]
@@ -639,7 +793,7 @@ impl CompiledModule {
         remarks: bool,
     ) -> PyResult<String> {
         let level = opt_level.unwrap_or(self.opt_level);
-        py.detach(|| optimized_text(&self.ir, level, remarks))
+        py.detach(|| optimized_text(&self.ir, &self.target, level, remarks))
             .map_err(PyRuntimeError::new_err)
     }
 
@@ -903,9 +1057,13 @@ fn run_pipeline(
 /// The IR of a module as the compiler sees it after optimization: `ir` (as printed
 /// before compiling) parsed into a fresh context and run through the same pipeline.
 /// With `remarks`, LLVM's optimization remarks first, as comments (see `optimized_ir`).
-fn optimized_text(ir: &str, opt_level: u32, remarks: bool) -> Result<String, String> {
-    init_llvm();
-    let machine = target_machine(opt_level)?;
+fn optimized_text(
+    ir: &str,
+    target: &Target,
+    opt_level: u32,
+    remarks: bool,
+) -> Result<String, String> {
+    let machine = target.machine(opt_level)?;
     let tmr = machine.as_mut_ptr();
     let mut text = String::new();
     if remarks {
@@ -1020,9 +1178,9 @@ unsafe fn dump_ir(m: LLVMModuleRef) {
 }
 
 /// Optimize a module and generate an object file.
-fn codegen(m: LLVMModuleRef, opt_level: u32) -> Result<Vec<u8>, String> {
+fn codegen(m: LLVMModuleRef, target: &Target, opt_level: u32) -> Result<Vec<u8>, String> {
     let _shared = REMARKS.read().unwrap_or_else(|e| e.into_inner());
-    let machine = target_machine(opt_level)?;
+    let machine = target.machine(opt_level)?;
     let tmr = machine.as_mut_ptr();
     optimize(m, tmr, opt_level)?;
     // SAFETY: `m` is a finished module used only by this thread; `tmr` is a live target
@@ -1049,9 +1207,4 @@ fn codegen(m: LLVMModuleRef, opt_level: u32) -> Result<Vec<u8>, String> {
         c::LLVMDisposeMemoryBuffer(buf);
         Ok(obj)
     }
-}
-
-/// glibc libmvec variants to advertise (ISA letter, f64 lanes).
-pub fn vector_variants() -> Vec<(char, u32)> {
-    vfabi_variants()
 }

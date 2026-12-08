@@ -80,5 +80,11 @@ class ExceptionClasses:
             )
         return name
 
+    def update(self, other: ExceptionClasses) -> None:
+        """Add the classes of `other`, the table of a module the program reuses
+        (cache.py), with the same check as `name`."""
+        for exc in other.classes.values():
+            self.name(exc)
+
 
 __all__ = ["ExceptionClasses", "error_kind", "exception_name", "site_text"]

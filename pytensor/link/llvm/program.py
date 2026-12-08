@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from pytensor.graph.basic import Constant
+from pytensor.link.llvm.cache import module_key
 from pytensor.link.llvm.codegen.context import STACK_TEMPORARY_BYTES
 from pytensor.link.llvm.codegen.errors import ExceptionClasses
 from pytensor.link.llvm.codegen.graph import (
@@ -53,7 +54,7 @@ from pytensor.scalar.basic import ScalarType
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from pytensor_llvm.ir import CompiledModule
+    from pytensor_llvm.ir import CompiledModule, Target
     from pytensor_llvm.runtime import Function
 
     from pytensor.graph.basic import Apply
@@ -98,6 +99,11 @@ class Options:
     #: a divergence. PyMC's logp sets `(ParameterValueError,)`. The error says so
     #: (`PT_RECOVERABLE`, `llvm_error.recoverable`); linear algebra failures always do.
     recoverable_exceptions: tuple[type[BaseException], ...] = ()
+    #: what code is generated for (`pytensor_llvm.ir.Target`); None: the host, with
+    #: its CPU and features. Compiled functions run in this process, so the target
+    #: must run here (`Target.runs_here`), e.g. `Target(cpu="x86-64-v3")` to generate
+    #: the code a machine of that level would get.
+    target: Target | None = None
 
     @property
     def codegen(self) -> CodegenOptions:
@@ -110,6 +116,7 @@ class Options:
             linalg_parallel=self.linalg_parallel,
             numba_fallback=self.numba_fallback,
             recoverable_exceptions=tuple(self.recoverable_exceptions),
+            target=self.target,
         )
 
     def __post_init__(self):
@@ -233,7 +240,11 @@ class Stats:
     #: compiling in parallel slow each other down). `llvm_cpu_s / llvm_wall_s` is the
     #: parallelism the compile got.
     llvm_cpu_s: float = 0.0
+    #: the node modules: one per distinct key of the steps compiled on their own
     n_modules: int = 0
+    #: the steps compiled on their own that call another step's module, which has
+    #: their key (cache.py)
+    n_shared: int = 0
     n_rust_kernels: int = 0
     n_numba: int = 0
     n_units: int = 0
@@ -254,6 +265,16 @@ class Stats:
             return False
         self._counted.add(key)
         return True
+
+    def add(self, other: Stats) -> None:
+        """Add what generating a node module counted (`other`, the module's own
+        statistics)."""
+        self.n_rust_kernels += other.n_rust_kernels
+        self.n_numba += other.n_numba
+        self.n_units += other.n_units
+        self.numba += other.numba
+        self.inplace += other.inplace
+        self.numba_s += other.numba_s
 
     def ir(
         self,
@@ -313,9 +334,8 @@ class Program:
     frame_bytes: int
     #: the profiling cells: on/off, calls, then nanoseconds per step (`PROFILE_*`)
     profile_cells: np.ndarray
-    #: the address and config of the program's kernel
+    #: the address of the program's kernel (its config is unused: 0)
     address: int
-    config: int
     #: may it run work on the runtime's thread pool? Calls then run on the pool.
     uses_pool: bool
     #: the compiled function, callable from Python
@@ -347,14 +367,13 @@ class Program:
         self.profile_cells = profile
         self.address = unit.address
         self.uses_pool = uses_pool
-        self.config = unit.config
 
         def shape(k):
             return [None if n is None else int(n) for n in types[k].shape]
 
         self.function = _runtime().Function(
             self.address,
-            self.config,
+            0,
             [
                 (np.dtype(types[k].dtype), shape(k), c)
                 for k, c in zip(in_ids, contiguous, strict=True)
@@ -363,7 +382,12 @@ class Program:
                 (np.dtype(types[k].dtype), shape(k), m is Passing.CALLER_BUFFER)
                 for k, m in zip(out_ids, modes, strict=True)
             ],
-            [unit.compiled, unit.links.keepalive],
+            # (the package's code, and what the link tables point into)
+            [
+                unit.compiled,
+                unit.links.keepalive,
+                *(m.links.keepalive for m in unit.own_modules.values()),
+            ],
             uses_pool,
             # The table of exception classes is complete: everything is generated.
             unit.exceptions.classes,
@@ -779,11 +803,32 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
     modes = _output_modes(steps, out_ids, types)
     t0 = time.perf_counter()
     exceptions = ExceptionClasses()
-    modules = {
-        step: build_own_module(step, planner, opts.codegen, exceptions, stats)
-        for step in steps
-        if step.own_module
-    }
+    # The modules of the steps compiled on their own, one per distinct key: steps with
+    # the same key share one. Each is generated for its key alone (with a planner,
+    # statistics and exception classes of its own), so that it is right for every step
+    # with that key.
+    modules: dict = {}
+    by_key: dict = {}
+    for step in steps:
+        if not step.own_module:
+            continue
+        key = module_key(step, opts.codegen, opts.opt_level)
+        module = None if key is None else by_key.get(key)
+        if module is None:
+            module_stats = Stats()
+            module = build_own_module(
+                step,
+                Planner(opts, module_stats),
+                opts.codegen,
+                ExceptionClasses(),
+                module_stats,
+            )
+            stats.add(module_stats)
+            exceptions.update(module.exceptions)
+            if key is not None:
+                by_key[key] = module
+        modules[step] = module
+    distinct = list({id(m): m for m in modules.values()}.values())
     unit = KernelModule.new("program", planner, opts.codegen, exceptions, stats)
     unit.own_modules = modules
     profile = np.zeros(PROFILE_ITEMS + len(steps), dtype=np.uint64)
@@ -812,11 +857,12 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
 
     # compile and link everything at once
     unit.module.label = f"ptl:program[{len(steps)}]"
-    link([*modules.values(), unit], opts.opt_level)
-    for m in modules.values():
+    link([*distinct, unit], opts.opt_level)
+    for m in distinct:
         assert m.compiled is not None
         stats.modules.append(GeneratedModule(m.description, m.compiled))
-    stats.n_modules = len(modules)
+    stats.n_modules = len(distinct)
+    stats.n_shared = len(modules) - len(distinct)
     assert unit.compiled is not None
     stats.modules.append(GeneratedModule("program", unit.compiled))
     stats.ir_gen_s += t1 - t0 - stats.numba_s

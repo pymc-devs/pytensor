@@ -10,16 +10,88 @@ pub mod module;
 pub mod testing;
 pub mod ty;
 
+use crate::jit::target::Target;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::sync::Arc;
 use ty::{PyType, Ty};
 
-/// The SIMD registers of the JIT's target, `(width in bits, number of registers)`:
-/// `(256, 16)` on x86-64 with AVX2, `(512, 32)` with AVX-512. Emitters that keep tiles
-/// of a computation in registers size them with it. The code they generate is for this
-/// target, which is part of the object cache's key.
-#[pyfunction]
-fn target_simd() -> (u32, u32) {
-    crate::jit::target::simd()
+/// What code is generated for (`crate::jit::target::Target`): `Target.host()`, the
+/// default, or e.g. `Target(cpu="x86-64-v3")`. Every module has one
+/// (`Module(..., target=...)`, `Module.target`); emitters whose code depends on it read
+/// it there, e.g. Dot sizes its tiles with `simd`. Targets are equal if they generate
+/// the same code, and hashable.
+#[pyclass(module = "pytensor_llvm.ir", name = "Target", frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PyTarget(pub Arc<Target>);
+
+#[pymethods]
+impl PyTarget {
+    /// `triple` default the host's; `cpu` and `features` default the host's for the
+    /// host's triple, else "generic" and none. `vector_variants`: the libmvec variants
+    /// (VFABI ISA letter, f64 lanes) calls may be vectorized to, default libmvec's for
+    /// the architecture and features if the target runs here, else none. Fails if
+    /// LLVM can't generate code for the target.
+    #[new]
+    #[pyo3(signature = (triple = None, cpu = None, features = None, vector_variants = None))]
+    fn new(
+        triple: Option<&str>,
+        cpu: Option<&str>,
+        features: Option<&str>,
+        vector_variants: Option<Vec<(char, u32)>>,
+    ) -> PyResult<Self> {
+        Target::new(triple, cpu, features, vector_variants)
+            .map(|t| PyTarget(Arc::new(t)))
+            .map_err(PyValueError::new_err)
+    }
+
+    /// The host, with its CPU and features: the default target.
+    #[staticmethod]
+    fn host() -> Self {
+        PyTarget(Target::host().clone())
+    }
+
+    #[getter]
+    fn triple(&self) -> &str {
+        &self.0.triple
+    }
+
+    #[getter]
+    fn cpu(&self) -> &str {
+        &self.0.cpu
+    }
+
+    #[getter]
+    fn features(&self) -> &str {
+        &self.0.features
+    }
+
+    #[getter]
+    fn pointer_bits(&self) -> u32 {
+        self.0.pointer_bits
+    }
+
+    /// The SIMD registers code should be written for, `(width in bits, number of
+    /// registers)`: `(256, 16)` on x86-64 with AVX2, `(512, 32)` with AVX-512.
+    #[getter]
+    fn simd(&self) -> (u32, u32) {
+        self.0.simd
+    }
+
+    #[getter]
+    fn vector_variants(&self) -> Vec<(char, u32)> {
+        self.0.vector_variants.clone()
+    }
+
+    /// Can code for it be linked into this process (`Module.compile`)?
+    #[getter]
+    fn runs_here(&self) -> bool {
+        self.0.runs_here
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Target({:?}, cpu={:?})", self.0.triple, self.0.cpu)
+    }
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -54,7 +126,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add(name, PyType(t))?;
     }
     m.add_function(wrap_pyfunction!(testing::call_kernel, m)?)?;
-    m.add_function(wrap_pyfunction!(target_simd, m)?)?;
+    m.add_class::<PyTarget>()?;
     m.add_function(wrap_pyfunction!(module::compile_many, m)?)?;
     Ok(())
 }

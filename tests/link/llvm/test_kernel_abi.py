@@ -27,26 +27,24 @@ def call(kernel, inputs, outputs):
     return ir.call_kernel(kernel.address, inputs, outputs, kernel.config)
 
 
-def sort(mode, input_layout=None):
+def sort(input_layout=None):
     """A kernel sorting the rows of a matrix, made for an input with `input_layout`."""
-    return runtime.Sort(mode, f64, 1, True, [input_layout], [2])
+    return runtime.Sort(f64, 1, True, [input_layout], [2])
 
 
 def test_rust_kernels_run_as_they_were_made():
     values = np.array([[3.0, 1.0, 2.0], [0.0, -1.0, 5.0]])
-    (result,) = call(sort(runtime.OutputMode.Allocated), [values], [(f64, 2)])
+    (result,) = call(sort(), [values], [(f64, 2)])
     np.testing.assert_array_equal(result, np.sort(values, axis=1))
     assert result.flags.c_contiguous
     # made for an input in column-major order: so is what it allocates
     column_major = ([1, 0], ["P", "P"])
-    (result,) = call(
-        sort(runtime.OutputMode.Allocated, column_major), [values], [(f64, 2)]
-    )
+    (result,) = call(sort(column_major), [values], [(f64, 2)])
     np.testing.assert_array_equal(result, np.sort(values, axis=1))
     assert result.flags.f_contiguous
     # into memory the caller provides, with strides of its own
     memory = np.empty((3, 2)).T
-    call(sort(runtime.OutputMode.Provided), [values], [memory])
+    call(sort(), [values], [memory])
     np.testing.assert_array_equal(memory, np.sort(values, axis=1))
 
 
@@ -63,23 +61,13 @@ def test_rust_kernels_run_as_they_were_made():
         ([], [(f64, 2)], "takes 1 inputs and 1 outputs"),
         ([np.zeros((2, 3))] * 2, [(f64, 2)], "takes 1 inputs and 1 outputs"),
         ([np.zeros((2, 3))], [], "takes 1 inputs and 1 outputs"),
-        # memory for an output the kernel returns
-        ([np.zeros((2, 3))], [np.zeros((2, 3))], "provides memory"),
+        # memory of another shape
+        ([np.zeros((2, 3))], [np.zeros((3, 2))], r"it has shape \[3, 2\]"),
     ],
 )
 def test_rust_kernels_reject_other_arguments(inputs, outputs, message):
     with pytest.raises(RuntimeError, match=message):
-        call(sort(runtime.OutputMode.Allocated), inputs, outputs)
-
-
-def test_rust_kernels_reject_missing_or_other_memory():
-    values = np.zeros((2, 3))
-    provided = sort(runtime.OutputMode.Provided)
-    # (no memory, and a shape that is still all zeros: not the array it writes)
-    with pytest.raises(RuntimeError, match=r"expected \[2, 3\]"):
-        call(provided, [values], [(f64, 2)])
-    with pytest.raises(RuntimeError, match=r"it has shape \[3, 2\]"):
-        call(provided, [values], [np.zeros((3, 2))])
+        call(sort(), inputs, outputs)
 
 
 def test_generated_kernels_check_their_arguments_when_asked():

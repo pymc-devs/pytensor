@@ -40,14 +40,14 @@ pub mod parallel;
 pub mod random;
 
 use crate::abi::{ABI_VERSION, OwnedBuf, PT_OWNED, PT_SCRATCH, PT_WANT_SCRATCH, PtBuffer};
-use std::alloc::{Layout, alloc, dealloc};
 pub use error::{
     ERR_ARGUMENT, ERR_ASSERTION, ERR_INDEX, ERR_LINALG, ERR_RUNTIME, ERR_VALUE, ErrorState,
     PT_RECOVERABLE, PtErrorFrame, PtErrorSite, SITE_ALLOC,
 };
+use std::alloc::{Layout, alloc, dealloc};
 use std::ffi::c_char;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 /// Defines the runtime function table (`PtRuntime`, what kernels reach through
 /// `ctx->rt`), its static instance, and the JIT symbol names (`ptl_rt_<name>`) that
@@ -136,12 +136,12 @@ runtime_functions! {
 }
 
 /// The process-wide runtime: the function table every context points to, and the
-/// process-wide state behind it (the JIT; later e.g. device contexts). Starts with the
-/// table, so `ctx->rt` is both.
+/// process-wide state behind it (the thread pool; later e.g. device contexts). Starts
+/// with the table, so `ctx->rt` is both. The JIT is not part of it: it belongs to
+/// whatever compiles (`pytensor_llvm::jit`).
 #[repr(C)]
 pub struct Runtime {
     pub functions: PtRuntime,
-    jit: OnceLock<Mutex<crate::jit::Jit>>,
     /// the thread pool for parallel loops, and its size (0: not chosen yet)
     pool: OnceLock<rayon::ThreadPool>,
     n_threads: AtomicUsize,
@@ -149,7 +149,6 @@ pub struct Runtime {
 
 static RUNTIME: Runtime = Runtime {
     functions: FUNCTIONS,
-    jit: OnceLock::new(),
     pool: OnceLock::new(),
     n_threads: AtomicUsize::new(0),
 };
@@ -199,12 +198,6 @@ impl Runtime {
         }
         self.n_threads.store(n, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// The JIT all generated code is linked into.
-    pub fn jit(&self) -> &Mutex<crate::jit::Jit> {
-        self.jit
-            .get_or_init(|| Mutex::new(crate::jit::Jit::new().expect("failed to create LLJIT")))
     }
 }
 
@@ -468,7 +461,10 @@ unsafe extern "C" fn rt_scratch(ctx: *mut PtCtx, bytes: usize) -> *mut u8 {
     // SAFETY: the contract of the runtime functions.
     let ctx = unsafe { context(ctx) };
     if bytes > isize::MAX as usize {
-        ctx.fail(&SITE_ALLOC, &format!("could not allocate {bytes} bytes of scratch"));
+        ctx.fail(
+            &SITE_ALLOC,
+            &format!("could not allocate {bytes} bytes of scratch"),
+        );
         return std::ptr::null_mut();
     }
     ctx.scratch.get(bytes)
@@ -496,7 +492,10 @@ unsafe extern "C" fn rt_alloc_result(
         // SAFETY: the contract of the runtime functions.
         let ctx = unsafe { context(ctx) };
         if bytes > isize::MAX as usize || align > SCRATCH_ALIGN {
-            ctx.fail(&SITE_ALLOC, &format!("could not allocate {bytes} bytes of scratch"));
+            ctx.fail(
+                &SITE_ALLOC,
+                &format!("could not allocate {bytes} bytes of scratch"),
+            );
             return std::ptr::null_mut();
         }
         let p = ctx.scratch.get(bytes);
@@ -542,7 +541,9 @@ unsafe extern "C" fn rt_fail(
     };
     // SAFETY: the contract of the runtime functions; `site` is a site of the calling
     // code, which lives as long as the function the call runs.
-    unsafe { context(ctx) }.error.set(unsafe { &*site }, &detail);
+    unsafe { context(ctx) }
+        .error
+        .set(unsafe { &*site }, &detail);
 }
 
 unsafe extern "C" fn rt_error_frame(ctx: *mut PtCtx, step: i64) {

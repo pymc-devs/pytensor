@@ -68,14 +68,12 @@ class _ScratchScope(list[tuple[ir.Value, ir.Value | Slot]]):
 
 @dataclass
 class Codegen:
-    """The state of generating one function's code: the builder, the kernel's
-    parameters (`ctx`, its `config` = link table) and the module the function is in
-    (`unit`: its options, its link table, how inner graphs are planned)."""
+    """The state of generating one function's code: the builder, the call's context
+    (`ctx`) and the module the function is in (`unit`: its options, its link table,
+    how inner graphs are planned)."""
 
     b: ir.Builder
     ctx: ir.Value
-    #: the kernel's config: its link table (call.py)
-    config: ir.Value
     unit: KernelModule
     #: the name of the function being built (nested functions are named after it)
     name: str = ""

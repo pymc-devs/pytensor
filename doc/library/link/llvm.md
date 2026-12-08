@@ -141,11 +141,12 @@ graph into units.
   graph (like a unit's inner graph) and calls a **kernel** per step.
 * **kernel**: anything with the kernel ABI (section 6): a **generated kernel** (LLVM: a
   node, a unit, a program's function), a **Rust kernel**, or a **numba kernel**.
-  Each has a **config**: its read-only
-  data, made when planning (a Rust kernel's parameters, a generated kernel's link
-  table).
-* **link table**: a generated kernel's config: the addresses of the kernels it calls
-  (each followed by its config) and of its array constants (section 2a).
+  Each has a **config**: its read-only data, made when planning (a Rust kernel: the
+  kernel itself; a numba kernel: its cfunc). Generated kernels have none: what they
+  link to is in their module.
+* **link table**: the pointers a generated module's code loads that aren't part of
+  the IR: the address and cfunc of the numba kernels it calls, and the configs of
+  the Rust kernels it calls (section 2a).
 * **session**: everything one caller (e.g. one sampler chain) needs to run a program:
   its context (C: `PtSession`).
 * **function** (`function/`, Python `pytensor_llvm.runtime.Function`, C
@@ -279,13 +280,11 @@ The LLVM function of a node (or of a compiled unit) has one argument per input a
 output:
 
 ```text
-define internal i32 @f(ptr %ctx, ptr %config, <inputs>, <outputs>)
+define internal i32 @f(ptr %ctx, <inputs>, <outputs>)
 ```
 
 * `ctx`: the context (section 5a): runtime functions, errors, scratch memory, the
   random state.
-* `config`: the kernel's link table (section 2a): the kernels it calls and its array
-  constants.
 * Inputs: by value, in their representation.
 * Outputs: as their passing says (see 3).
 * Returns 0 on success, nonzero on failure with the message set on `ctx`.
@@ -306,15 +305,27 @@ so units and generated loops can contain every kind of node. The called kernel's
 scratch is released after the call; an error returns its code (the kernel set the
 message); the results it hands back stay (section 4).
 
-Addresses aren't part of the IR. A generated kernel's **link table** (`LinkTable`) holds them as
-pointer-sized entries: two per called kernel (its address, then its config), one per
-array constant (the address of its contents, packed in its memory order and kept alive
-with the table; equal ones share an entry). The IR loads entry `k` from `config`; the
-link table is the generated kernel's config. Everything generated into one module
-(`codegen/kernel_module.py`: `KernelModule`, with the options and the link table its
-code shares) becomes one kernel. The modules of a program are compiled and linked
-together (`link`): then every table is fixed, and the entries of the modules a program
-calls (the steps' own modules) get their addresses; nothing is patched later.
+What a module's code links to is named, not addressed, wherever it can be, so that a
+module needs nothing from the process that generated it:
+
+* A **Rust kernel** is called by its symbol in the runtime
+  (`ptl_kernel_<kernel>_<dtype>`). Its config is an entry of the module's **link
+  table** (`LinkTable`), a global of the module, which the module's init function
+  loads from the kernel's saved bytes (`ptl_load_<kernel>_<dtype>`) when it is linked;
+  its fini function frees it before the code goes.
+* **Code of another module** (a step's own module) is called by its symbol
+  (`Module.symbol`, `Module.external`).
+* **Array constants** are constants of the module (`Builder.const_bytes`, packed in
+  their memory order; equal ones share one).
+* A **numba kernel** only exists in this process: its address and cfunc are entries of
+  the link table that Python writes once the module is linked (exported globals,
+  looked up by name), as is the address of the profile counters.
+
+Everything generated into one module (`codegen/kernel_module.py`: `KernelModule`, with
+the options and the link table its code shares) becomes one kernel. The modules of a
+program are compiled and linked together as one package (`link`): their symbols
+resolve within it, each module is set up (`init`), and Python writes its entries;
+nothing is patched later.
 
 Every node is planned and generated the same way, wherever it is: its op's emitter runs
 it if it supports the node (decided by `can_generate`, nothing is generated to find
@@ -607,10 +618,15 @@ flags as soon as it allocates (`rt_alloc_result` does).
 
 ## 5a. Runtime, session, context
 
+The runtime is a crate of its own, `pytensor-llvm-runtime` (`rust/pytensor-llvm/runtime`):
+everything a compiled program needs to run, without Python or LLVM, so a program can
+run in a host that has neither. The extension (`rust/pytensor-llvm/src`) adds the IR
+builder, the JIT and the Python bindings, and re-exports the runtime's modules.
+
 Three levels of state:
 
 * **The runtime**, one per process (`runtime::runtime()`): the table of runtime functions
-  and the process-wide state behind it (the JIT; later e.g. device contexts). The
+  and the process-wide state behind it (the thread pool; later e.g. device contexts). The
   functions are defined once (`runtime_functions!`): the C table kernels reach through
   `ctx->rt` (numba kernels, Rust kernels) and the JIT symbols `ptl_rt_<name>`
   generated code links against come from the same list.
@@ -688,10 +704,13 @@ and a kernel is passed a scalar as a 0-d array.
 
 **What a call says about itself.** The caller fills in `ndim`, `dtype` and the `shape`
 and `strides` pointers of every argument, outputs included, and passes the number of
-inputs and outputs. Kernels never write these. An output has `data` if the caller
-provides its memory, and a NULL `data` if the kernel is to return it (allocated, or a
-view); then its `flags` say what memory the caller wants (section 3), which the kernel
-passes to `alloc_result` if it allocates. So a kernel can tell whether it is called with the arguments it was made for.
+inputs and outputs. Kernels never write these. The caller sets `PT_PROVIDED` in an
+output's `flags` if it provides the memory (`data` may then be NULL for an empty
+array: the flag says it, not `data`); otherwise `data` is NULL and the kernel is to
+return the output (allocated, or a view), and its `flags` say what memory the caller
+wants (section 3), which the kernel passes to `alloc_result` if it allocates. So a
+kernel can tell whether it is called with the arguments it was made for, and the
+caller chooses per call whether it provides an output's memory.
 Generated kernels know their arguments from their signature and don't look (with
 `check_layouts`, or `PYTENSOR_LLVM_CHECK_LAYOUTS=1`, the wrapper does, on every call:
 the counts, every `ndim` and `dtype`, and the layouts the signature claims). Rust
@@ -703,8 +722,8 @@ overlap no input and no other output (unless the kernel works in place, which on
 generated kernels do). The function checks what types don't promise (equal dynamic
 lengths for broadcasting, index bounds).
 
-**In Rust**, a `PtArray` is only the layout (`src/abi.rs`): it has no methods. Code
-works with the types of `src/array.rs`, each of which has an invariant, an `unsafe`
+**In Rust**, a `PtArray` is only the layout (`runtime/src/abi.rs`): it has no methods. Code
+works with the types of `runtime/src/array.rs`, each of which has an invariant, an `unsafe`
 constructor that takes the invariant on trust (or checks the part of it that can be
 checked), and safe methods:
 
@@ -723,24 +742,34 @@ builds for a call of the program, from the types it was made with). Buffers are
 reference each, released when dropped); raw `PtBuffer*`s only exist in `PtArray`s and
 at the C and numpy boundaries.
 
-**Rust kernels** are written with `src/kernels/mod.rs`: a kernel is a type holding its
+**Rust kernels** are written with `runtime/src/kernels/mod.rs`: a kernel is a type holding its
 parameters that implements `Kernel` (`arity`, `output_layouts`, and `run(ctx, args)`),
 and `entry::<K>` is its function with the ABI above, with a `K` as its config. Writing
 one needs no `unsafe`. A kernel is made for the layouts of its inputs (and the number
 of axes of its outputs), and chooses the layouts of its outputs then
-(`output_layouts`, packed); the planner chooses whether each output is provided or
-allocated (its mode). `Args` hands out the inputs as `PtArrayRef`s and the outputs as
+(`output_layouts`, packed); the caller chooses per call whether each output is provided
+or allocated (`PT_PROVIDED`). `Args` hands out the inputs as `PtArrayRef`s and the outputs as
 `OutSlot`s, and typed arrays on top (`Array<T>`, `ArrayMut<T>`: also as faer
 matrices, or lane by lane along an axis). Asking for input `i` as an array of `T`
-checks its dtype; asking for an output checks its dtype, number of axes, and that it
-is provided or to be returned as the kernel's mode says, and allocates it in its
-layout; `entry` checks the number of arguments. A kernel
+checks its dtype; asking for an output checks its dtype and number of axes, and the
+shape of provided memory, or allocates it in its layout; `entry` checks the number of arguments. A kernel
 called with other arguments than it was made for fails with an error, and a panic is
 caught and reported as one: kernels are called from generated code, whose frames
 can't be unwound. One kernel keeps raw pointers of its own: the hand-vectorized
 matrix-vector loop in `kernels/linalg.rs`.
 
-**The function** (`src/function/`) calls a program: it checks the inputs against
+A kernel is made once, in Python, and **saved** as bytes: the kernel itself with
+postcard (its parameters and the output layouts it chose), after a format byte and the
+inputs the call may overwrite. The runtime exports each kernel per dtype under fixed
+names (`kernels/exports.rs`): its entry `ptl_kernel_<kernel>_<dtype>` and its loader
+`ptl_load_<kernel>_<dtype>(bytes, len, error, error_len)`, which returns the config
+or NULL with a message; `ptl_kernel_free` frees a config. They are JIT symbols like
+the runtime functions. Loading gives back exactly the kernel that was made, with no
+choice made again: the code calling it was compiled against its layouts.
+`RustKernel.serialized(writable)`, `entry_symbol` and `load_symbol` give what
+generated code needs to load the kernel itself.
+
+**The function** (`runtime/src/function/`) calls a program: it checks the inputs against
 their types, provides memory for the outputs the program writes (the caller's, if it
 is C-contiguous, else new memory that is copied where the caller wants it), calls the
 program's function and takes over the buffers of the outputs it hands over (copying
@@ -775,9 +804,16 @@ A small LLVM wrapper (`rust/pytensor-llvm/src/ir`) on top of `llvm-sys`:
   operand becomes a vector of it), `b.splat`, `b.extract_element`,
   `b.insert_element`, `b.reduce_fadd`, and `ir.Intrinsic.FmulAdd`, which fuses where the
   target can. Vector loads and stores need only their element's alignment.
-  `ir.target_simd()` is the width and number of the target's registers, to size tiles
-  with (`dispatch/dot.py`).
-* `Module.compile()` verifies, optimizes, generates machine code and adds it to the JIT.
+  `module.target.simd` is the width and number of the target's registers, to size
+  tiles with (`dispatch/dot.py`).
+* Every module is generated for a target, `ir.Target`: the triple, CPU and features
+  LLVM compiles for, and what the IR depends on (pointer width, SIMD registers, the
+  libmvec variants calls may be vectorized to). The default is the host
+  (`ir.Target.host()`); the linker's `target` option chooses another, e.g.
+  `ir.Target(cpu="x86-64-v3")`.
+* `Module.compile()` verifies, optimizes, generates machine code and adds it to the JIT;
+  `compile_many` does it for several modules, linked together as one package.
+  The module's target must run in this process (`Target.runs_here`).
 * The package ships type stubs (`ir.pyi`, ... next to its `__init__.py`, with
   `py.typed`), so editors and type checkers know the builder.
 
@@ -839,9 +875,31 @@ Then:
    function, temporaries are in its frames (`planning/memory.py`),
    graph outputs are produced in the caller's memory or allocated straight into their
    slots (`OutputDestination.slot_for_new_memory`; copied where they can't be), and array constants are
-   in its link table.
+   constants of its module.
 2. **Compile and link**: all generated modules, the program's function included, in
    one parallel batch (`kernel_module.link`).
+
+**Packages and shared node modules** (`cache.py`). Each program is linked as a
+package of its own: its modules go into a JITDylib of their own (`jit::Jit::link`),
+which sees the runtime's functions and the process's symbols, and whose symbols nothing
+else sees. Two programs may hold the same code; dropping a program drops its code.
+Within a program, the steps compiled on their own that have the same key share one
+module. The key (`cache.module_key`) is the op's key, the node's input and output types
+and constant inputs, the step's signature, the options of code generation (with the
+target) and the optimization level.
+
+The op's key comes from `llvm_cache_key(op, node)`, a dispatcher next to `llvm_emit`
+(the emitter writes code and returns nothing, and the key is needed before it runs). Its
+default is the op's type and `__props__`, with ops and inner graphs among them replaced
+by their keys (`op_cache_key`, `fgraph_cache_key`, which ignores names), so an Elemwise
+of a Composite built again gets the same key. OpFromGraph, Scan and the scalar ops
+register their own; a node whose op has no `__props__` has no key and shares nothing.
+An emitter whose code depends on anything else (global config, the environment) has to
+put it into its key.
+A module is generated for its key alone, with its own planner, statistics and exception
+classes, which the program adds to its own (`Stats.add`, `ExceptionClasses.update`), so
+it is right for every step with its key. `stats.n_shared` counts the steps that call
+another step's module.
 
 `program.dump()` prints a program as tables: every value with its type, its memory
 (`input 0`, `constant`, `stack +64` or `scratch +0` in a frame, `output 0` for a value
@@ -927,8 +985,8 @@ is copied there.
 
 `program.set_profiling(True)` times every step of the program's function (two clock
 reads per step). `program.profile()` returns rows `(description, calls, seconds)`, `program.profile_report()` a table,
-slowest first; `reset_profile()` clears the counters. The counters are an array in the
-program's link table, added to atomically (`ptl_rt_counter_add`), so calls from
+slowest first; `reset_profile()` clears the counters. The counters are an array whose
+address is in the program's link table, added to atomically (`ptl_rt_counter_add`), so calls from
 several threads (or through the C API) add up.
 
 With `PYTENSOR_LLVM_PERF=1` generated functions keep frame pointers and every linked object is written to `/tmp/perf-<pid>.map`. The planner labels

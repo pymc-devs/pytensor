@@ -43,6 +43,8 @@ class CodegenOptions:
     fastmath: bool = True
     #: locate every instruction at the Python code that emitted it
     debug_info: bool = False
+    #: what code is generated for (`ir.Target`); None: the host
+    target: ir.Target | None = None
     #: may the faer kernels generated code calls (Dot's, for large products) use the
     #: runtime's thread pool (the program's `linalg_parallel`)?
     linalg_parallel: bool = False
@@ -64,7 +66,7 @@ class KernelModule:
     options: CodegenOptions
     #: how the inner graphs its code runs are planned
     planner: Planner
-    #: the module's link table: the kernels its code calls, its array constants
+    #: the module's link table: the kernels its code calls (call.py)
     links: LinkTable = field(default_factory=LinkTable)
     #: what it runs, for stats and perf maps
     description: str = ""
@@ -146,7 +148,10 @@ class KernelModule:
         own), what its code generation counts in `stats`."""
         options = CodegenOptions() if options is None else options
         module = ir.Module(
-            name, fastmath=options.fastmath, debug_info=options.debug_info
+            name,
+            fastmath=options.fastmath,
+            debug_info=options.debug_info,
+            target=options.target,
         )
         return cls(
             module,
@@ -169,10 +174,6 @@ class KernelModule:
             raise ValueError(f"{self.module.name} isn't linked yet")
         return self.compiled.address(symbol)
 
-    @property
-    def config(self) -> int:
-        """The config to call its kernel with: its link table, once linked."""
-        return self.links.address
 
 
 #: The name of a module's kernel (`kernel.build_kernel_wrapper`).
@@ -183,15 +184,17 @@ NODE = "node"
 
 
 def link(units: Sequence[KernelModule], opt_level: int = 3) -> None:
-    """Compile the modules `units` together and link them: fix their link tables, and
-    write into them the address and config of the modules they call (which must be
-    among `units`). Their kernels can be called from then on (`address`, `config`)."""
+    """Compile the modules `units` together and link them, as one package which no
+    other code sees (`ir.compile_many`): the modules they call by symbol must be among
+    `units`. Each is set up (its init function: `LinkTable.finish`), and the entries of
+    its link table that Python writes are written. Their kernels can be called from
+    then on (`address`)."""
+    for unit in units:
+        unit.links.finish(unit)
     compiled = ir.compile_many([unit.module for unit in units], opt_level=opt_level)
     for unit, c in zip(units, compiled, strict=True):
         unit.compiled = c
-        unit.links.fix()
-    for unit in units:
-        unit.links.write_module_entries()
+        unit.links.write(c)
 
 
 __all__ = ["KERNEL", "NODE", "CodegenOptions", "KernelModule", "link"]

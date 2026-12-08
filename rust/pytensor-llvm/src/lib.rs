@@ -1,39 +1,36 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
-//! Native code generation and runtime for PyTensor's LLVM backend (`pytensor/link/llvm`).
+//! Native code generation for PyTensor's LLVM backend (`pytensor/link/llvm`), and its
+//! Python extension.
 //!
+//! The runtime, everything compiled programs need to run, is its own crate
+//! (`pytensor-llvm-runtime`); its modules are re-exported here:
 //! * `abi`, `array`, `dtype`, `layout`: the data: the kernel ABI (arrays, buffers),
 //!   arrays as Rust uses them, dtypes, what is known about strides;
-//! * `ir` (Python: `pytensor_llvm.ir`): the IR builder Python generates code with,
-//!   modules, compilation;
-//! * `jit`: the JIT and LLVM setup (`target`), perf maps (`perf`);
-//! * `runtime`: the process-wide runtime (runtime functions, JIT, thread pool) and the
+//! * `runtime`: the process-wide runtime (runtime functions, thread pool) and the
 //!   context of a call, and what generated code calls (`math`, `random`, `parallel`);
 //! * `kernels`: writing Rust kernels, and the kernels (`linalg`, `sort`);
-//! * `function`: calling a compiled program (and from C: `capi`);
+//! * `function`: calling a compiled program (and from C: `capi`).
+//!
+//! This crate:
+//! * `ir` (Python: `pytensor_llvm.ir`): the IR builder Python generates code with,
+//!   modules, compilation;
+//! * `jit`: the process-wide JIT and LLVM setup (`target`), perf maps (`perf`);
 //! * `python` (Python: `pytensor_llvm.runtime`): compiled functions and Rust kernels
-//!   for Python;
-//! * `testing`: calling kernels in tests.
+//!   for Python.
 
 use pyo3::prelude::*;
 
-pub mod abi;
-pub mod array;
-pub mod dtype;
-pub mod function;
+pub use pytensor_llvm_runtime::{abi, array, dtype, function, kernels, layout, runtime};
+
 pub mod ir;
 pub mod jit;
-pub mod kernels;
-pub mod layout;
 pub mod python;
-pub mod runtime;
-#[cfg(test)]
-pub mod testing;
 
-/// Contents of the C header (include/pytensor_llvm.h).
+/// Contents of the C header (`runtime/include/pytensor_llvm.h`).
 #[pyfunction]
 fn c_header() -> &'static str {
-    include_str!("../include/pytensor_llvm.h")
+    pytensor_llvm_runtime::C_HEADER
 }
 
 #[pyfunction]

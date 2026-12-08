@@ -19,8 +19,8 @@
 //! hold anything, also nothing yet (a fresh output): kernels write before they read.
 
 use crate::abi::{
-    MAX_NDIM, OwnedBuf, PT_OWNED, PtArray, PtBuffer, bad_size, c_strides, checked_nbytes,
-    is_c_contiguous, validate_array,
+    MAX_NDIM, OwnedBuf, PT_OWNED, PT_PROVIDED, PtArray, PtBuffer, bad_size, c_strides,
+    checked_nbytes, is_c_contiguous, validate_array,
 };
 use crate::dtype::DType;
 use crate::layout::Layout;
@@ -555,11 +555,11 @@ unsafe fn copy_strided(
 /// passed for it.
 ///
 /// Invariant: the header's `shape` and `strides` point to storage of its `ndim` that is
-/// ours alone to read and write during `'a`, and its dtype code is valid. If `data` is
-/// not null the caller provides the memory: with the header's shape and strides it is
-/// an array to write (the invariant of `PtArrayMut`). If `data` is null the kernel
-/// produces the output, and what it puts there is the caller's from then on: a buffer
-/// reference, or a view of memory the caller keeps alive.
+/// ours alone to read and write during `'a`, and its dtype code is valid. If its flags
+/// have `PT_PROVIDED` the caller provides the memory: with the header's shape and
+/// strides it is an array to write (the invariant of `PtArrayMut`). Otherwise the
+/// kernel produces the output, and what it puts there is the caller's from then on: a
+/// buffer reference, or a view of memory the caller keeps alive.
 pub struct OutSlot<'a> {
     raw: &'a mut PtArray,
     dtype: DType,
@@ -588,7 +588,7 @@ impl<'a> OutSlot<'a> {
     /// Whether the caller provides the memory (otherwise the kernel produces the
     /// output).
     pub fn is_provided(&self) -> bool {
-        !self.raw.data.is_null()
+        self.raw.flags & PT_PROVIDED != 0
     }
 
     /// The header's shape and strides storage.
@@ -644,14 +644,17 @@ impl<'a> OutSlot<'a> {
         Ok(())
     }
 
+    /// The output is the kernel's to produce, and wasn't produced yet (its data is
+    /// still NULL).
     #[inline]
     fn not_provided(&self) -> Result<(), String> {
         if self.is_provided() {
             return Err(
-                "the caller provides memory for the output, but the kernel was made to \
-                 return it"
-                    .into(),
+                "the caller provides memory for the output, the kernel can't produce it".into(),
             );
+        }
+        if !self.raw.data.is_null() {
+            return Err("the output was produced already".into());
         }
         Ok(())
     }
@@ -662,11 +665,7 @@ impl<'a> OutSlot<'a> {
         let (data, dtype) = (self.raw.data, self.dtype);
         let (shape, strides) = self.into_storage();
         if data.is_null() && !shape.contains(&0) {
-            return Err(
-                "the caller provides no memory for the output, but the kernel was made \
-                 to write into it"
-                    .into(),
-            );
+            return Err("the caller provides memory for the output, but its data is NULL".into());
         }
         // SAFETY: the type's invariant for provided memory.
         Ok(unsafe { PtArrayMut::new(data, shape, strides, dtype) })

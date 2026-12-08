@@ -29,10 +29,10 @@ STRICT = get_mode("LLVM").clone(link_kwargs={"numba_fallback": False})
 
 def codegen():
     unit = KernelModule.new("temporaries", planner())
-    f = unit.module.function("f", [ir.ptr, ir.ptr, ir.i64], ir.i32)
+    f = unit.module.function("f", [ir.ptr, ir.i64], ir.i32)
     b = f.builder()
-    ctx, config, n = f.params
-    return unit.module, b, Codegen(b, ctx, config, unit), n
+    ctx, n = f.params
+    return unit.module, b, Codegen(b, ctx, unit), n
 
 
 def counts(m):

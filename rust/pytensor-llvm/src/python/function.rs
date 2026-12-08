@@ -8,12 +8,12 @@ use crate::runtime::error::{ErrorState, join};
 use crate::runtime::{
     ERR_ARGUMENT, ERR_ASSERTION, ERR_INDEX, ERR_LINALG, ERR_VALUE, PT_RECOVERABLE,
 };
-use std::collections::HashMap;
 use numpy::npyffi::{NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, npy_intp};
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple, PyType};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A numpy array of `array` (not copied: the numpy array holds its buffer).
@@ -237,8 +237,8 @@ impl Function {
     /// `PtFunction` (release it with `function_decref` from `c_api_table()`). It keeps
     /// the compiled code alive on its own.
     fn c_function(&self, py: Python<'_>) -> usize {
-        let keep = self.keepalive.iter().map(|o| o.clone_ref(py)).collect();
-        crate::function::capi::Function::new(self.f.clone(), keep).into_handle() as usize
+        let keep: Vec<Py<PyAny>> = self.keepalive.iter().map(|o| o.clone_ref(py)).collect();
+        crate::function::capi::Function::new(self.f.clone(), Box::new(keep)).into_handle() as usize
     }
 
     /// The address of the `PtFunctionApi` table for functions from `c_function()`.

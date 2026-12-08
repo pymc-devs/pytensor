@@ -5,7 +5,6 @@
 //! faer's work space is scratch memory of the context, so steady-state calls don't
 //! allocate.
 
-use crate::abi::OutputMode;
 use crate::kernels::{Args, Array, ArrayMut, Element, Kernel, KernelError, KernelResult, scratch};
 use crate::layout::Layout;
 use crate::runtime::parallel::CallerWaits;
@@ -23,6 +22,7 @@ use faer::mat::AsMatMut;
 use faer::perm::PermRef;
 use faer::prelude::{Reborrow, ReborrowMut};
 use faer::{Conj, MatMut};
+use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 
 /// float32 and float64.
@@ -178,9 +178,9 @@ fn run_faer<K: FaerKernel>(
 // ------------------------------------------------------------------ Dot
 
 /// numpy's dot of vectors and matrices.
+#[derive(Serialize, Deserialize)]
 pub struct Dot<T> {
     pub parallel: bool,
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub element: PhantomData<T>,
 }
@@ -206,7 +206,7 @@ impl<T: Float> FaerKernel for Dot<T> {
             (1, 2) => &lengths[1..],
             _ => &[],
         };
-        let mut out = args.outputs.array::<T>(ctx, 0, self.mode, shape)?;
+        let mut out = args.outputs.array::<T>(ctx, 0, shape)?;
         // a vector on the left is a row, one on the right a column; the result of
         // vector . matrix is a row
         matmul(&a, &b, &mut out, sa.len() == 1, par);
@@ -237,9 +237,9 @@ fn matmul<T: Float>(a: &Array<T>, b: &Array<T>, out: &mut ArrayMut<T>, out_as_ro
 /// The Cholesky factor, with LAPACK potrf semantics as in PyTensor's Cholesky: reads
 /// the lower (upper) triangle, zeroes the other one, and fills the result with NaN if
 /// the matrix is not positive definite.
+#[derive(Serialize, Deserialize)]
 pub struct Cholesky<T> {
     pub parallel: bool,
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub lower: bool,
     pub element: PhantomData<T>,
@@ -251,9 +251,7 @@ impl<T: Float> FaerKernel for Cholesky<T> {
     }
 
     fn run(&self, ctx: &mut PtCtx, mut args: Args, par: Par) -> KernelResult {
-        let mut out = args
-            .outputs
-            .from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 0)?;
+        let mut out = args.outputs.from_input::<T>(ctx, 0, &mut args.inputs, 0)?;
         let &[n, columns] = out.shape() else {
             return Err(
                 format!("Cholesky: input must be a matrix, got {} axes", out.ndim()).into(),
@@ -302,9 +300,9 @@ impl<T: Float> FaerKernel for Cholesky<T> {
 
 /// Solves A x = b for triangular A and a vector or matrix b, with LAPACK trtrs
 /// semantics: the result is NaN if A has a zero on its diagonal.
+#[derive(Serialize, Deserialize)]
 pub struct SolveTriangular<T> {
     pub parallel: bool,
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub lower: bool,
     pub unit_diagonal: bool,
@@ -327,9 +325,7 @@ impl<T: Float> FaerKernel for SolveTriangular<T> {
             return Err(format!("SolveTriangular: A must be square, got {n}x{columns}").into());
         }
         // b's values, solved in place
-        let mut out = args
-            .outputs
-            .from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 1)?;
+        let mut out = args.outputs.from_input::<T>(ctx, 0, &mut args.inputs, 1)?;
         if !matches!(out.ndim(), 1 | 2) || out.shape()[0] != n {
             return Err(format!(
                 "SolveTriangular: shapes of A ({n}x{n}) and b ({:?}) are incompatible",
@@ -426,7 +422,7 @@ fn lu_in_place<'s, T: Float>(
 // ------------------------------------------------------------------ Solve
 
 /// What Solve assumes about A.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Assume {
     /// general (gesv): LU with partial pivoting
     General,
@@ -438,9 +434,9 @@ pub enum Assume {
 
 /// Solves A x = b for square A and a vector or matrix b, with scipy.linalg.solve
 /// semantics as in PyTensor's Solve: NaN if A is singular (not positive definite).
+#[derive(Serialize, Deserialize)]
 pub struct Solve<T> {
     pub parallel: bool,
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub assume: Assume,
     pub element: PhantomData<T>,
@@ -455,9 +451,7 @@ impl<T: Float> FaerKernel for Solve<T> {
         let a = args.inputs.array::<T>(0)?;
         let n = square(&a)?;
         // b's values, solved in place
-        let mut out = args
-            .outputs
-            .from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 1)?;
+        let mut out = args.outputs.from_input::<T>(ctx, 0, &mut args.inputs, 1)?;
         check_rhs(n, out.shape())?;
         let mut x = out.matrix_mut(false);
         let source = a.matrix(false);
@@ -530,9 +524,9 @@ impl<T: Float> FaerKernel for Solve<T> {
 
 /// Solves A x = b given the Cholesky factor of A (lower: A = C C^T, else A = C^T C),
 /// with LAPACK potrs semantics: only that triangle of C is read.
+#[derive(Serialize, Deserialize)]
 pub struct CholeskySolve<T> {
     pub parallel: bool,
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub lower: bool,
     pub element: PhantomData<T>,
@@ -547,9 +541,7 @@ impl<T: Float> FaerKernel for CholeskySolve<T> {
         let c = args.inputs.array::<T>(0)?;
         let n = square(&c)?;
         // b's values, solved in place
-        let mut out = args
-            .outputs
-            .from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 1)?;
+        let mut out = args.outputs.from_input::<T>(ctx, 0, &mut args.inputs, 1)?;
         check_rhs(n, out.shape())?;
         let factor = if self.lower {
             c.matrix(false)
@@ -564,9 +556,9 @@ impl<T: Float> FaerKernel for CholeskySolve<T> {
 // ------------------------------------------------------------------ MatrixInverse
 
 /// The inverse of a square matrix (numpy.linalg.inv): fails if it is singular.
+#[derive(Serialize, Deserialize)]
 pub struct MatrixInverse<T> {
     pub parallel: bool,
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub element: PhantomData<T>,
 }
@@ -579,7 +571,7 @@ impl<T: Float> FaerKernel for MatrixInverse<T> {
     fn run(&self, ctx: &mut PtCtx, mut args: Args, par: Par) -> KernelResult {
         let a = args.inputs.array::<T>(0)?;
         let n = square(&a)?;
-        let mut out = args.outputs.array::<T>(ctx, 0, self.mode, a.shape())?;
+        let mut out = args.outputs.array::<T>(ctx, 0, a.shape())?;
         let req = StackReq::all_of(&[
             temp_mat_scratch::<T>(n, n),
             lu_scratch::<T>(n, par),
@@ -632,9 +624,9 @@ fn determinant<T: Float>(ctx: &mut PtCtx, a: &Array<T>, par: Par) -> Result<(T, 
 }
 
 /// The determinant of a square matrix (numpy.linalg.det).
+#[derive(Serialize, Deserialize)]
 pub struct Det<T> {
     pub parallel: bool,
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub element: PhantomData<T>,
 }
@@ -647,17 +639,15 @@ impl<T: Float> FaerKernel for Det<T> {
     fn run(&self, ctx: &mut PtCtx, mut args: Args, par: Par) -> KernelResult {
         let a = args.inputs.array::<T>(0)?;
         let (det, _, _) = determinant(ctx, &a, par)?;
-        args.outputs
-            .array::<T>(ctx, 0, self.mode, &[])?
-            .matrix_mut(false)[(0, 0)] = det;
+        args.outputs.array::<T>(ctx, 0, &[])?.matrix_mut(false)[(0, 0)] = det;
         Ok(())
     }
 }
 
 /// The sign and the log of the absolute value of the determinant (numpy.linalg.slogdet).
+#[derive(Serialize, Deserialize)]
 pub struct SLogDet<T> {
     pub parallel: bool,
-    pub modes: [OutputMode; 2],
     pub layouts: Vec<Layout>,
     pub element: PhantomData<T>,
 }
@@ -671,8 +661,8 @@ impl<T: Float> FaerKernel for SLogDet<T> {
         let a = args.inputs.array::<T>(0)?;
         let (_, sign, log) = determinant(ctx, &a, par)?;
         let [s, l] = args.outputs.slots([0, 1])?;
-        s.array::<T>(ctx, self.modes[0], &[])?.matrix_mut(false)[(0, 0)] = sign;
-        l.array::<T>(ctx, self.modes[1], &[])?.matrix_mut(false)[(0, 0)] = log;
+        s.array::<T>(ctx, &[])?.matrix_mut(false)[(0, 0)] = sign;
+        l.array::<T>(ctx, &[])?.matrix_mut(false)[(0, 0)] = log;
         Ok(())
     }
 }
@@ -682,9 +672,9 @@ impl<T: Float> FaerKernel for SLogDet<T> {
 /// The LU factorization of a square matrix as LAPACK getrf (scipy.linalg.lu_factor):
 /// L and U packed in one matrix and the pivots (row i was swapped with row piv[i]),
 /// the matrix NaN if A is singular, as PyTensor's LUFactor.
+#[derive(Serialize, Deserialize)]
 pub struct LUFactor<T> {
     pub parallel: bool,
-    pub modes: [OutputMode; 2],
     pub layouts: Vec<Layout>,
     pub element: PhantomData<T>,
 }
@@ -698,8 +688,8 @@ impl<T: Float> FaerKernel for LUFactor<T> {
         let a = args.inputs.array::<T>(0)?;
         let n = square(&a)?;
         let [lu_out, piv_out] = args.outputs.slots([0, 1])?;
-        let mut packed = lu_out.array::<T>(ctx, self.modes[0], a.shape())?;
-        let mut piv = piv_out.array::<i32>(ctx, self.modes[1], &[n as i64])?;
+        let mut packed = lu_out.array::<T>(ctx, a.shape())?;
+        let mut piv = piv_out.array::<i32>(ctx, &[n as i64])?;
         packed.copy_from(&a)?;
         let req = StackReq::all_of(&[lu_scratch::<T>(n, par), StackReq::new::<usize>(n).array(2)]);
         let mut factor = packed.matrix_mut(false);
@@ -725,7 +715,7 @@ impl<T: Float> FaerKernel for LUFactor<T> {
 }
 
 /// What LU returns besides L and U.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LuForm {
     /// (P, L, U) with A = P L U and P a matrix
     Matrix,
@@ -736,9 +726,9 @@ pub enum LuForm {
 }
 
 /// The LU decomposition of a square matrix (scipy.linalg.lu).
+#[derive(Serialize, Deserialize)]
 pub struct LU<T> {
     pub parallel: bool,
-    pub modes: Vec<OutputMode>,
     pub layouts: Vec<Layout>,
     pub form: LuForm,
     pub element: PhantomData<T>,
@@ -746,32 +736,30 @@ pub struct LU<T> {
 
 impl<T: Float> FaerKernel for LU<T> {
     fn arity(&self) -> (usize, usize) {
-        (1, self.modes.len())
+        (1, if self.form == LuForm::PermuteL { 2 } else { 3 })
     }
 
     fn run(&self, ctx: &mut PtCtx, mut args: Args, par: Par) -> KernelResult {
         let a = args.inputs.array::<T>(0)?;
         let n = square(&a)?;
         let shape = a.shape();
-        let (p_out, l_out, u_out, modes) = match self.form {
+        let (p_out, l_out, u_out) = match self.form {
             LuForm::PermuteL => {
                 let [l, u] = args.outputs.slots([0, 1])?;
-                (None, l, u, [self.modes[0], self.modes[1]])
+                (None, l, u)
             }
             _ => {
                 let [p, l, u] = args.outputs.slots([0, 1, 2])?;
-                (Some(p), l, u, [self.modes[1], self.modes[2]])
+                (Some(p), l, u)
             }
         };
         let p_out = match (p_out, self.form) {
-            (Some(p), LuForm::Indices) => {
-                Some(Err(p.array::<i32>(ctx, self.modes[0], &[n as i64])?))
-            }
-            (Some(p), _) => Some(Ok(p.array::<T>(ctx, self.modes[0], shape)?)),
+            (Some(p), LuForm::Indices) => Some(Err(p.array::<i32>(ctx, &[n as i64])?)),
+            (Some(p), _) => Some(Ok(p.array::<T>(ctx, shape)?)),
             (None, _) => None,
         };
-        let mut l_out = l_out.array::<T>(ctx, modes[0], shape)?;
-        let mut u_out = u_out.array::<T>(ctx, modes[1], shape)?;
+        let mut l_out = l_out.array::<T>(ctx, shape)?;
+        let mut u_out = u_out.array::<T>(ctx, shape)?;
         let req = StackReq::all_of(&[temp_mat_scratch::<T>(n, n), lu_scratch::<T>(n, par)]);
         let (mut factor, stack) = temp_mat_zeroed::<T, _, _>(n, n, stack_for(ctx, req));
         let mut factor = factor.as_mat_mut();
@@ -816,8 +804,8 @@ impl<T: Float> FaerKernel for LU<T> {
 
 /// The permutation of LAPACK pivots (row i swapped with row piv[i], in order): its
 /// inverse (the rows of A in the order of P A), or the permutation itself.
+#[derive(Serialize, Deserialize)]
 pub struct PivotToPermutations<I> {
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub inverse: bool,
     pub element: PhantomData<I>,
@@ -838,7 +826,7 @@ impl<I: Element + TryInto<usize>> Kernel for PivotToPermutations<I> {
             return Err("expected a vector".into());
         };
         let n = n as usize;
-        let mut out = args.outputs.array::<i64>(ctx, 0, self.mode, &[n as i64])?;
+        let mut out = args.outputs.array::<i64>(ctx, 0, &[n as i64])?;
         let pivots = pivots.matrix(false);
         let p_inv = scratch::<i64>(ctx, n);
         for (i, p) in p_inv.iter_mut().enumerate() {
@@ -870,9 +858,9 @@ impl<I: Element + TryInto<usize>> Kernel for PivotToPermutations<I> {
 
 /// Eigenvalues (ascending) and, if `vectors`, eigenvectors of a symmetric matrix of
 /// which the lower (upper) triangle is read (scipy.linalg.eigh / eigvalsh without b).
+#[derive(Serialize, Deserialize)]
 pub struct Eigh<T> {
     pub parallel: bool,
-    pub modes: Vec<OutputMode>,
     pub layouts: Vec<Layout>,
     pub lower: bool,
     pub vectors: bool,
@@ -905,8 +893,8 @@ impl<T: Float> FaerKernel for Eigh<T> {
         };
         let result = if self.vectors {
             let [w, v] = args.outputs.slots([0, 1])?;
-            let mut w = w.array::<T>(ctx, self.modes[0], &[n as i64])?;
-            let mut v = v.array::<T>(ctx, self.modes[1], a.shape())?;
+            let mut w = w.array::<T>(ctx, &[n as i64])?;
+            let mut v = v.array::<T>(ctx, a.shape())?;
             evd::self_adjoint_evd(
                 source,
                 w.matrix_mut(false).col_mut(0).as_diagonal_mut(),
@@ -916,9 +904,7 @@ impl<T: Float> FaerKernel for Eigh<T> {
                 Default::default(),
             )
         } else {
-            let mut w = args
-                .outputs
-                .array::<T>(ctx, 0, self.modes[0], &[n as i64])?;
+            let mut w = args.outputs.array::<T>(ctx, 0, &[n as i64])?;
             evd::self_adjoint_evd(
                 source,
                 w.matrix_mut(false).col_mut(0).as_diagonal_mut(),
@@ -936,9 +922,9 @@ impl<T: Float> FaerKernel for Eigh<T> {
 
 /// The singular value decomposition A = U diag(s) V^T (numpy.linalg.svd), singular
 /// values in descending order.
+#[derive(Serialize, Deserialize)]
 pub struct Svd<T> {
     pub parallel: bool,
-    pub modes: Vec<OutputMode>,
     pub layouts: Vec<Layout>,
     pub full_matrices: bool,
     pub compute_uv: bool,
@@ -956,9 +942,7 @@ impl<T: Float> FaerKernel for Svd<T> {
         let k = m.min(n);
         let failed = |_| KernelError::linalg("the algorithm did not converge");
         if !self.compute_uv {
-            let mut s = args
-                .outputs
-                .array::<T>(ctx, 0, self.modes[0], &[k as i64])?;
+            let mut s = args.outputs.array::<T>(ctx, 0, &[k as i64])?;
             let no = svd::ComputeSvdVectors::No;
             let req = svd::svd_scratch::<T>(m, n, no, no, par, Default::default());
             return svd::svd(
@@ -978,9 +962,9 @@ impl<T: Float> FaerKernel for Svd<T> {
             (svd::ComputeSvdVectors::Thin, k, k)
         };
         let [u, s, vt] = args.outputs.slots([0, 1, 2])?;
-        let mut u = u.array::<T>(ctx, self.modes[0], &[m as i64, u_cols as i64])?;
-        let mut s = s.array::<T>(ctx, self.modes[1], &[k as i64])?;
-        let mut vt = vt.array::<T>(ctx, self.modes[2], &[v_rows as i64, n as i64])?;
+        let mut u = u.array::<T>(ctx, &[m as i64, u_cols as i64])?;
+        let mut s = s.array::<T>(ctx, &[k as i64])?;
+        let mut vt = vt.array::<T>(ctx, &[v_rows as i64, n as i64])?;
         let (mut u, mut v) = (u.matrix_mut(false), vt.matrix_mut(false).transpose_mut());
         if k == 0 {
             // (faer leaves the vectors of an empty matrix alone)
@@ -1009,7 +993,7 @@ impl<T: Float> FaerKernel for Svd<T> {
 // ------------------------------------------------------------------ QR
 
 /// What QR returns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QrMode {
     /// Q (m x m), R (m x n)
     Full,
@@ -1020,9 +1004,9 @@ pub enum QrMode {
 }
 
 /// The QR decomposition by Householder reflections (scipy.linalg.qr without pivoting).
+#[derive(Serialize, Deserialize)]
 pub struct Qr<T> {
     pub parallel: bool,
-    pub modes: Vec<OutputMode>,
     pub layouts: Vec<Layout>,
     pub mode: QrMode,
     pub element: PhantomData<T>,
@@ -1042,14 +1026,12 @@ impl<T: Float> FaerKernel for Qr<T> {
             _ => (m, m),
         };
         let (q, r) = if self.mode == QrMode::R {
-            let r = args
-                .outputs
-                .array::<T>(ctx, 0, self.modes[0], &[m as i64, n as i64]);
+            let r = args.outputs.array::<T>(ctx, 0, &[m as i64, n as i64]);
             (None, r?)
         } else {
             let [q, r] = args.outputs.slots([0, 1])?;
-            let q = q.array::<T>(ctx, self.modes[0], &[m as i64, q_cols as i64])?;
-            let r = r.array::<T>(ctx, self.modes[1], &[r_rows as i64, n as i64])?;
+            let q = q.array::<T>(ctx, &[m as i64, q_cols as i64])?;
+            let r = r.array::<T>(ctx, &[r_rows as i64, n as i64])?;
             (Some(q), r)
         };
         let mut r = r;
@@ -1117,9 +1099,9 @@ const PINV_RCOND: f64 = 1e-15;
 /// The pseudo-inverse (numpy.linalg.pinv): from the SVD, or for `hermitian` from the
 /// eigendecomposition of the lower triangle; singular values up to 1e-15 times the
 /// largest count as zero.
+#[derive(Serialize, Deserialize)]
 pub struct MatrixPinv<T> {
     pub parallel: bool,
-    pub mode: OutputMode,
     pub layouts: Vec<Layout>,
     pub hermitian: bool,
     pub element: PhantomData<T>,
@@ -1138,9 +1120,7 @@ impl<T: Float> FaerKernel for MatrixPinv<T> {
         } else {
             matrix_shape(&a)?
         };
-        let mut out = args
-            .outputs
-            .array::<T>(ctx, 0, self.mode, &[n as i64, m as i64])?;
+        let mut out = args.outputs.array::<T>(ctx, 0, &[n as i64, m as i64])?;
         let k = m.min(n);
         if k == 0 {
             return Ok(());

@@ -312,7 +312,8 @@ def _(op, node, **kwargs):
 def test_a_numba_kernel_overwrites_only_what_is_safe():
     x = pt.matrix("x")
     f, stats = validated([x], [Twice()(x + 1) + Twice()(x * 3)])
-    assert len(stats.numba) == 2
+    # both nodes may overwrite their input, so they share one module
+    assert stats.numba == ["Twice"] and stats.n_shared == 1
     np.testing.assert_allclose(f(X), 2 * (X + 1) + 6 * X)
     np.testing.assert_allclose(f(X), 2 * (X + 1) + 6 * X)
 

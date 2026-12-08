@@ -55,7 +55,7 @@ jobs:
           persist-credentials: false
       - name: Check formatting
         working-directory: rust/pytensor-llvm
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
   build:
     name: "build: ${{ matrix.name }}"
@@ -142,14 +142,12 @@ jobs:
           path: .llvm
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
-      # Only on Linux: elsewhere the test binary can't link without libpython
-      # (pyo3's extension-module).
+      # The runtime crate, which has the Rust tests: it needs neither LLVM nor
+      # libpython, so its tests link everywhere (the extension's would need libpython
+      # outside Linux: pyo3's extension-module).
       - name: Rust tests
-        if: matrix.name == 'linux-x86_64'
         working-directory: rust/pytensor-llvm
-        run: |
-          export LLVM_SYS_231_PREFIX="$GITHUB_WORKSPACE/.llvm"
-          cargo test --release
+        run: cargo test --release -p pytensor-llvm-runtime
 
       - name: Build wheel
         working-directory: rust/pytensor-llvm

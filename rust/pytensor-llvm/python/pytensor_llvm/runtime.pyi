@@ -25,9 +25,10 @@ RUNTIME_OFFSETS: dict[str, int]
 PTARRAY_SIZE: int
 PTARRAY_OFFSETS: dict[str, int]
 #: Bits of `PtArray.flags`. In: the caller asks for scratch memory for an allocated
-#: output. Out: the caller holds one reference to `owner`, or `data` is the start of
-#: scratch memory the caller frees.
+#: output, or provides the output's memory. Out: the caller holds one reference to
+#: `owner`, or `data` is the start of scratch memory the caller frees.
 PT_WANT_SCRATCH: int
+PT_PROVIDED: int
 PT_OWNED: int
 PT_SCRATCH: int
 

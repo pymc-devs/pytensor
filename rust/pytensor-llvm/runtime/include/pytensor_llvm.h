@@ -139,6 +139,7 @@ typedef struct {
 #define PT_WANT_SCRATCH 1 /* in: the caller asks for scratch memory for an output */
 #define PT_OWNED 2        /* out: the caller holds one reference to owner */
 #define PT_SCRATCH 4      /* out: data is scratch memory the caller frees */
+#define PT_PROVIDED 8     /* in: the caller provides the output's memory */
 
 typedef struct {
     int32_t dtype;

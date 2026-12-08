@@ -1036,6 +1036,49 @@ impl Cx<'_> {
         Ok(self.konst(r, Ty::Ptr))
     }
 
+    fn const_bytes(&self, data: &[u8], align: u32) -> PyResult<Value> {
+        self.open()?;
+        // SAFETY: creates a private constant global in this module.
+        let g = unsafe {
+            let init =
+                c::LLVMConstStringInContext2(self.m.ctx, data.as_ptr() as *const _, data.len(), 1);
+            let g = c::LLVMAddGlobal(self.m.module, c::LLVMTypeOf(init), c"bytes".as_ptr());
+            c::LLVMSetInitializer(g, init);
+            c::LLVMSetGlobalConstant(g, 1);
+            c::LLVMSetAlignment(g, align.max(1));
+            c::LLVMSetLinkage(g, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+            g
+        };
+        Ok(self.konst(g, Ty::Ptr))
+    }
+
+    fn global_ptr(&self, name: &str, exported: bool) -> PyResult<Value> {
+        self.open()?;
+        let n = cstring(name);
+        // SAFETY: looking up and adding a global in this module.
+        let g = unsafe {
+            if !c::LLVMGetNamedGlobal(self.m.module, n.as_ptr()).is_null() {
+                return err(format!("global {name} already exists"));
+            }
+            let t = self.lt(&Ty::Ptr);
+            let g = c::LLVMAddGlobal(self.m.module, t, n.as_ptr());
+            c::LLVMSetInitializer(g, c::LLVMConstNull(t));
+            c::LLVMSetLinkage(
+                g,
+                if exported {
+                    llvm_sys::LLVMLinkage::LLVMExternalLinkage
+                } else {
+                    llvm_sys::LLVMLinkage::LLVMInternalLinkage
+                },
+            );
+            g
+        };
+        if exported {
+            self.m.add_exported_global(name, g);
+        }
+        Ok(self.konst(g, Ty::Ptr))
+    }
+
     fn const_array(&self, ty: PyType, values: Vec<f64>) -> PyResult<Value> {
         self.open()?;
         let t = self.lt(&ty.0);
@@ -1835,14 +1878,16 @@ impl Cx<'_> {
         let mut raw: Vec<LLVMValueRef> = args.iter().map(|a| self.v(a)).collect::<PyResult<_>>()?;
         let r = self.call_raw(fnty, f, &mut raw, &t).unwrap();
         self.fast(self.raw(&r)?);
-        let variants = super::module::vector_variants();
+        let variants = self.m.target.vector_variants.clone();
         if which.has_vector_variant() && !variants.is_empty() {
             let vparams = "v".repeat(args.len());
             let mut names = Vec::new();
             for (isa, lanes64) in variants {
                 let lanes = if f32 { lanes64 * 2 } else { lanes64 };
                 let vname = format!("_ZGV{isa}N{lanes}{vparams}_{name}");
-                if !crate::jit::target::has_symbol(&vname) {
+                // Which functions libmvec has depends on the glibc version: checked
+                // where the code will run. For other targets, the variants are as given.
+                if self.m.target.runs_here && !crate::jit::target::has_symbol(&vname) {
                     continue;
                 }
                 names.push(format!("{vname}({vname})"));
@@ -1933,12 +1978,8 @@ impl Cx<'_> {
             // SAFETY: a private constant global of this module holding the string and
             // its terminator.
             let g = unsafe {
-                let init = c::LLVMConstStringInContext2(
-                    m.ctx,
-                    text.as_ptr() as *const _,
-                    text.len(),
-                    0,
-                );
+                let init =
+                    c::LLVMConstStringInContext2(m.ctx, text.as_ptr() as *const _, text.len(), 0);
                 let g = c::LLVMAddGlobal(m.module, c::LLVMTypeOf(init), c"site_str".as_ptr());
                 c::LLVMSetInitializer(g, init);
                 c::LLVMSetGlobalConstant(g, 1);
@@ -1953,7 +1994,8 @@ impl Cx<'_> {
         // SAFETY: a private constant global with the layout of `PtErrorSite`: two i32,
         // then three (pointer, length) pairs.
         let g = unsafe {
-            let init = c::LLVMConstStructInContext(m.ctx, fields.as_mut_ptr(), fields.len() as u32, 0);
+            let init =
+                c::LLVMConstStructInContext(m.ctx, fields.as_mut_ptr(), fields.len() as u32, 0);
             let g = c::LLVMAddGlobal(m.module, c::LLVMTypeOf(init), c"error_site".as_ptr());
             c::LLVMSetInitializer(g, init);
             c::LLVMSetGlobalConstant(g, 1);
@@ -2186,14 +2228,21 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn rt_error_iteration(&self, ctx: Value, iteration: Operand, drop_frames: bool) -> PyResult<()> {
+    fn rt_error_iteration(
+        &self,
+        ctx: Value,
+        iteration: Operand,
+        drop_frames: bool,
+    ) -> PyResult<()> {
         self.open()?;
         let iteration = self.i64_of("rt_error_iteration iteration", iteration)?;
         if ctx.ty != Ty::Ptr {
             return err("ctx must be a ptr");
         }
-        let (f, fnty) =
-            self.declare_cold("ptl_rt_error_iteration", &[Ty::Ptr, Ty::Int(64), Ty::Int(32)]);
+        let (f, fnty) = self.declare_cold(
+            "ptl_rt_error_iteration",
+            &[Ty::Ptr, Ty::Int(64), Ty::Int(32)],
+        );
         // SAFETY: an integer constant of this module's context.
         let drop_frames = unsafe { c::LLVMConstInt(self.lt(&Ty::Int(32)), drop_frames as u64, 0) };
         let mut raw = [self.v(&ctx)?, self.v(&iteration)?, drop_frames];
@@ -2317,6 +2366,23 @@ impl Builder {
     /// `values`.
     fn const_array(&self, py: Python<'_>, ty: PyType, values: Vec<f64>) -> PyResult<Value> {
         self.with(py, |cx| cx.const_array(ty, values))
+    }
+
+    /// Pointer to private constant bytes `data`, aligned to `align` bytes: the contents
+    /// of an array constant, or a kernel saved to be loaded at run time.
+    #[pyo3(signature = (data, align = 1))]
+    fn const_bytes(&self, py: Python<'_>, data: &[u8], align: u32) -> PyResult<Value> {
+        self.with(py, |cx| cx.const_bytes(data, align))
+    }
+
+    /// Pointer to a new global `name` of the module holding a pointer, NULL at first:
+    /// an entry of its link table, which its code loads. An `exported` one keeps a
+    /// symbol (`Module.symbol(name)`), so that its address can be looked up once the
+    /// module is compiled (`CompiledModule.address(name)`) and the entry written from
+    /// outside; the others are the module's own.
+    #[pyo3(signature = (name, exported = false))]
+    fn global_ptr(&self, py: Python<'_>, name: &str, exported: bool) -> PyResult<Value> {
+        self.with(py, |cx| cx.global_ptr(name, exported))
     }
 
     /// Give float instructions built from now on only `contract` (`on`), or the
@@ -2719,7 +2785,9 @@ impl Builder {
         message: &str,
         origin: &str,
     ) -> PyResult<Value> {
-        self.with(py, |cx| cx.error_site(kind, flags, exception, message, origin))
+        self.with(py, |cx| {
+            cx.error_site(kind, flags, exception, message, origin)
+        })
     }
 
     /// Report a failure at the error site `site` on `ctx`; the function should then

@@ -1,72 +1,72 @@
 //! The Rust kernels for Python: `RustKernel` and a class per kernel, whose constructor
 //! makes the kernel for the layouts of its inputs.
 
-use super::layout::Layout;
+use super::layout::{Layout, layout_to_py, optional_layout, optional_layouts};
 use super::{dtype_of, err};
-use crate::abi::OutputMode;
 use crate::dtype::DType;
-use crate::kernels::{Config, Kernel, linalg};
+use crate::kernels::exports::{self, Export, Loaded};
+use crate::kernels::{Kernel, linalg};
 use numpy::PyArrayDescr;
 use pyo3::PyClassInitializer;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyTuple};
+use serde::Serialize;
 use std::marker::PhantomData;
 use std::sync::Mutex;
 
-/// A Rust kernel: its address and its config (owned by this object).
+/// A Rust kernel: its address and its configs (owned by this object).
 ///
 /// Every kernel is made for the layouts of its inputs (`in_layouts`, None where
 /// unknown) and the number of axes of its outputs (`out_ndims`), the last two arguments
 /// of each constructor: it chooses the layouts of its outputs then. The planner chooses
-/// whether each output is provided or allocated (the output modes, the first argument).
-/// `outputs` says both.
+/// whether each output is provided or allocated, per call (`PT_PROVIDED`).
+/// `outputs` says both. What it was made as can be saved (`serialized`) and loaded by
+/// the runtime's loader (`kernels::exports`).
 #[pyclass(module = "pytensor_llvm.runtime", subclass, frozen)]
 pub struct RustKernel {
-    address: usize,
-    /// the kernel, a `K`
-    kernel: Box<dyn std::any::Any + Send + Sync>,
-    /// its address
-    kernel_ptr: usize,
-    /// a config per set of writable inputs it was asked for (`config_for`), boxed so
-    /// that their addresses stay
-    configs: Mutex<Vec<Box<Config>>>,
+    export: &'static Export,
+    /// the kernel's bytes (`exports::serialized`)
+    bytes: Vec<u8>,
+    /// a kernel and config per set of writable inputs it was asked for (`config_for`),
+    /// the first with none; boxed, so their addresses stay
+    #[allow(clippy::vec_box)]
+    loaded: Mutex<Vec<Box<Loaded>>>,
     desc: String,
-    /// the mode of each output
-    modes: Vec<OutputMode>,
-    /// the layout of each output (`Kernel::output_layouts`)
-    layouts: Vec<Layout>,
-    /// `Kernel::uses_pool`
-    uses_pool: bool,
 }
 
 impl RustKernel {
-    /// A kernel written with `crate::kernels`: its own function, and itself as config.
-    /// `modes`: what the kernel was made with.
-    fn of<K: Kernel>(kernel: K, modes: Vec<OutputMode>, desc: String) -> PyResult<Self> {
-        let layouts = kernel.output_layouts().to_vec();
-        let uses_pool = kernel.uses_pool();
+    /// A kernel written with `crate::kernels` and exported by the runtime.
+    fn of<K: Kernel + Serialize>(kernel: K, desc: String) -> PyResult<Self> {
         let n = kernel.arity().1;
-        if modes.len() != n || layouts.len() != n {
+        if kernel.output_layouts().len() != n {
             return err(format!(
-                "{desc}: {} output modes and {} layouts for {n} outputs",
-                modes.len(),
-                layouts.len()
+                "{desc}: {} layouts for {n} outputs",
+                kernel.output_layouts().len()
             ));
         }
-        if modes.contains(&OutputMode::View) {
-            return err(format!("{desc} can't produce a view"));
-        }
-        let kernel: Box<K> = Box::new(kernel);
-        let configs = vec![Box::new(Config::new(&*kernel, 0))];
+        let Some(export) = exports::of::<K>() else {
+            return err(format!("{desc}: the runtime doesn't export this kernel"));
+        };
+        let bytes = exports::serialized(&kernel).map_err(PyValueError::new_err)?;
         Ok(RustKernel {
-            address: crate::kernels::address::<K>(),
-            kernel_ptr: &*kernel as *const K as usize,
-            kernel,
-            configs: Mutex::new(configs),
+            export,
+            bytes,
+            loaded: Mutex::new(vec![Loaded::new(Box::new(kernel), 0)]),
             desc,
-            modes,
-            layouts,
-            uses_pool,
         })
+    }
+
+    /// The writable mask of the inputs at `writable` (argument positions).
+    fn mask(&self, writable: Vec<usize>) -> PyResult<u64> {
+        let mut mask = 0u64;
+        for i in writable {
+            if i >= 64 {
+                return err(format!("{}: input {i} can't be writable", self.desc));
+            }
+            mask |= 1 << i;
+        }
+        Ok(mask)
     }
 }
 
@@ -91,26 +91,45 @@ fn like_input(
     Ok(vec![Layout::packed_like(like, ndim)])
 }
 
-/// Exactly `N` output modes.
-fn modes<const N: usize>(what: &str, modes: &[OutputMode]) -> PyResult<[OutputMode; N]> {
-    modes
-        .try_into()
-        .or_else(|_| err(format!("{what}: {N} outputs, got {} modes", modes.len())))
-}
-
 #[pymethods]
 impl RustKernel {
+    /// The address of the kernel's entry (`ptl_kernel_<kernel>_<dtype>`).
     #[getter]
     fn address(&self) -> usize {
-        self.address
+        self.export.entry as *const () as usize
+    }
+
+    /// The symbol of the kernel's entry, e.g. `ptl_kernel_dot_float64`.
+    #[getter]
+    fn entry_symbol(&self) -> String {
+        self.export.entry_symbol()
+    }
+
+    /// The symbol of the kernel's loader, e.g. `ptl_load_dot_float64`, which makes its
+    /// config from `serialized`.
+    #[getter]
+    fn load_symbol(&self) -> String {
+        self.export.load_symbol()
+    }
+
+    /// The kernel saved for calls that let it overwrite the inputs at `writable`
+    /// (`config_for`), for its loader.
+    #[pyo3(signature = (writable = Vec::new()))]
+    fn serialized<'py>(
+        &self,
+        py: Python<'py>,
+        writable: Vec<usize>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let mask = self.mask(writable)?;
+        Ok(PyBytes::new(py, &exports::saved(&self.bytes, mask)))
     }
 
     /// Pointer to the kernel's config for calls that may overwrite no input, valid
     /// while this object lives.
     #[getter]
     fn config(&self) -> usize {
-        let configs = self.configs.lock().unwrap_or_else(|e| e.into_inner());
-        &*configs[0] as *const Config as usize
+        let loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        loaded[0].config() as usize
     }
 
     /// Pointer to the kernel's config for calls that let it overwrite the inputs at
@@ -118,24 +137,17 @@ impl RustKernel {
     /// op destroys such an input may write an output into it instead of new memory
     /// (`kernels::Outputs::from_input`); the caller passes that output in a slot.
     fn config_for(&self, writable: Vec<usize>) -> PyResult<usize> {
-        let _ = &self.kernel;
-        let mut mask = 0u64;
-        for i in writable {
-            if i >= 64 {
-                return err(format!("{}: input {i} can't be writable", self.desc));
-            }
-            mask |= 1 << i;
+        let mask = self.mask(writable)?;
+        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = loaded.iter().find(|l| l.writable() == mask) {
+            return Ok(l.config() as usize);
         }
-        let mut configs = self.configs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(config) = configs.iter().find(|c| c.writable == mask) {
-            return Ok(&**config as *const Config as usize);
-        }
-        let config = Box::new(Config {
-            kernel: self.kernel_ptr,
-            writable: mask,
-        });
-        let address = &*config as *const Config as usize;
-        configs.push(config);
+        let l = self
+            .export
+            .load(&exports::saved(&self.bytes, mask))
+            .map_err(PyValueError::new_err)?;
+        let address = l.config() as usize;
+        loaded.push(l);
         Ok(address)
     }
 
@@ -146,24 +158,19 @@ impl RustKernel {
     /// May the kernel run work on the runtime's thread pool?
     #[getter]
     fn uses_pool(&self) -> bool {
-        self.uses_pool
+        let loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        loaded[0].kernel().uses_pool()
     }
 
-    /// How the kernel produces each output: `[(mode, layout)]`, mode "provided"
-    /// (written into memory provided in that layout) or "allocated" (the kernel
-    /// allocates it in that layout).
-    fn outputs(&self) -> Vec<(&'static str, Layout)> {
-        self.modes
+    /// The layout of each output, `[(order, strides)]`: what it allocates is allocated
+    /// in it, and memory provided for it must have it.
+    fn output_layouts<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+        let loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        loaded[0]
+            .kernel()
+            .output_layouts()
             .iter()
-            .zip(&self.layouts)
-            .map(|(&mode, layout)| {
-                let mode = if mode == OutputMode::Provided {
-                    "provided"
-                } else {
-                    "allocated"
-                };
-                (mode, layout.clone())
-            })
+            .map(|layout| layout_to_py(py, layout))
             .collect()
     }
 }
@@ -195,14 +202,13 @@ pub struct Dot;
 #[pymethods]
 impl Dot {
     #[new]
-    #[pyo3(signature = (mode, dtype, parallel, in_layouts, out_ndims, out_layout = None))]
+    #[pyo3(signature = (dtype, parallel, in_layouts, out_ndims, out_layout = None))]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
-        out_layout: Option<Layout>,
+        #[pyo3(from_py_with = optional_layout)] out_layout: Option<Layout>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let layouts = match out_layout {
             Some(layout) if out_ndims == [layout.ndim()] => vec![layout],
@@ -215,8 +221,7 @@ impl Dot {
             None => faer(&in_layouts, &out_ndims),
         };
         let k = for_float!(dtype, "Dot", T => RustKernel::of(
-            linalg::Dot::<T> { parallel, mode, layouts, element: PhantomData },
-            vec![mode],
+            linalg::Dot::<T> { parallel, layouts, element: PhantomData },
             "Dot".into(),
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(Dot))
@@ -231,11 +236,10 @@ pub struct Sort;
 impl Sort {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         axis: usize,
         stable: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("Sort(axis={axis})");
@@ -244,7 +248,6 @@ impl Sort {
         };
         let layout = in_layouts.first().and_then(|l| l.as_ref());
         fn sort<T: crate::kernels::sort::Sortable>(
-            mode: OutputMode,
             axis: usize,
             stable: bool,
             layout: Option<&Layout>,
@@ -252,15 +255,14 @@ impl Sort {
             desc: String,
         ) -> PyResult<RustKernel> {
             RustKernel::of(
-                crate::kernels::sort::Sort::<T>::new(mode, axis, stable, layout, ndim),
-                vec![mode],
+                crate::kernels::sort::Sort::<T>::new(axis, stable, layout, ndim),
                 desc,
             )
         }
         let k = match dtype_of(&dtype)? {
-            DType::Float64 => sort::<f64>(mode, axis, stable, layout, ndim, desc)?,
-            DType::Float32 => sort::<f32>(mode, axis, stable, layout, ndim, desc)?,
-            DType::Int64 => sort::<i64>(mode, axis, stable, layout, ndim, desc)?,
+            DType::Float64 => sort::<f64>(axis, stable, layout, ndim, desc)?,
+            DType::Float32 => sort::<f32>(axis, stable, layout, ndim, desc)?,
+            DType::Int64 => sort::<i64>(axis, stable, layout, ndim, desc)?,
             dt => return err(format!("Sort of {dt:?}")),
         };
         Ok(PyClassInitializer::from(k).add_subclass(Sort))
@@ -275,18 +277,16 @@ pub struct Cholesky;
 impl Cholesky {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         lower: bool,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("Cholesky(lower={lower})");
         let layouts = like_input("Cholesky", &in_layouts, 0, &out_ndims)?;
         let k = for_float!(dtype, "Cholesky", T => RustKernel::of(
-            linalg::Cholesky::<T> { parallel, mode, layouts, lower, element: PhantomData },
-            vec![mode],
+            linalg::Cholesky::<T> { parallel, layouts, lower, element: PhantomData },
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(Cholesky))
@@ -301,12 +301,11 @@ pub struct SolveTriangular;
 impl SolveTriangular {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         lower: bool,
         unit_diagonal: bool,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("SolveTriangular(lower={lower}, unit_diagonal={unit_diagonal})");
@@ -314,13 +313,11 @@ impl SolveTriangular {
         let k = for_float!(dtype, "SolveTriangular", T => RustKernel::of(
             linalg::SolveTriangular::<T> {
                 parallel,
-                mode,
                 layouts,
                 lower,
                 unit_diagonal,
                 element: PhantomData,
             },
-            vec![mode],
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(SolveTriangular))
@@ -336,12 +333,11 @@ pub struct Solve;
 impl Solve {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         assume_a: &str,
         lower: bool,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let assume = match assume_a {
@@ -353,8 +349,7 @@ impl Solve {
         let desc = format!("Solve(assume_a={assume_a}, lower={lower})");
         let layouts = like_input("Solve", &in_layouts, 1, &out_ndims)?;
         let k = for_float!(dtype, "Solve", T => RustKernel::of(
-            linalg::Solve::<T> { parallel, mode, layouts, assume, element: PhantomData },
-            vec![mode],
+            linalg::Solve::<T> { parallel, layouts, assume, element: PhantomData },
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(Solve))
@@ -369,18 +364,16 @@ pub struct CholeskySolve;
 impl CholeskySolve {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         lower: bool,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("CholeskySolve(lower={lower})");
         let layouts = like_input("CholeskySolve", &in_layouts, 1, &out_ndims)?;
         let k = for_float!(dtype, "CholeskySolve", T => RustKernel::of(
-            linalg::CholeskySolve::<T> { parallel, mode, layouts, lower, element: PhantomData },
-            vec![mode],
+            linalg::CholeskySolve::<T> { parallel, layouts, lower, element: PhantomData },
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(CholeskySolve))
@@ -395,16 +388,14 @@ pub struct MatrixInverse;
 impl MatrixInverse {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let layouts = like_input("MatrixInverse", &in_layouts, 0, &out_ndims)?;
         let k = for_float!(dtype, "MatrixInverse", T => RustKernel::of(
-            linalg::MatrixInverse::<T> { parallel, mode, layouts, element: PhantomData },
-            vec![mode],
+            linalg::MatrixInverse::<T> { parallel, layouts, element: PhantomData },
             "MatrixInverse".into(),
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(MatrixInverse))
@@ -419,16 +410,14 @@ pub struct Det;
 impl Det {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let layouts = faer(&in_layouts, &out_ndims);
         let k = for_float!(dtype, "Det", T => RustKernel::of(
-            linalg::Det::<T> { parallel, mode, layouts, element: PhantomData },
-            vec![mode],
+            linalg::Det::<T> { parallel, layouts, element: PhantomData },
             "Det".into(),
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(Det))
@@ -443,17 +432,14 @@ pub struct SLogDet;
 impl SLogDet {
     #[new]
     fn new(
-        modes: Vec<OutputMode>,
         dtype: Bound<'_, PyArrayDescr>,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let layouts = faer(&in_layouts, &out_ndims);
-        let fixed = self::modes::<2>("SLogDet", &modes)?;
         let k = for_float!(dtype, "SLogDet", T => RustKernel::of(
-            linalg::SLogDet::<T> { parallel, modes: fixed, layouts, element: PhantomData },
-            modes,
+            linalg::SLogDet::<T> { parallel, layouts, element: PhantomData },
             "SLogDet".into(),
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(SLogDet))
@@ -468,17 +454,14 @@ pub struct LUFactor;
 impl LUFactor {
     #[new]
     fn new(
-        modes: Vec<OutputMode>,
         dtype: Bound<'_, PyArrayDescr>,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let layouts = faer(&in_layouts, &out_ndims);
-        let fixed = self::modes::<2>("LUFactor", &modes)?;
         let k = for_float!(dtype, "LUFactor", T => RustKernel::of(
-            linalg::LUFactor::<T> { parallel, modes: fixed, layouts, element: PhantomData },
-            modes,
+            linalg::LUFactor::<T> { parallel, layouts, element: PhantomData },
             "LUFactor".into(),
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(LUFactor))
@@ -494,11 +477,10 @@ pub struct LU;
 impl LU {
     #[new]
     fn new(
-        modes: Vec<OutputMode>,
         dtype: Bound<'_, PyArrayDescr>,
         form: &str,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let form = match form {
@@ -510,8 +492,7 @@ impl LU {
         let desc = format!("LU({form:?})");
         let layouts = faer(&in_layouts, &out_ndims);
         let k = for_float!(dtype, "LU", T => RustKernel::of(
-            linalg::LU::<T> { parallel, modes: modes.clone(), layouts, form, element: PhantomData },
-            modes,
+            linalg::LU::<T> { parallel, layouts, form, element: PhantomData },
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(LU))
@@ -526,35 +507,31 @@ pub struct PivotToPermutations;
 impl PivotToPermutations {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         inverse: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("PivotToPermutations(inverse={inverse})");
         // The result is a vector: there is only one order.
         let layouts = faer(&in_layouts, &out_ndims);
         fn make<I: crate::kernels::Element + TryInto<usize>>(
-            mode: OutputMode,
             layouts: Vec<Layout>,
             inverse: bool,
             desc: String,
         ) -> PyResult<RustKernel> {
             RustKernel::of(
                 linalg::PivotToPermutations::<I> {
-                    mode,
                     layouts,
                     inverse,
                     element: PhantomData,
                 },
-                vec![mode],
                 desc,
             )
         }
         let k = match dtype_of(&dtype)? {
-            DType::Int32 => make::<i32>(mode, layouts, inverse, desc)?,
-            DType::Int64 => make::<i64>(mode, layouts, inverse, desc)?,
+            DType::Int32 => make::<i32>(layouts, inverse, desc)?,
+            DType::Int64 => make::<i64>(layouts, inverse, desc)?,
             dt => return err(format!("PivotToPermutations of {dt:?}")),
         };
         Ok(PyClassInitializer::from(k).add_subclass(PivotToPermutations))
@@ -570,12 +547,11 @@ pub struct Eigh;
 impl Eigh {
     #[new]
     fn new(
-        modes: Vec<OutputMode>,
         dtype: Bound<'_, PyArrayDescr>,
         lower: bool,
         vectors: bool,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("Eigh(lower={lower}, vectors={vectors})");
@@ -583,13 +559,11 @@ impl Eigh {
         let k = for_float!(dtype, "Eigh", T => RustKernel::of(
             linalg::Eigh::<T> {
                 parallel,
-                modes: modes.clone(),
                 layouts,
                 lower,
                 vectors,
                 element: PhantomData,
             },
-            modes,
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(Eigh))
@@ -604,12 +578,11 @@ pub struct SVD;
 impl SVD {
     #[new]
     fn new(
-        modes: Vec<OutputMode>,
         dtype: Bound<'_, PyArrayDescr>,
         full_matrices: bool,
         compute_uv: bool,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("SVD(full_matrices={full_matrices}, compute_uv={compute_uv})");
@@ -617,13 +590,11 @@ impl SVD {
         let k = for_float!(dtype, "SVD", T => RustKernel::of(
             linalg::Svd::<T> {
                 parallel,
-                modes: modes.clone(),
                 layouts,
                 full_matrices,
                 compute_uv,
                 element: PhantomData,
             },
-            modes,
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(SVD))
@@ -638,11 +609,10 @@ pub struct QR;
 impl QR {
     #[new]
     fn new(
-        modes: Vec<OutputMode>,
         dtype: Bound<'_, PyArrayDescr>,
         mode: &str,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let qr_mode = match mode {
@@ -656,12 +626,10 @@ impl QR {
         let k = for_float!(dtype, "QR", T => RustKernel::of(
             linalg::Qr::<T> {
                 parallel,
-                modes: modes.clone(),
                 layouts,
                 mode: qr_mode,
                 element: PhantomData,
             },
-            modes,
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(QR))
@@ -677,18 +645,16 @@ pub struct MatrixPinv;
 impl MatrixPinv {
     #[new]
     fn new(
-        mode: OutputMode,
         dtype: Bound<'_, PyArrayDescr>,
         hermitian: bool,
         parallel: bool,
-        in_layouts: Vec<Option<Layout>>,
+        #[pyo3(from_py_with = optional_layouts)] in_layouts: Vec<Option<Layout>>,
         out_ndims: Vec<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let desc = format!("MatrixPinv(hermitian={hermitian})");
         let layouts = faer(&in_layouts, &out_ndims);
         let k = for_float!(dtype, "MatrixPinv", T => RustKernel::of(
-            linalg::MatrixPinv::<T> { parallel, mode, layouts, hermitian, element: PhantomData },
-            vec![mode],
+            linalg::MatrixPinv::<T> { parallel, layouts, hermitian, element: PhantomData },
             desc,
         )?);
         Ok(PyClassInitializer::from(k).add_subclass(MatrixPinv))

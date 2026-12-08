@@ -414,18 +414,24 @@ def _layouts(v):
     return [v, np.asfortranarray(v), spread]
 
 
+@pytest.mark.parametrize("generic", [False, True], ids=["host", "generic"])
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_dot(dtype):
+def test_dot(dtype, generic):
     """Products of matrices and vectors with lengths only known at run time, so that
     the kernel follows from the strides at run time (row- and column-major vector
     kernels, dot products along k, the scalar loop for steps) and the lengths (faer
-    from 46 on), with lengths that don't fill the tiles."""
+    from 46 on), with lengths that don't fill the tiles. The tiles are sized for the
+    target's registers: the host's, and a generic CPU's (128-bit vectors)."""
     x, y = pt.matrix("x", dtype=dtype), pt.matrix("y", dtype=dtype)
     u = pt.vector("u", dtype=dtype)
+    mode = NO_FALLBACK
+    if generic:
+        target = pytensor_llvm.ir.Target(cpu="generic", features="")
+        mode = mode.clone(link_kwargs={"target": target})
     f = pytensor.function(
         [x, y, u],
         [pt.dot(x, y), pt.dot(x, u), pt.dot(u, y), pt.dot(u, u)],
-        mode=NO_FALLBACK,
+        mode=mode,
     )
     tol = 1e-10 if dtype == "float64" else 1e-4
     for m, k, n in [(13, 11, 9), (3, 0, 2), (1, 5, 1), (50, 50, 50)]:

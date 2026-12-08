@@ -7,7 +7,7 @@
 //! a provided output was written, and every buffer the kernel handed over is released
 //! (so that miri sees no leaks). The tests also run under miri: keep the arrays small.
 
-use crate::abi::{OutputMode, OwnedBuf, PT_OWNED, PtArray};
+use crate::abi::{OwnedBuf, PT_OWNED, PT_PROVIDED, PtArray};
 use crate::dtype::DType;
 use crate::kernels::{Config, Element, Kernel, entry};
 use crate::runtime::PtCtx;
@@ -102,6 +102,15 @@ impl In {
 
 /// An output: memory the test provides (C or Fortran order), or one the kernel
 /// allocates.
+/// How a test passes an output (`Out::new`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// with memory of its own (`PT_PROVIDED`)
+    Provided,
+    /// for the kernel to allocate
+    Allocated,
+}
+
 #[derive(Clone)]
 pub struct Out {
     dtype: DType,
@@ -114,11 +123,10 @@ pub struct Out {
 
 impl Out {
     /// An output of `shape` as `mode` says: provided (C order) or allocated.
-    pub fn new<T: Element>(mode: OutputMode, shape: &[usize]) -> Out {
+    pub fn new<T: Element>(mode: Mode, shape: &[usize]) -> Out {
         match mode {
-            OutputMode::Provided => Out::provided::<T>(shape),
-            OutputMode::Allocated => Out::allocated::<T>(shape.len()),
-            OutputMode::View => panic!("a view is not an output the test makes"),
+            Mode::Provided => Out::provided::<T>(shape),
+            Mode::Allocated => Out::allocated::<T>(shape.len()),
         }
     }
 
@@ -242,9 +250,12 @@ pub fn call_in<K: Kernel>(
         });
     }
     for out in &mut outputs {
-        let data = match &mut out.memory {
-            Some(memory) => (memory.as_mut_ptr() as *mut u8).wrapping_add(GUARD),
-            None => std::ptr::null_mut(),
+        let (data, flags) = match &mut out.memory {
+            Some(memory) => (
+                (memory.as_mut_ptr() as *mut u8).wrapping_add(GUARD),
+                PT_PROVIDED,
+            ),
+            None => (std::ptr::null_mut(), 0),
         };
         args.push(PtArray {
             data,
@@ -253,7 +264,7 @@ pub fn call_in<K: Kernel>(
             owner: std::ptr::null_mut(),
             ndim: out.shape.len() as i32,
             dtype: out.dtype.code(),
-            flags: 0,
+            flags,
         });
     }
     let mark = ctx.scratch_mark();

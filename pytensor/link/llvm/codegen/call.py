@@ -8,14 +8,17 @@ whose body is the call (`call_node_kernel`, from the fallback emitter:
 dispatch/fallback.py), so units, programs and generated loops can contain it.
 
 Generated code of another module (a step's own module) is called directly instead,
-with the parameters of its node function (`LinkTable.link_function`).
+with the parameters of its node function, by its symbol (`kernel.call_own_module`).
 
-The addresses (of a kernel or function, and of its config) aren't part of the IR: they
-are entries of the calling code's link table, which is its config.
+A Rust kernel is called by its symbol in the runtime (`ptl_kernel_<kernel>_<dtype>`),
+with a config its module loads from the kernel's saved bytes when it is set up. A numba
+kernel only exists in this process: its address and cfunc are entries of the link
+table, which Python writes once the module is linked.
 """
 
 from __future__ import annotations
 
+import ctypes
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -26,6 +29,7 @@ from pytensor.link.llvm.codegen.types import (
     dtype_code,
     ir,
     memory_type,
+    kernel_params,
     ptarray_field,
     runtime,
 )
@@ -51,27 +55,32 @@ type KernelInput = tuple[Array | ir.Value | None, ScalarType | None]
 
 @dataclass(frozen=True)
 class Kernel:
-    """A kernel generated code can call through the kernel ABI, available now: a Rust
-    kernel or a numba kernel."""
+    """A kernel generated code can call through the kernel ABI: a Rust kernel of the
+    runtime, called by its symbol, or a numba kernel, called at its address."""
 
-    address: int
-    #: the kernel's config (`const void* config` of the kernel ABI)
-    config: int
     description: str = ""
-    keepalive: object = None
     #: may it run work on the runtime's thread pool?
     uses_pool: bool = False
+    #: of a numba kernel: its address, its config and what keeps both alive
+    address: int = 0
+    config: int = 0
+    keepalive: object = None
+    #: of a Rust kernel: the symbols of its entry and its loader, and the kernel saved
+    #: for the loader (`RustKernel.serialized`)
+    entry_symbol: str = ""
+    load_symbol: str = ""
+    saved: bytes = b""
 
     @classmethod
-    def rust(cls, kernel: Any, config: int | None = None) -> Kernel:
-        """A Rust kernel (a `pytensor_llvm.runtime` kernel), with its config or
-        `config` (one of its `config_for`)."""
+    def rust(cls, kernel: Any, writable: Sequence[int] = ()) -> Kernel:
+        """A Rust kernel (a `pytensor_llvm.runtime` kernel), for calls that let it
+        overwrite the inputs at `writable` (argument positions)."""
         return cls(
-            kernel.address,
-            kernel.config if config is None else config,
             repr(kernel),
-            kernel,
-            uses_pool=kernel.uses_pool,
+            kernel.uses_pool,
+            entry_symbol=kernel.entry_symbol,
+            load_symbol=kernel.load_symbol,
+            saved=bytes(kernel.serialized(list(writable))),
         )
 
     @classmethod
@@ -80,101 +89,126 @@ class Kernel:
         with the cfunc as its config."""
         from pytensor.link.llvm.kernels.rust import runtime
 
-        return cls(runtime().numba_entry(), cfunc.address, description, cfunc)
+        return cls(
+            description,
+            address=runtime().numba_entry(),
+            config=cfunc.address,
+            keepalive=cfunc,
+        )
 
 
 @dataclass
 class LinkTable:
-    """The config of a generated kernel: pointer-sized entries holding the kernels it
-    calls (address, then their config: two entries) and the contents of its array
-    constants (one entry). The IR only refers to entry positions.
+    """A module's link table: the pointers its code loads that aren't part of the IR,
+    each a global of the module (`Builder.global_ptr`):
 
-    It is filled while code is generated, then fixed when its module is linked
-    (`kernel_module.link`): its address is known from then on, and the entries of
-    modules it calls are written then."""
+    * entries Python writes once the module is linked (`write`): the address and cfunc
+      of each numba kernel it calls, and arrays Python reads after a call (the profile
+      cells). They are exported, so that their addresses can be looked up;
+    * the config of each Rust kernel it calls, which the module's init function loads
+      from the kernel's saved bytes when it is set up, and its fini function frees
+      (`finish`).
 
-    entries: list[int] = field(default_factory=list)
+    Array constants are constant globals instead (`array`), and calls into other
+    modules calls by symbol."""
+
+    #: (name, value) of the entries Python writes
+    _written: list[tuple[str, int]] = field(default_factory=list)
     _keep: list[object] = field(default_factory=list)
-    _table: np.ndarray | None = None
-    #: (entry, module, function) of the module functions linked, whose entries `link`
-    #: writes
-    _modules: list[tuple[int, KernelModule, str]] = field(default_factory=list)
-    #: (itemsize, contents) -> entry of the arrays linked (equal ones share one)
-    _arrays: dict[tuple[int, bytes], int] = field(default_factory=dict)
+    #: (loader, saved kernel) -> the entry of its config
+    _rust: dict[tuple[str, bytes], ir.Value] = field(default_factory=dict)
+    #: (itemsize, contents) -> the constant global of the arrays linked
+    _arrays: dict[tuple[int, bytes], ir.Value] = field(default_factory=dict)
+    _n: int = 0
 
-    def link_kernel(self, callee: Kernel) -> int:
-        """The entry of `callee`'s address (its config is in the next entry)."""
-        self._check_open()
-        k = len(self.entries)
-        self.entries += [callee.address, callee.config]
-        self._keep.append(callee)
-        return k
+    def _entry(self, cg: Codegen, exported: bool) -> tuple[str, ir.Value]:
+        name = f"link{self._n}"
+        self._n += 1
+        return name, cg.b.global_ptr(name, exported=exported)
 
-    def link_function(self, module: KernelModule, symbol: str) -> int:
-        """The entry of the address of `module`'s exported function `symbol` (the
-        module's config is in the next entry), written when the modules are linked.
-        For calls into generated code of another module, such as its node function
-        (`NODE`), with that function's own parameters."""
-        self._check_open()
-        k = len(self.entries)
-        self.entries += [0, 0]
-        self._modules.append((k, module, symbol))
-        self._keep.append(module)
-        return k
+    def _written_entry(self, cg: Codegen, value: int) -> ir.Value:
+        name, entry = self._entry(cg, exported=True)
+        self._written.append((name, value))
+        return entry
 
-    def link_array(self, array: np.ndarray, share: bool = True) -> int:
-        """The entry holding the address of the contents of `array`, a C-contiguous
-        buffer (kept alive with the table). With `share`, equal buffers (read only)
-        share an entry (e.g. a matrix and its transpose, each packed in its own order)."""
-        self._check_open()
+    def kernel(self, cg: Codegen, kernel: Kernel) -> tuple[ir.Value | ir.Function, ir.Value]:
+        """What calls `kernel`: its function (a Rust kernel's symbol) or its address
+        (loaded from the table), and its config, loaded from the table."""
+        b = cg.b
+        if kernel.entry_symbol:
+            key = (kernel.load_symbol, kernel.saved)
+            entry = self._rust.get(key)
+            if entry is None:
+                entry = self._rust[key] = self._entry(cg, exported=False)[1]
+            function = cg.module.external(kernel.entry_symbol, kernel_params(), ir.i32)
+            return function, b.load(ir.ptr, entry)
+        self._keep.append(kernel.keepalive)
+        address = self._written_entry(cg, kernel.address)
+        config = self._written_entry(cg, kernel.config)
+        return b.load(ir.ptr, address), b.load(ir.ptr, config)
+
+    def array(self, cg: Codegen, array: np.ndarray) -> ir.Value:
+        """A pointer to the contents of `array`, a C-contiguous array that code only
+        reads, as a constant of the module. Equal contents share one (e.g. a matrix and
+        its transpose, each packed in its own order)."""
         if not array.flags.c_contiguous:
-            raise ValueError("link_array takes C-contiguous arrays")
-        key = (array.dtype.itemsize, array.tobytes()) if share else None
-        if key is not None and key in self._arrays:
-            return self._arrays[key]
-        self.entries.append(array.ctypes.data)
+            raise ValueError("LinkTable.array takes C-contiguous arrays")
+        key = (array.dtype.itemsize, array.tobytes())
+        value = self._arrays.get(key)
+        if value is None:
+            value = cg.b.const_bytes(key[1], align=max(array.dtype.itemsize, 16))
+            self._arrays[key] = value
+        return value
+
+    def written(self, cg: Codegen, array: np.ndarray) -> ir.Value:
+        """A pointer to the memory of `array`, which code writes and Python reads (kept
+        alive with the table), loaded from the table."""
         self._keep.append(array)
-        if key is not None:
-            self._arrays[key] = len(self.entries) - 1
-        return len(self.entries) - 1
+        return cg.b.load(ir.ptr, self._written_entry(cg, array.ctypes.data))
 
-    def fix(self) -> None:
-        """Fix the table (`link`): no entries can be added, its address is final."""
-        if self._table is None:
-            self._table = np.array(self.entries or [0], dtype=np.uint64)
+    def finish(self, unit: KernelModule) -> None:
+        """Before the module is compiled: its init and fini functions (`INIT`, `FINI`)
+        if it calls Rust kernels. Init loads each kernel's config into its entry, and
+        fails with the loader's message if one can't be loaded; fini frees them."""
+        if not self._rust:
+            return
+        module = unit.module
+        load_type = [ir.ptr, ir.i64, ir.ptr, ir.i64]
+        init = module.function(INIT, [ir.ptr, ir.i64], ir.i32, exported=True)
+        b = init.builder()
+        error, error_len = init.params
+        for (load_symbol, saved), entry in self._rust.items():
+            load = module.external(load_symbol, load_type, ir.ptr)
+            data = b.const_bytes(saved)
+            config = b.call(load, [data, b.i64(len(saved)), error, error_len])
+            assert config is not None
+            b.store(config, entry)
+            with b.if_(b.eq(config, b.null())):
+                b.ret(1)
+        b.ret(0)
+        fini = module.function(FINI, [], ir.void, exported=True)
+        b = fini.builder()
+        free = module.external("ptl_kernel_free", [ir.ptr], ir.void)
+        for entry in self._rust.values():
+            b.call(free, [b.load(ir.ptr, entry)])
+            b.store(b.null(), entry)
+        b.ret()
 
-    def write_module_entries(self) -> None:
-        """Write the address and config of every module function linked (once all
-        modules are fixed and compiled: `link`)."""
-        table = self._fixed()
-        for k, module, symbol in self._modules:
-            entries = [module.address_of(symbol), module.config]
-            table[k : k + 2] = entries
-            self.entries[k : k + 2] = entries
+    def write(self, compiled: ir.CompiledModule) -> None:
+        """Write the entries Python writes, once the module is linked."""
+        for name, value in self._written:
+            ctypes.c_uint64.from_address(compiled.address(name)).value = value
 
     @property
-    def address(self) -> int:
-        """The table's address: the config of the kernel it belongs to."""
-        return int(self._fixed().ctypes.data)
-
-    @property
-    def keepalive(self) -> tuple[np.ndarray, list[object]]:
-        return (self._fixed(), self._keep)
-
-    def _fixed(self) -> np.ndarray:
-        if self._table is None:
-            raise ValueError("the link table isn't fixed yet (its module isn't linked)")
-        return self._table
-
-    def _check_open(self) -> None:
-        if self._table is not None:
-            raise ValueError("the link table is fixed: its module is linked")
+    def keepalive(self) -> list[object]:
+        """What the entries Python wrote point into."""
+        return self._keep
 
 
-def linked(cg: Codegen, index: int) -> ir.Value:
-    """The pointer in entry `index` of the link table."""
-    b = cg.b
-    return b.load(ir.ptr, b.gep_bytes(cg.config, 8 * index))
+#: The module's init and fini functions (`LinkTable.finish`), which the package runs
+#: when it is linked and before its code goes (`ir::module::INIT`, `FINI`).
+INIT = "init"
+FINI = "fini"
 
 
 class _Argument(NamedTuple):
@@ -189,6 +223,8 @@ class _Argument(NamedTuple):
     scalar_type: ScalarType
     slot_destination: SlotDestination | None = None
     scalar_destination: ScalarDestination | None = None
+    #: an output whose memory the caller provides (`PT_PROVIDED`)
+    provided: bool = False
 
 
 def call_kernel(
@@ -197,7 +233,7 @@ def call_kernel(
     inputs: Sequence[KernelInput],
     outputs: Sequence[OutputDestination | None],
 ) -> None:
-    """Call `kernel` (linked into the module's link table, `LinkTable.link_kernel`)
+    """Call `kernel` (through the module's link table, `LinkTable.kernel`)
     with `inputs` ((Array, scalar value or None for absent ones, `ScalarType`) pairs) and
     `outputs` (`ProvidedDestination`, `SlotDestination`, `ScalarDestination`, or None).
     A ScalarType output is a 0-d array the kernel allocates (as numba kernels do): its
@@ -269,6 +305,7 @@ def call_kernel(
                     storage(array.strides, read_only=True),
                     len(array.shape),
                     array.scalar_type,
+                    provided=True,
                 )
             )
         elif isinstance(destination, SlotDestination):
@@ -312,24 +349,25 @@ def call_kernel(
         b.store(b.i32(nd), ptarray_field(b, p, "ndim"))
         b.store(b.i32(dtype_code(scalar_type)), ptarray_field(b, p, "dtype"))
         # an output the kernel allocates gets the kind of memory its slot asks for
-        # (`rt_alloc_result`); inputs pass no flags
+        # (`rt_alloc_result`); provided memory says so; inputs pass no flags
         slot_destination = argument.slot_destination
-        flags = (
-            b.i32(0)
-            if slot_destination is None
-            else b.and_(slot_destination.slot.flags(b), runtime.PT_WANT_SCRATCH)
-        )
+        if slot_destination is not None:
+            flags = b.and_(slot_destination.slot.flags(b), runtime.PT_WANT_SCRATCH)
+        else:
+            flags = b.i32(runtime.PT_PROVIDED if argument.provided else 0)
         b.store(flags, ptarray_field(b, p, "flags"))
         ptrs.append(p)
 
-    index = cg.links.link_kernel(kernel)
+    fn, config = cg.links.kernel(cg, kernel)
     if kernel.uses_pool:
         cg.unit.uses_pool = True
-    fn = linked(cg, index)
-    config = linked(cg, index + 1)
     mark = b.rt_scratch_mark(cg.ctx)
     counts = [b.i32(n_inputs), b.i32(len(args_of) - n_inputs)]
-    rc = b.call_ptr(fn, [cg.ctx, args, *counts, config], ir.i32)
+    call_args = [cg.ctx, args, *counts, config]
+    if isinstance(fn, ir.Function):
+        rc = b.call(fn, call_args)
+    else:
+        rc = b.call_ptr(fn, call_args, ir.i32)
     assert rc is not None  # (it returns an i32)
     b.rt_scratch_release(cg.ctx, mark)
 
@@ -380,6 +418,8 @@ def call_node_kernel(
 
 
 __all__ = [
+    "FINI",
+    "INIT",
     "Kernel",
     "LinkTable",
     "call_kernel",

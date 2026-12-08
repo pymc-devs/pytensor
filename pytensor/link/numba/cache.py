@@ -1,7 +1,5 @@
 import uuid
 from collections.abc import Callable
-from hashlib import sha256
-from pickle import dump
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -12,7 +10,7 @@ from numba.core.bytecode import FunctionIdentity
 from numba.core.caching import CacheImpl, _CacheLocator
 
 from pytensor.configdefaults import config
-from pytensor.link.utils import write_generated_src
+from pytensor.link.utils import hash_from_pickle_dump, write_generated_src
 
 
 NUMBA_CACHE_PATH = config.base_compiledir / "numba"
@@ -103,20 +101,6 @@ class NumbaPyTensorCacheLocator(_CacheLocator):
 
 # Register our locator at the front of Numba's locator list
 CacheImpl._locator_classes.insert(0, NumbaPyTensorCacheLocator)
-
-
-def hash_from_pickle_dump(obj: Any) -> str:
-    """Create a sha256 hash from the pickle dump of an object."""
-
-    # Stream pickle directly into the hasher to avoid a large temporary bytes object
-    hasher = sha256()
-
-    class HashFile:
-        def write(self, b):
-            hasher.update(b)
-
-    dump(obj, HashFile())
-    return hasher.hexdigest()
 
 
 def compile_numba_function_src(

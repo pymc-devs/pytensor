@@ -1,6 +1,6 @@
 //! A runner for kernels (tests): `ir.call_kernel`.
 
-use crate::abi::{OwnedBuf, PT_OWNED, PtArray, PtBuffer};
+use crate::abi::{OwnedBuf, PT_OWNED, PT_PROVIDED, PtArray, PtBuffer};
 use crate::dtype::DType;
 use crate::runtime::PtCtx;
 use numpy::npyffi::{NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, npy_intp};
@@ -116,6 +116,7 @@ pub fn call_kernel<'py>(
     for o in &outputs {
         if o.cast::<PyUntypedArray>().is_ok() {
             push_array(o, &mut storage, &mut arrays)?;
+            arrays.last_mut().unwrap().flags = PT_PROVIDED;
             out_kind.push(None);
         } else {
             let (dt, nd): (Bound<'py, PyArrayDescr>, usize) = o.extract()?;

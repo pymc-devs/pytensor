@@ -1,9 +1,9 @@
 //! Sort along an axis, NaNs last.
 
-use crate::abi::OutputMode;
 use crate::kernels::{Args, Element, Kernel, KernelResult, zip_lanes};
 use crate::layout::Layout;
 use crate::runtime::PtCtx;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 
@@ -30,8 +30,8 @@ impl Sortable for i64 {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Sort<T> {
-    pub mode: OutputMode,
     pub axis: usize,
     pub stable: bool,
     pub layouts: Vec<Layout>,
@@ -42,15 +42,8 @@ impl<T> Sort<T> {
     /// Sort along `axis` an input with `layout`, of `ndim` axes. The output is in the
     /// input's memory order where that is known (so that what reads both reads them
     /// alike), else C-contiguous.
-    pub fn new(
-        mode: OutputMode,
-        axis: usize,
-        stable: bool,
-        layout: Option<&Layout>,
-        ndim: usize,
-    ) -> Sort<T> {
+    pub fn new(axis: usize, stable: bool, layout: Option<&Layout>, ndim: usize) -> Sort<T> {
         Sort {
-            mode,
             axis,
             stable,
             layouts: vec![Layout::packed_like(layout, ndim)],
@@ -70,7 +63,7 @@ impl<T: Sortable> Kernel for Sort<T> {
 
     fn run(&self, ctx: &mut PtCtx, mut args: Args) -> KernelResult {
         let source = args.inputs.array::<T>(0)?;
-        let mut sorted = args.outputs.array::<T>(ctx, 0, self.mode, source.shape())?;
+        let mut sorted = args.outputs.array::<T>(ctx, 0, source.shape())?;
         let mut values = Vec::new();
         zip_lanes(&source, &mut sorted, self.axis, |lane, mut target| {
             lane.read_into(&mut values);
@@ -88,7 +81,7 @@ impl<T: Sortable> Kernel for Sort<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abi::PtArray;
+    use crate::abi::{PT_PROVIDED, PtArray};
     use crate::kernels::{Config, entry};
 
     fn array(data: &mut [f64], shape: &mut [i64], strides: &mut [i64]) -> PtArray {
@@ -114,7 +107,8 @@ mod tests {
             array(&mut source, &mut shape, &mut strides),
             array(&mut sorted, &mut out_shape, &mut out_strides),
         ];
-        let kernel = Sort::<f64>::new(OutputMode::Provided, 1, true, None, 2);
+        args[1].flags = PT_PROVIDED;
+        let kernel = Sort::<f64>::new(1, true, None, 2);
         let mut ctx = PtCtx::new();
         // SAFETY: a live context, the kernel as its config, and one valid input and
         // one provided output of f64 that don't overlap.
@@ -139,6 +133,7 @@ mod tests {
             array(&mut source, &mut shape, &mut strides),
             array(&mut sorted, &mut out_shape, &mut out_strides),
         ];
+        args[1].flags = PT_PROVIDED;
         // SAFETY: as above.
         let code = unsafe {
             entry::<Sort<f64>>(

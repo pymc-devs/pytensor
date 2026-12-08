@@ -13,7 +13,7 @@ say): the generated code converts their elements as it loads them, and faer gets
 converted copies.
 
 The generated code keeps a tile of the result in SIMD registers (sized for the target:
-`ir.target_simd`) while it runs over the shared axis, which is what makes products run
+`ir.Target.simd` of the module's target) while it runs over the shared axis, which is what makes products run
 near the core's peak instead of at a fifth of it. Which kernel applies depends on which
 axes have adjacent elements (a unit stride):
 
@@ -42,7 +42,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache
 
 import numpy as np
 
@@ -338,7 +337,6 @@ def _call_faer(cg: Codegen, x: Array, y: Array, c: Array) -> None:
     from pytensor_llvm import runtime
 
     k = runtime.Dot(
-        runtime.OutputMode.Provided,
         np.dtype(c.scalar_type.dtype),
         cg.unit.options.linalg_parallel,
         [x.layout.to_spec(), y.layout.to_spec()],
@@ -372,7 +370,7 @@ def _product(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
     """C = A B in generated code: the first kernel that applies to the strides, checked
     at run time where they aren't known (see the module's docstring)."""
     b = cg.b
-    lanes, _ = _simd(C.scalar_type)
+    lanes, _ = _simd(cg, C.scalar_type)
     m, n, k = A.rows, B.cols, A.cols
 
     def worth(length: ir.Value) -> bool:
@@ -412,14 +410,10 @@ def _product(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
 # ------------------------------------------------------------------ kernels
 
 
-@cache
-def _target_simd() -> tuple[int, int]:
-    return ir.target_simd()
-
-
-def _simd(scalar_type: ScalarType) -> tuple[int, int]:
-    """(elements per SIMD register, number of registers) of the target."""
-    bits, registers = _target_simd()
+def _simd(cg: Codegen, scalar_type: ScalarType) -> tuple[int, int]:
+    """(elements per SIMD register, number of registers) of the target the module is
+    generated for."""
+    bits, registers = cg.unit.module.target.simd
     return bits // (8 * np.dtype(scalar_type.dtype).itemsize), registers
 
 
@@ -504,7 +498,7 @@ def _sums_of_columns(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
     instead read A across its columns, a column's length apart in memory, which is 1.8x
     slower for a (2000, 200) matrix."""
     b, T = cg.b, C.scalar_type
-    lanes, _ = _simd(T)
+    lanes, _ = _simd(cg, T)
     m, k = A.rows, A.cols
 
     def add_columns(p0: ir.Value, count: int, first: bool) -> None:
@@ -551,7 +545,7 @@ def _columns(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
     tile is stored once at the end: as vectors where C's rows are adjacent too, else
     element by element."""
     b, T = cg.b, C.scalar_type
-    lanes, registers = _simd(T)
+    lanes, registers = _simd(cg, T)
     m, n, k = A.rows, B.cols, A.cols
     # accumulators, A's vectors and B's broadcast element in registers
     if n.const_int == 1:
@@ -607,7 +601,7 @@ def _dots(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
     products, each summed in a vector along K, then across it. C may have any
     strides."""
     b, T = cg.b, C.scalar_type
-    lanes, registers = _simd(T)
+    lanes, registers = _simd(cg, T)
     m, n, k = A.rows, B.cols, A.cols
     V = _vector_type(T, lanes)
     # accumulators, a vector of each row of A and of each column of B in registers

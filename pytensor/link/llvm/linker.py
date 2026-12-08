@@ -62,6 +62,7 @@ class LLVMLinker(JITLinker):
         "linalg_parallel",
         "debug_info",
         "recoverable_exceptions",
+        "target",
     )
 
     #: the program compiled last, and its statistics (None before compiling)
@@ -80,6 +81,7 @@ class LLVMLinker(JITLinker):
         linalg_parallel=None,
         debug_info=False,
         recoverable_exceptions=(),
+        target=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -95,6 +97,7 @@ class LLVMLinker(JITLinker):
         self.linalg_parallel = linalg_parallel
         self.debug_info = debug_info
         self.recoverable_exceptions = tuple(recoverable_exceptions)
+        self.target = target
         self.program = None
         self.stats = None
 

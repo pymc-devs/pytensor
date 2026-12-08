@@ -6,8 +6,10 @@ from __future__ import annotations
 import pytensor.scalar.basic as ps
 from pytensor.link.llvm.dispatch.scalar.registry import emit_scalar, scalar_supported
 from pytensor.link.llvm.registry import (
+    llvm_cache_key,
     llvm_emit,
     llvm_supports,
+    op_cache_key,
     supported_types,
 )
 from pytensor.link.llvm.types import element_type
@@ -18,6 +20,15 @@ def _(op, node) -> bool:
     return supported_types(node) and scalar_supported(
         op, [element_type(var.type) for var in node.outputs]
     )
+
+
+@llvm_cache_key.register(ps.ScalarOp)
+def _(op, node):
+    # Scalar ops have no `__props__` but those of subclasses with parameters (Cast,
+    # Composite): the others are equal by type, the types of their values aside, which
+    # the node's types give.
+    props = getattr(op, "_props_dict", None)
+    return op_cache_key(op, **(props() if props is not None else {}))
 
 
 @llvm_emit.register(ps.ScalarOp)

@@ -15,10 +15,12 @@ from pytensor.link.llvm.layout import Layout, new_memory_layout
 from pytensor.link.llvm.planning.signature import known_layouts
 from pytensor.link.llvm.registry import (
     default_layouts,
+    llvm_cache_key,
     llvm_emit,
     llvm_layout,
     llvm_views,
     node_views,
+    op_cache_key,
 )
 
 
@@ -71,6 +73,13 @@ def _(op, node, input_layouts, ctx):
             layout = layout.join(Layout.c(var.type.ndim), shape, itemsize)
         layouts[position] = layout
     return layouts
+
+
+@llvm_cache_key.register(OpFromGraph)
+def _(op, node):
+    # (an OpFromGraph is compared by its graph; a subclass may add props)
+    props = {name: getattr(op, name) for name in getattr(type(op), "__props__", ())}
+    return op_cache_key(op, fgraph=op.fgraph, is_inline=op.is_inline, **props)
 
 
 @llvm_emit.register(OpFromGraph)

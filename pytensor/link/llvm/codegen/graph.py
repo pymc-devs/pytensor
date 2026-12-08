@@ -68,8 +68,9 @@ class GraphFunction:
     constants: dict[ValueId, Array | ir.Value]
     #: for each value a node produces, how the node produces it (value id -> `Output`)
     produced_by: dict[ValueId, Output] = field(default_factory=dict)
-    #: where each array constant is in the link table (value id -> entry)
-    entries: dict[ValueId, int] = field(default_factory=dict)
+    #: the contents of each array constant, a constant of the module (value id ->
+    #: pointer)
+    entries: dict[ValueId, ir.Value] = field(default_factory=dict)
     #: does a failure record the failing step in the error's path? Only for graphs the
     #: user built, whose steps are their nodes in the order of `fgraph.toposort()`: the
     #: program, a Scan's body, an OpFromGraph's graph. A failure in the others, such as
@@ -107,7 +108,7 @@ class GraphFunction:
         cg: Codegen,
         inputs: Sequence[Array | ir.Value | None],
         outputs: Sequence[EmitterOutput | OutputDestination | None],
-        profile: int | None = None,
+        profile: ir.Value | None = None,
         iteration: ir.Value | None = None,
     ) -> None:
         """Emit the code that runs the graph, into the function `cg` is building.
@@ -146,7 +147,7 @@ class GraphFunction:
         here (`Codegen.frame`). Where in the frames each buffer is, the plan says
         (`PlannedGraph.memory`).
 
-        `profile`: the link table entry of the profile counters, if profiling.
+        `profile`: a pointer to the profile counters, if profiling.
 
         `iteration`: the iteration (i64) of the loop that runs the graph, if one does,
         such as a Scan's: the frame of the node running the loop takes it when a step
@@ -294,7 +295,7 @@ def build_graph_function(
         destinations: list[OutputDestination | None],
     ) -> None:
         graph = GraphFunction.bind(cg, planned, name)
-        cells = None if profile is None else unit.links.link_array(profile, share=False)
+        cells = None if profile is None else unit.links.written(cg, profile)
         graph.emit_call(cg, inputs, destinations, profile=cells)
         bound.append(graph)
 
@@ -419,12 +420,13 @@ def _bind_constants(
     cg: Codegen,
     constants: Mapping[ValueId, tuple[TensorType | ScalarType, Any]],
     values: dict[ValueId, Array | ir.Value],
-) -> dict[ValueId, int]:
+) -> dict[ValueId, ir.Value]:
     """Values of `constants` ({value id: (type, ndarray)}): 0-d ones folded into the
-    code, arrays from the links, in their memory order (`Layout.of_const`; equal ones
-    share their memory). Returns {value id: link entry} of the arrays."""
+    code, arrays constants of the module (`LinkTable.array`), in their memory order
+    (`Layout.of_const`; equal ones share their memory). Returns {value id: pointer to
+    the contents} of the arrays."""
     b = cg.b
-    entries: dict[ValueId, int] = {}
+    entries: dict[ValueId, ir.Value] = {}
     for value_id, (t, data) in constants.items():
         representation = repr_of(t)
         data = np.asarray(data, dtype=t.dtype)
@@ -438,16 +440,14 @@ def _bind_constants(
                 store(b, scalar_type, value, slot)
                 values[value_id] = Array.c(scalar_type, slot, [], [])
         else:
-            from pytensor.link.llvm.codegen.call import linked
-
             layout = Layout.of_const(data)
             order = list(layout.order)
             memory = np.ascontiguousarray(data.transpose(order))
             arr = memory.transpose(np.argsort(order))
-            entries[value_id] = cg.links.link_array(memory)
+            entries[value_id] = cg.links.array(cg, memory)
             values[value_id] = Array(
                 scalar_type,
-                linked(cg, entries[value_id]),
+                entries[value_id],
                 [b.i64(n) for n in arr.shape],
                 [b.i64(st) for st in arr.strides],
                 layout,
@@ -463,7 +463,7 @@ def _emit_steps(
     targets: Mapping[ValueId, Array | Slot],
     memory: Mapping[ValueId, ir.Value] | None = None,
     release_after: Mapping[int, Sequence[ValueId]] | None = None,
-    profile: int | None = None,
+    profile: ir.Value | None = None,
     error_frames: bool = True,
     iteration: ir.Value | None = None,
 ) -> None:
@@ -480,7 +480,7 @@ def _emit_steps(
       own;
     * `release_after`: {step: value ids}: the values whose memory the steps allocate,
       to free right after that step, because no later step reads them;
-    * `profile`: the link entry of the profile cells (`PROFILE_*`): while profiling is
+    * `profile`: a pointer to the profile cells (`PROFILE_*`): while profiling is
       on, each step's wall time is added to its cell;
     * `error_frames`, `iteration`: what a failing step records in the error's path
       (`GraphFunction.error_frames`, `GraphFunction.emit_call`).
@@ -488,10 +488,8 @@ def _emit_steps(
     The memory steps allocate into slots of our own that isn't freed after a step is
     freed when the enclosing `scratch_scope` ends, or here if a step fails
     (`ReleaseTable`)."""
-    from pytensor.link.llvm.codegen.call import linked
-
     b = cg.b
-    ctx, config = cg.ctx, cg.config
+    ctx = cg.ctx
     release_after = release_after or {}
     layouts: dict[ValueId, Layout] = {}  # of what the steps produced
     releases = ReleaseTable(
@@ -506,7 +504,7 @@ def _emit_steps(
         ),
     )
     if profile is not None:
-        cells = linked(cg, profile)
+        cells = profile
         profiling = b.ne(b.load(ir.i64, cells), b.i64(0))
         with b.if_(profiling):
             b.rt_counter_add(b.gep(ir.i64, cells, PROFILE_CALLS), b.i64(1))
@@ -525,7 +523,7 @@ def _emit_steps(
             parallel=cg.parallel,
             module=cg.unit.own_modules[step] if step.own_module else None,
         )
-        args: list[ir.Value] = [ctx, config]
+        args: list[ir.Value] = [ctx]
         for value_id, representation in zip(
             step.arguments, signature.inputs, strict=True
         ):

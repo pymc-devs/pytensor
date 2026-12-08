@@ -24,17 +24,17 @@
 //! check its arguments against: generated kernels know their types and ignore them,
 //! Rust kernels check them (`crate::kernels`).
 //!
-//! Each output of a kernel has a mode (`OutputMode`), fixed in the kernel's config:
-//! * provided: the caller passes memory (`data` is not NULL), shape and strides; the
-//!   kernel writes elements.
-//! * allocated: `data` is NULL. The kernel calls `ctx->rt->alloc_result` and fills
-//!   data, shape, strides, owner and flags. Used when the output shape is only known
-//!   while running.
-//! * view of input i: `data` is NULL. The kernel fills data, shape and strides pointing
-//!   into input i's memory, and copies input i's `owner` (no new reference: the caller
-//!   keeps the input alive as long as the view).
+//! The caller says per call how each output comes to be:
+//! * provided: the caller sets `PT_PROVIDED` and passes memory, shape and strides; the
+//!   kernel writes elements. (`data` may be NULL for an empty array: the flag, not
+//!   `data`, says that memory is provided.)
+//! * otherwise the kernel produces the output: it calls `ctx->rt->alloc_result` and
+//!   fills data, shape, strides, owner and flags (allocated), or fills data, shape and
+//!   strides pointing into input i's memory and copies input i's `owner` (a view of
+//!   input i: no new reference, the caller keeps the input alive as long as the
+//!   view). Used when the output shape is only known while running.
 //!
-//! `flags` says who frees an output's memory. The caller sets `PT_WANT_SCRATCH` to ask
+//! `flags` also says who frees an output's memory. The caller sets `PT_WANT_SCRATCH` to ask
 //! for scratch memory for an allocated output, memory that can't outlive the call
 //! (`crate::runtime`); otherwise it gets a buffer. The kernel's side (`alloc_result`)
 //! sets one of:
@@ -54,7 +54,6 @@
 //! step, where the caller vouches for the memory, and everything after is safe.
 
 use crate::runtime::PtCtx;
-use pyo3::prelude::*;
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,6 +62,8 @@ pub const ABI_VERSION: u32 = 1;
 
 /// `PtArray::flags` (in): the caller asks for scratch memory for an allocated output.
 pub const PT_WANT_SCRATCH: i32 = 1;
+/// `PtArray::flags` (in): the caller provides the output's memory, to write into.
+pub const PT_PROVIDED: i32 = 8;
 /// `PtArray::flags` (out): the caller holds one reference to `owner`.
 pub const PT_OWNED: i32 = 2;
 /// `PtArray::flags` (out): `data` is the start of scratch memory the caller frees.
@@ -207,18 +208,6 @@ pub type KernelFn = unsafe extern "C" fn(
     n_outputs: i32,
     config: *const u8,
 ) -> i32;
-
-/// How an output comes to be.
-#[pyclass(module = "pytensor_llvm.runtime", eq, eq_int, frozen, from_py_object)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputMode {
-    /// the caller provides the memory; the kernel writes the elements
-    Provided,
-    /// the kernel allocates and hands over one reference
-    Allocated,
-    /// the kernel returns a view of an input
-    View,
-}
 
 // ------------------------------------------------------------------ buffers
 

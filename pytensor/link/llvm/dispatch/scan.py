@@ -53,9 +53,11 @@ from pytensor.link.llvm.codegen.types import ir
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.signature import overwritten_layout
 from pytensor.link.llvm.registry import (
+    llvm_cache_key,
     llvm_emit,
     llvm_layout,
     llvm_supports,
+    op_cache_key,
     supported_types,
 )
 from pytensor.link.llvm.types import element_type, is_absent
@@ -92,6 +94,10 @@ def register():
             *op.outer_sitsot(inputs),
         ]
         return supported_types(node) and all(var.type.ndim >= 1 for var in with_rows)
+
+    @llvm_cache_key.register(Scan)
+    def _(op, node):
+        return op_cache_key(op, fgraph=op.fgraph, info=op.info)
 
     @llvm_emit.register(Scan)
     def _(op, node, cg, inputs, outputs):

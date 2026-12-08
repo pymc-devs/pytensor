@@ -44,7 +44,6 @@ from pytensor.link.llvm.types import (
 
 if TYPE_CHECKING:
     from pytensor.graph.type import Type
-    from pytensor.link.llvm.codegen.call import LinkTable
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
     from pytensor.link.llvm.planning.plan import ValueId
 
@@ -53,23 +52,20 @@ if TYPE_CHECKING:
 class NodeFunction:
     function: ir.Function
     signature: Signature
-    #: its link table (call.py): the config to call it with, or None
-    links: LinkTable | None = None
-    #: of a graph's function: where its array constants are in the link table
-    #: ({value id: entry})
-    constants: dict[ValueId, int] = field(default_factory=dict)
+    #: of a graph's function: its array constants ({value id: pointer to the contents})
+    constants: dict[ValueId, ir.Value] = field(default_factory=dict)
 
 
 def param_types(signature: Signature) -> list[ir.Type]:
-    """The LLVM parameter types of a function with `signature`: the call context and
-    the config, then one per input and output with data.
+    """The LLVM parameter types of a function with `signature`: the call context, then
+    one per input and output with data.
 
     Used to declare node functions and the functions of whole graphs. A caller buffer
     is passed as the array itself, for example `{ptr, [1 x i64], [0 x i64]}`; other
     outputs as a pointer to their slot or scalar."""
     inputs = [ir_type(r) for r in signature.inputs if not isinstance(r, NoneRepr)]
     outputs = [_output_type(o) for o in signature.outputs if not o.is_absent]
-    return [ir.ptr, ir.ptr, *inputs, *outputs]
+    return [ir.ptr, *inputs, *outputs]
 
 
 def _output_type(output: Output) -> ir.Type:
@@ -121,16 +117,9 @@ def node_function(
             unit, name, signature, exported, _debug_name(unit, node) or name
         )
         params = function.params
-        cg = Codegen(
-            function.builder(),
-            params[0],
-            params[1],
-            unit,
-            name=name,
-            origin=str(node.op),
-        )
-        _call_own_module(cg, module, signature, params[2:])
-        return NodeFunction(function, signature, unit.links)
+        cg = Codegen(function.builder(), params[0], unit, name=name, origin=str(node.op))
+        _call_own_module(cg, module, signature, params[1:])
+        return NodeFunction(function, signature)
 
     def body(
         cg: Codegen,
@@ -173,8 +162,7 @@ def function_of(
     function = _declare(unit, name, signature, exported, debug_name or name, inline)
     b = function.builder()
     params = iter(function.params)
-    ctx, config = next(params), next(params)
-    cg = Codegen(b, ctx, config, unit, name=name, parallel=parallel, origin=origin)
+    cg = Codegen(b, next(params), unit, name=name, parallel=parallel, origin=origin)
     folded, writable = signature.folded_values, signature.writable
     scopes = _AliasScopes(b, name, input_types, signature, folded, writable)
     inputs = _inputs(cg, input_types, signature, folded, writable, params, scopes)
@@ -184,7 +172,7 @@ def function_of(
         body(cg, inputs, destinations)
     if not b.terminated:
         b.ret(0)
-    return NodeFunction(function, signature, unit.links)
+    return NodeFunction(function, signature)
 
 
 def _declare(
@@ -261,9 +249,8 @@ def _call_own_module(
     params: Sequence[ir.Value],
 ) -> None:
     """The body of the function of a step compiled in a module of its own: a call of
-    that module's node function (`NODE`), which has the same parameters, through the
-    link table."""
-    from pytensor.link.llvm.codegen.call import linked
+    that module's node function (`NODE`), which has the same parameters, by its
+    symbol (the two modules are linked into one package)."""
     from pytensor.link.llvm.codegen.kernel_module import NODE
 
     b = cg.b
@@ -271,8 +258,10 @@ def _call_own_module(
         raise AssertionError(
             f"{module.description}: its module was built for another signature"
         )
-    index = cg.links.link_function(module, NODE)
-    rc = b.call_ptr(linked(cg, index), [cg.ctx, linked(cg, index + 1), *params], ir.i32)
+    callee = cg.module.external(
+        module.module.symbol(NODE), param_types(signature), ir.i32
+    )
+    rc = b.call(callee, [cg.ctx, *params])
     assert rc is not None
     b.ret(rc)
 

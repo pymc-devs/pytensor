@@ -74,7 +74,8 @@ def build_kernel_wrapper(
     fn = unit.module.function(name, kernel_params(), ir.i32, exported=True)
     check_layouts = unit.options.check_layouts
     b = fn.builder()
-    ctx, args, n_inputs, n_outputs, config = fn.params
+    # (generated code has no config: what it links to is in its module)
+    ctx, args, n_inputs, n_outputs, _ = fn.params
 
     def arg(k: int) -> ir.Value:
         return b.gep_bytes(args, k * runtime.PTARRAY_SIZE)
@@ -106,7 +107,7 @@ def build_kernel_wrapper(
         )
 
     if check_layouts:
-        cg = Codegen(b, ctx, config, unit, name=name, origin="call")
+        cg = Codegen(b, ctx, unit, name=name, origin="call")
         cg.check(
             b.and_(
                 b.eq(n_inputs, b.i32(len(signature.inputs))),
@@ -155,7 +156,7 @@ def build_kernel_wrapper(
                 _check_layout(cg, arg(k), representation, k)
 
     n_in = len(signature.inputs)
-    call_args: list[ir.Value] = [ctx, config]
+    call_args: list[ir.Value] = [ctx]
     call_args += [
         read(k, representation) for k, representation in enumerate(input_tensors)
     ]
@@ -233,10 +234,6 @@ class CompiledNode:
     @property
     def address(self) -> int:
         return self.unit.address
-
-    @property
-    def config(self) -> int:
-        return self.unit.config
 
 
 def build_own_module(

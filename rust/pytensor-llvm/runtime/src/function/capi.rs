@@ -3,9 +3,9 @@
 //! Get the table with `pytensor_llvm.runtime.c_api_table()` (or `program.c_api_table()`), and
 //! a function with `program.c_function()`.
 //!
-//! A `PtFunction*` is `Arc::into_raw` of a [`Function`]: the compiled function plus the
-//! Python objects that own its machine code and kernel environments, so the function
-//! outlives the Python object it came from. A `PtSession*` owns a clone of that Arc and
+//! A `PtFunction*` is `Arc::into_raw` of a [`Function`]: the compiled function plus
+//! whatever owns its machine code and kernel environments (from Python: the Python
+//! objects), so the function outlives the object it came from. A `PtSession*` owns a clone of that Arc and
 //! a context. Every entry point catches panics so they never unwind into C.
 
 use super::{Destination, Function as Compiled, Session};
@@ -13,7 +13,7 @@ use crate::abi::{ABI_VERSION, OwnedBuf, PtArray, PtBuffer};
 use crate::array::{OutSlot, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
 use crate::runtime::error::{PtErrorFrame, PtErrorSite, PtStr, SITE_ARGUMENT, SITE_INTERNAL};
-use pyo3::prelude::*;
+use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -30,17 +30,17 @@ pub struct PtTypeInfo {
 /// What a `PtFunction*` points to.
 pub struct Function {
     pub prog: Arc<Compiled>,
-    /// compiled modules, kernels and link tables the function's code points into;
-    /// dropped (possibly without the GIL: pyo3 defers the decref) after the last
-    /// reference
-    pub keepalive: Vec<Py<PyAny>>,
+    /// what owns the compiled modules, kernels and link tables the function's code
+    /// points into, dropped after the last reference (from Python, Python objects,
+    /// which may be dropped without the GIL: pyo3 defers the decref)
+    pub keepalive: Box<dyn Any + Send + Sync>,
     /// static shape per input, then per output (-1: known at run time), handed out by
     /// `input_type` / `output_type`
     shapes: Vec<Vec<i64>>,
 }
 
 impl Function {
-    pub fn new(prog: Arc<Compiled>, keepalive: Vec<Py<PyAny>>) -> Function {
+    pub fn new(prog: Arc<Compiled>, keepalive: Box<dyn Any + Send + Sync>) -> Function {
         let shapes = prog
             .inputs
             .iter()

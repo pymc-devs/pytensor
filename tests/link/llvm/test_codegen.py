@@ -99,6 +99,24 @@ def test_ir_rejects_values_from_elsewhere():
         bf.fadd(x, x)
 
 
+def test_target():
+    host = ir.Target.host()
+    assert ir.Module("m").target == host == ir.Target()
+    assert host.runs_here and host.pointer_bits == 64
+    generic = ir.Target(cpu="generic", features="", vector_variants=[])
+    assert generic != host and len({generic, host, ir.Target.host()}) == 2
+    m = ir.Module("m", target=generic)
+    assert m.target == generic
+    f = m.function("f", [ir.f64], ir.f64, exported=True)
+    b = f.builder()
+    b.ret(b.libm(ir.Libm.Exp, [f.params[0]]))
+    assert "vector-function-abi-variant" not in m.ir()
+    m.compile()
+    # wasm32: 32-bit pointers, or no backend in the minimal LLVM build
+    with pytest.raises(ValueError):
+        ir.Module("m", target=ir.Target("wasm32-unknown-unknown"))
+
+
 def test_ir_invalid_module_is_an_error():
     m = ir.Module("noret")
     f = m.function("f", [], ir.i32, exported=True)
