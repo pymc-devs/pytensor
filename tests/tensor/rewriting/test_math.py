@@ -1187,48 +1187,75 @@ def test_local_elemwise_sub_zeros():
     assert check_stack_trace(f, ops_to_check="all")
 
 
-def test_non_negative_comparison():
-    x = pt.dvector("x", shape=(3,))
-    non_positive = pt.constant(np.zeros(3, dtype="int8"))
-    negative = pt.constant(np.full(3, -1, dtype="int8"))
-    outputs = [
-        exp(x) >= non_positive,
-        pt_abs(x) < negative,
-        non_positive <= sqr(x),
-        negative > exp(x),
-        exp(x) > negative,
-        exp(x) <= negative,
-    ]
-    result = RewriteTester([x], outputs)
-    expected = [pt.alloc(np.array(value), 3) for value in [True, False] * 3]
-    result.assert_graph(*expected, strict_dtype=True)
-    result.assert_eval(np.array([-1000, 0, 1.0]))
+class TestNonNegativeComparison:
+    def test_resolved(self):
+        x = pt.dvector("x", shape=(3,))
+        non_positive = pt.constant(np.zeros(3, dtype="int8"))
+        negative = pt.constant(np.full(3, -1, dtype="int8"))
+        outputs = [
+            exp(x) >= non_positive,
+            pt_abs(x) < negative,
+            non_positive <= sqr(x),
+            negative > exp(x),
+            exp(x) > negative,
+            exp(x) <= negative,
+        ]
+        result = RewriteTester([x], outputs)
+        expected = [pt.alloc(np.array(value), 3) for value in [True, False] * 3]
+        result.assert_graph(*expected, strict_dtype=True)
+        result.assert_eval(np.array([-1000, 0, 1.0]))
 
+    def test_nan_unsafe_excluded(self):
+        x = pt.dvector("x", shape=(3,))
+        zero = pt.constant(np.zeros(3, dtype="int8"))
+        out = exp(x) >= zero
+        result = RewriteTester([x], [out], exclude=["nan_unsafe"])
+        result.assert_graph(out)
+        result.assert_eval(np.array([np.nan, -np.inf, 0]))
 
-def test_non_negative_comparison_nan_unsafe_excluded():
-    x = pt.dvector("x", shape=(3,))
-    zero = pt.constant(np.zeros(3, dtype="int8"))
-    out = exp(x) >= zero
-    result = RewriteTester([x], [out], exclude=["nan_unsafe"])
-    result.assert_graph(out)
-    result.assert_eval(np.array([np.nan, -np.inf, 0]))
+    def test_reciprocal(self):
+        x = pt.dvector("x", shape=(3,))
+        indices = pt.ivector("indices", shape=(3,))
+        base = exp(x)[indices]
+        outputs = [
+            reciprocal(base) >= 0,
+            1 / base >= 0,
+            (base[:, None] ** -1).squeeze(axis=1) >= 0,
+        ]
+        result = RewriteTester(
+            [x, indices], outputs, include=("canonicalize", "specialize")
+        )
+        expected = pt.alloc(np.array(True), 3)
+        result.assert_graph(*([expected] * len(outputs)), strict_dtype=True)
+        result.assert_eval(
+            np.array([-1000.0, 0.0, 1000.0]), np.array([2, 0, 1], dtype="int32")
+        )
 
+    def test_reciprocal_preserves_signed_zero(self):
+        x = pt.dvector("x", shape=(3,))
+        out = reciprocal(maximum(x, -0.0)) >= 0
+        result = RewriteTester(
+            [x], [out], include=None, custom_rewrite=non_negative_comparison
+        )
+        result.assert_graph(out)
+        result.assert_eval(np.array([-1.0, -0.0, 1.0]))
 
-def test_non_negative_comparison_unresolved():
-    x = pt.dscalar("x")
-    value = exp(x)
-    outputs = [
-        value <= 0,
-        value > 0,
-        value >= 1,
-        value >= np.nan,
-        value.astype("int8") >= 0,
-        value >= pt.constant([0, -1, -2], dtype="int8"),
-    ]
-    result = RewriteTester(
-        [x], outputs, include=None, custom_rewrite=non_negative_comparison
-    )
-    result.assert_graph(*outputs)
+    def test_unresolved(self):
+        x = pt.dscalar("x")
+        value = exp(x)
+        outputs = [
+            value <= 0,
+            value > 0,
+            value >= 1,
+            value >= np.nan,
+            value.astype("int8") >= 0,
+            value >= pt.constant([0, -1, -2], dtype="int8"),
+            reciprocal(value) > 0,
+        ]
+        result = RewriteTester(
+            [x], outputs, include=None, custom_rewrite=non_negative_comparison
+        )
+        result.assert_graph(*outputs)
 
 
 class TestLocalUselessElemwiseComparison:

@@ -243,8 +243,9 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
     """``True`` when ``var`` can be statically shown to be positive.
 
     With ``strict=True`` this proves :math:`var > 0`; with ``strict=False`` it
-    proves :math:`var \\geq 0`. Proofs through ``Prod`` and ``sqr`` use exact
-    arithmetic; floating-point evaluation can underflow to zero.
+    proves :math:`var \\geq 0` and rules out ``-0.0``. Proofs through ``Prod``
+    and ``sqr`` use exact arithmetic; floating-point evaluation can underflow
+    to zero.
 
     Recognized cases:
 
@@ -252,10 +253,11 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
     - ``TensorConstant`` / ``ScalarConstant`` whose data clears the bound
       (cached via ``tag.is_positive`` or ``tag.is_non_negative``).
     - ``MakeVector`` of provably positive inputs.
-    - View / shape-permutation ops — ``Subtensor``, ``ScalarFromTensor``,
-      ``TensorFromScalar``, ``DimShuffle`` — recurse to their input.
+    - Indexing and shape-permutation ops recurse to their input.
     - ``minimum(a, b)`` when both ``a`` and ``b`` are positive.
-    - ``maximum(a, b)`` when at least one of ``a``, ``b`` is positive.
+    - ``maximum(a, b)`` when either operand passes the strict or integer proof.
+      Floating-point non-negativity requires both operands to pass since either
+      can supply ``-0.0`` on a tie.
     - ``ExtractDiag`` taking the main diagonal of a ``Cholesky`` factor along
       its core matrix axes, which is positive whenever the factorization
       succeeded (``on_error="nan"`` yields NaN instead); any other diagonal
@@ -264,7 +266,7 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
       integer accumulators can overflow even when the output dtype is float.
     - ``sqr`` of a strictly positive input, restricted to float outputs.
 
-    Four further cases prove non-negativity but not strict positivity, so they
+    The following cases prove non-negativity but not strict positivity, so they
     are recognized only when ``strict=False``:
 
     - Unsigned-integer dtype (a ``uint`` may be 0).
@@ -274,14 +276,16 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
     - A unary scalar op declaring ``non_negative`` (``abs``, ``sqr``, ``exp``, ...),
       restricted to float and unsigned outputs: signed integers wrap on overflow
       (``sqr(int8(12)) == -112``) and complex values are unordered.
+    - ``reciprocal(x)`` and ``1 / x`` for a provably non-negative denominator.
+      The proof excludes ``-0.0`` because its reciprocal is ``-inf``.
 
     Parameters
     ----------
     var : Variable or int
         The value to test.
     strict : bool
-        Prove :math:`> 0` when ``True``, :math:`\\geq 0` when ``False``. Default
-        ``True``.
+        Prove :math:`> 0` when ``True`` (the default), or :math:`\\geq 0`
+        excluding ``-0.0`` when ``False``.
     """
     tag_name = "is_positive" if strict else "is_non_negative"
 
@@ -295,6 +299,8 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
             return cached
         data = np.asarray(var.data)
         result = bool((data > 0).all()) if strict else bool((data >= 0).all())
+        if result and not strict and data.dtype.kind == "f":
+            result = not np.signbit(data).any()
         setattr(var.tag, tag_name, result)
         return result
     op = var.owner_op
@@ -302,7 +308,14 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
         return True
     if isinstance(op, MakeVector):
         return all(_is_provably_positive(i, strict) for i in var.owner.inputs)
-    if isinstance(op, Subtensor | ScalarFromTensor | TensorFromScalar | DimShuffle):
+    if isinstance(
+        op,
+        DimShuffle
+        | Subtensor
+        | AdvancedSubtensor
+        | ScalarFromTensor
+        | TensorFromScalar,
+    ):
         return _is_provably_positive(var.owner.inputs[0], strict)
     if isinstance(op, ExtractDiag):
         # Imported here to avoid a circular import: the linalg modules import
@@ -343,15 +356,28 @@ def _is_provably_positive(var, strict: bool = True) -> bool:
             and var.type.dtype.startswith(("float", "uint"))
         ):
             return True
+        if (
+            not strict
+            and isinstance(scalar_op, ps.Reciprocal | ps.TrueDiv)
+            and var.dtype.startswith("float")
+        ):
+            match scalar_op, var.owner.inputs:
+                case (ps.Reciprocal(), [denominator]) | (
+                    ps.TrueDiv(),
+                    [TensorConstant(unique_value=1), denominator],
+                ):
+                    return _is_provably_non_negative(denominator)
         if isinstance(scalar_op, ScalarMinimum):
             return all(_is_provably_positive(i, strict) for i in var.owner.inputs)
         if isinstance(scalar_op, ScalarMaximum):
-            return any(_is_provably_positive(i, strict) for i in var.owner.inputs)
+            if strict or var.dtype in discrete_dtypes:
+                return any(_is_provably_positive(i, strict) for i in var.owner.inputs)
+            return all(_is_provably_non_negative(i) for i in var.owner.inputs)
     return False
 
 
 def _is_provably_non_negative(var) -> bool:
-    """``True`` when ``var`` can be statically shown to be non-negative (:math:`\\geq 0`).
+    """Prove non-negativity and rule out ``-0.0``.
 
     Thin wrapper over :func:`_is_provably_positive` with ``strict=False``.
     """
