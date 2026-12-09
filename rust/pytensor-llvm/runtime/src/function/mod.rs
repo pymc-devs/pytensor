@@ -442,7 +442,7 @@ impl Function {
             // (we wait for the pool, and nobody else uses the context and arguments
             // meanwhile)
             let call = CallerWaits((&mut *ctx, run));
-            runtime().pool().install(move || {
+            runtime().install(move || {
                 let (ctx, run) = call.into_inner();
                 run(ctx)
             })

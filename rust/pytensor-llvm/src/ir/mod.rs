@@ -129,5 +129,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(testing::call_kernel, m)?)?;
     m.add_class::<PyTarget>()?;
     m.add_function(wrap_pyfunction!(module::compile_many, m)?)?;
+    m.add_function(wrap_pyfunction!(module::export_object, m)?)?;
     Ok(())
 }

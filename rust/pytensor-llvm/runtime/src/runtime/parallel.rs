@@ -12,7 +12,6 @@
 use crate::runtime::error::SITE_INTERNAL;
 use crate::runtime::{PtCtx, runtime};
 use rand_core::Rng;
-use rayon::prelude::*;
 use std::cell::RefCell;
 
 /// What a caller hands to the pool (`ThreadPool::install`) and waits for: a context,
@@ -97,6 +96,22 @@ pub unsafe extern "C" fn rt_parallel_for(
     body: BodyFn,
     captures: *const u8,
 ) -> i32 {
+    /// `chunk(k)` for the chunks `0..chunks`, on the pool's threads. Without the
+    /// `parallel` feature the pool has one thread, so this isn't called; the chunks
+    /// would run in order.
+    fn on_pool(
+        chunks: i64,
+        chunk: impl Fn(i64) -> Option<PtCtx> + Send + Sync,
+    ) -> Vec<Option<PtCtx>> {
+        #[cfg(feature = "parallel")]
+        return runtime().install(|| {
+            use rayon::prelude::*;
+            (0..chunks).into_par_iter().map(chunk).collect()
+        });
+        #[cfg(not(feature = "parallel"))]
+        return (0..chunks).map(chunk).collect();
+    }
+
     let grain = grain.max(1);
     let n = n.max(0);
     if n <= grain {
@@ -111,13 +126,8 @@ pub unsafe extern "C" fn rt_parallel_for(
     let captures = captures as usize;
     // SAFETY (both): `body` and `captures` as promised by our caller.
     let failed: Vec<Option<PtCtx>> = if parallel {
-        runtime().pool().install(|| {
-            (0..chunks)
-                .into_par_iter()
-                .map(|k| unsafe {
-                    run_chunk(body, captures, n, grain, k, mix(base, k as u64), true)
-                })
-                .collect()
+        on_pool(chunks, |k| unsafe {
+            run_chunk(body, captures, n, grain, k, mix(base, k as u64), true)
         })
     } else {
         (0..chunks)

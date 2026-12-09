@@ -110,6 +110,13 @@ pub struct PtFunctionApi {
 // arrays it gets is validated first. What can't be validated, and so is the caller's
 // to get right, is that the memory the arrays describe is there (see `run`).
 
+/// The function table of the C API (`PtFunctionApi`), for programs linked with the
+/// runtime crate; Python hands it out as `c_api_table()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ptl_function_api() -> *const PtFunctionApi {
+    &API
+}
+
 /// Calls a program's `release` function when it is dropped: the keepalive of a
 /// function made by `ptl_function_new`.
 struct Release(Option<extern "C" fn()>);

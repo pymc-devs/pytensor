@@ -281,6 +281,19 @@ def compile_many(
     package; a compiled module per unit, in order. `keep_objects`: keep the object
     file generated for each module (`CompiledModule.take_object`)."""
 
+def export_object(
+    modules: Sequence[Module],
+    exports: Sequence[tuple[str, str]],
+    opt_level: int = 3,
+) -> bytes:
+    """Link `modules`, all generated for one target, into one object file for it: an
+    exported package, which a program linked with the runtime crate calls without
+    Python or the JIT. The modules are linked into one LLVM module, so code is
+    inlined across them; everything but `exports` becomes internal, then the module
+    is optimized at `opt_level` and compiled once. `exports`: (symbol, name) of what
+    stays visible, by the symbol it has in its module (`Module.symbol`), under `name`,
+    e.g. a package's entry function. Afterwards the modules can't change."""
+
 def call_kernel(
     address: int, inputs: Sequence[np.ndarray], outputs: Sequence[Any], config: int = 0
 ) -> list[np.ndarray]: ...
@@ -327,6 +340,10 @@ class Builder:
         """Stack memory for `count` values of `ty`, in the entry block (64-byte aligned)."""
     def and_(self, a: Operand, b: Operand) -> Value: ...
     def ashr(self, a: Operand, b: Operand) -> Value: ...
+    def function_ptr(self, f: Function) -> Value:
+        """The address of the function `f` of this module (one it defines or
+        declares), as a ptr value: for code that hands a function on, such as a
+        package's entry giving the runtime its kernel and its release function."""
     def call(self, f: Function, args: Sequence[Operand]) -> Value | None:
         """Call a function of this module."""
     def call_ptr(

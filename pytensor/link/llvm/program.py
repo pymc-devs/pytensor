@@ -60,6 +60,8 @@ if TYPE_CHECKING:
     from pytensor_llvm.runtime import Function
 
     from pytensor.graph.basic import Apply
+    from pytensor.link.llvm.cache import CachedModule
+    from pytensor.link.llvm.codegen.node import NodeFunction
     from pytensor.tensor.type import TensorType
 
 
@@ -393,22 +395,10 @@ class Program:
         self.address = unit.address
         self.uses_pool = uses_pool
 
-        def shape(k):
-            return [None if n is None else int(n) for n in types[k].shape]
-
-        runtime = _runtime()
-        self.function_signature = runtime.save_function_signature(
-            [
-                (np.dtype(types[k].dtype), shape(k), c)
-                for k, c in zip(in_ids, contiguous, strict=True)
-            ],
-            [
-                (np.dtype(types[k].dtype), shape(k), m is Passing.CALLER_BUFFER)
-                for k, m in zip(out_ids, modes, strict=True)
-            ],
-            uses_pool,
+        self.function_signature = function_signature(
+            types, planned, contiguous, modes, uses_pool
         )
-        self.function = runtime.Function.from_function_signature(
+        self.function = _runtime().Function.from_function_signature(
             self.address,
             self.function_signature,
             # The package's code, and what the link tables point into.
@@ -820,16 +810,41 @@ def compile_program(fgraph, options: Options | None = None):
     return prog, call, stats
 
 
-def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
+@dataclass(eq=False)
+class Generated:
+    """The modules of a planned program, generated but not compiled (`generate`): the
+    program's module and the modules of its steps compiled on their own. `_build`
+    links them into this process; an export links them into an object file
+    (export.py)."""
+
+    #: the program's module, whose kernel runs the program
+    unit: KernelModule
+    #: the function of `unit` its kernel wraps
+    node_function: NodeFunction
+    #: how each output of the program's function is passed (`_output_modes`)
+    modes: list[Passing]
+    #: the distinct modules of the steps compiled on their own, generated or loaded
+    #: from the disk cache
+    own_modules: list[KernelModule | CachedModule]
+    #: generated modules the disk cache stores once linked, or compares with what it
+    #: stored (`cache_verify`), by their key's hash
+    to_store: dict[KernelModule, str]
+    to_verify: dict[KernelModule, str]
+
+    @property
+    def uses_pool(self) -> bool:
+        """May the program's function run work on the runtime's thread pool?"""
+        return any(m.uses_pool for m in (*self.own_modules, self.unit))
+
+
+def generate(planner: Planner, planned: PlannedGraph) -> Generated:
     """Generate the modules of the steps compiled on their own and the program's
-    function around the planned graph `planned`, compile them together, and wrap them
-    in a `Program`.
-    `contiguous`: per input of the function, is it guaranteed C-contiguous?
+    function around the planned graph `planned`, without compiling them.
 
     A step's module with a key is loaded from the disk cache if it is there, else
-    generated, named from its key's hash and stored once linked (cache.py). With
-    `cache_verify`, modules found in the cache are generated anyway, and their IR
-    compared with the stored one."""
+    generated and named from its key's hash, to be stored once linked (cache.py). With
+    `cache_verify`, modules found in the cache are generated anyway, to compare their
+    IR with the stored one."""
     opts, stats = planner.opts, planner.stats
     types = planner.values.types
     steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
@@ -842,7 +857,6 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
     # with that key.
     modules: dict = {}
     by_key: dict = {}
-    # generated modules with a key, by the hash they are stored or verified under
     to_store: dict[KernelModule, str] = {}
     to_verify: dict[KernelModule, str] = {}
     for step in steps:
@@ -902,18 +916,57 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
         profile=True,
     )
     build_kernel_wrapper(unit, node_function)
-    t1 = time.perf_counter()
-
-    # compile and link everything at once
     unit.module.label = f"ptl:program[{len(steps)}]"
+    stats.n_modules = len(distinct)
+    stats.n_shared = len(modules) - len(distinct)
+    stats.ir_gen_s += time.perf_counter() - t0 - stats.numba_s
+    return Generated(unit, node_function, modes, distinct, to_store, to_verify)
+
+
+def function_signature(
+    types, planned: PlannedGraph, contiguous, modes, uses_pool: bool
+) -> bytes:
+    """The program's `FunctionSignature`, saved: the dtype and static shape of each
+    input and output of its function, which inputs are C-contiguous (`contiguous`),
+    which outputs go into memory the caller provides (`modes`), and whether it uses the
+    thread pool. Its function is made from it, in Python (`Program`) and in an
+    exported package (export.py)."""
+
+    def shape(k):
+        return [None if n is None else int(n) for n in types[k].shape]
+
+    saved: bytes = _runtime().save_function_signature(
+        [
+            (np.dtype(types[k].dtype), shape(k), c)
+            for k, c in zip(planned.in_ids, contiguous, strict=True)
+        ],
+        [
+            (np.dtype(types[k].dtype), shape(k), m is Passing.CALLER_BUFFER)
+            for k, m in zip(planned.out_ids, modes, strict=True)
+        ],
+        uses_pool,
+    )
+    return saved
+
+
+def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
+    """Generate the modules of the planned graph `planned` (`generate`), compile and
+    link them into this process, and wrap them in a `Program`. Modules generated with a
+    key are stored in the disk cache.
+    `contiguous`: per input of the function, is it guaranteed C-contiguous?"""
+    opts, stats = planner.opts, planner.stats
+    generated = generate(planner, planned)
+    unit, distinct = generated.unit, generated.own_modules
+    to_store, to_verify = generated.to_store, generated.to_verify
+    t1 = time.perf_counter()
     link([*distinct, unit], opts.opt_level, keep_objects=bool(to_store))
     for m, hashed in to_store.items():
         cache.store(hashed, m)
     if to_store:
         # The objects of modules that aren't stored would stay in memory.
-        for m in (*distinct, unit):
-            if m.compiled is not None:
-                m.compiled.take_object()
+        for linked in (*distinct, unit):
+            if linked.compiled is not None:
+                linked.compiled.take_object()
     for m, hashed in to_verify.items():
         assert m.compiled is not None
         if m.compiled.ir != cache.stored_ir(hashed):
@@ -922,25 +975,22 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
                 f"stored under it ({cache.entry_path(hashed)}): the key misses "
                 "something the code depends on"
             )
-    for m in distinct:
-        assert m.compiled is not None
-        stats.modules.append(GeneratedModule(m.description, m.compiled))
-    stats.n_modules = len(distinct)
-    stats.n_shared = len(modules) - len(distinct)
+    for own in distinct:
+        assert own.compiled is not None
+        stats.modules.append(GeneratedModule(own.description, own.compiled))
     assert unit.compiled is not None
     stats.modules.append(GeneratedModule("program", unit.compiled))
-    stats.ir_gen_s += t1 - t0 - stats.numba_s
     stats.llvm_wall_s = time.perf_counter() - t1
     stats.llvm_cpu_s = sum(m.compiled.compile_s for m in stats.modules)
     return Program(
-        types,
+        planner.values.types,
         unit,
-        node_function,
+        generated.node_function,
         planned,
         lambda k: planner.layout(k, planned.layouts),
         contiguous,
-        modes,
-        any(m.uses_pool for m in (*modules.values(), unit)),
+        generated.modes,
+        generated.uses_pool,
         opts.check_memory,
     )
 

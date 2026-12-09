@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["runtime"]
+members = ["runtime", "run-package"]
 
 [dependencies]
 pytensor-llvm-runtime = { path = "runtime" }

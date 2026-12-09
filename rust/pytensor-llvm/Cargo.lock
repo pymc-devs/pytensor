@@ -939,6 +939,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pytensor-llvm-run-package"
+version = "0.1.0"
+dependencies = [
+ "pytensor-llvm-runtime",
+]
+
+[[package]]
 name = "pytensor-llvm-runtime"
 version = "0.1.0"
 dependencies = [

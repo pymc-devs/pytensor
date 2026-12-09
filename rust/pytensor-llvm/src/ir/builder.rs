@@ -1788,6 +1788,11 @@ impl Cx<'_> {
         Ok(v)
     }
 
+    fn function_ptr(&self, f: &Function) -> PyResult<Value> {
+        self.open()?;
+        Ok(self.konst(f.raw.get(self.m, "function")?, Ty::Ptr))
+    }
+
     fn call(&self, f: &Function, args: Vec<Operand>) -> PyResult<Option<Value>> {
         self.open()?;
         let (fraw, fnty) = (
@@ -2757,6 +2762,13 @@ impl Builder {
     }
 
     // ------------------------------------------------------------ calls
+
+    /// The address of the function `f` of this module (one it defines or declares), as
+    /// a ptr value: for code that hands a function on, such as a package's entry giving
+    /// the runtime its kernel and its release function.
+    fn function_ptr(&self, py: Python<'_>, f: PyRef<'_, Function>) -> PyResult<Value> {
+        self.with(py, |cx| cx.function_ptr(&f))
+    }
 
     /// Call a function of this module.
     fn call(

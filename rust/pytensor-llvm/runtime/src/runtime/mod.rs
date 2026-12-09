@@ -54,11 +54,27 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// generated code links against: one list, so the two can't drift. Append only: numba
 /// fall-backs read `alloc` at a fixed offset.
 macro_rules! runtime_functions {
-    ($($(#[$doc:meta])* $name:ident: fn($($arg:ty),*) $(-> $ret:ty)? = $f:path;)*) => {
+    ($($(#[$doc:meta])* $name:ident: fn($($arg:ident: $ty:ty),*) $(-> $ret:ty)? = $f:path;)*) => {
         #[repr(C)]
         pub struct PtRuntime {
             pub version: u32,
-            $($(#[$doc])* pub $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            $($(#[$doc])* pub $name: unsafe extern "C" fn($($ty),*) $(-> $ret)?,)*
+        }
+
+        /// The functions under their symbols (`ptl_rt_<name>`), for code linked with the
+        /// runtime instead of the JIT: an exported package.
+        pub mod symbols {
+            #[allow(unused_imports)]
+            use super::*;
+            $(
+                /// # Safety
+                /// The contract of the runtime function it forwards to.
+                #[unsafe(export_name = concat!("ptl_rt_", stringify!($name)))]
+                pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+                    // SAFETY: the caller's, as the function's contract says.
+                    unsafe { $f($($arg),*) }
+                }
+            )*
         }
 
         const FUNCTIONS: PtRuntime = PtRuntime { version: ABI_VERSION, $($name: $f,)* };
@@ -81,58 +97,58 @@ macro_rules! runtime_functions {
 runtime_functions! {
     /// A new buffer of `bytes` (aligned to `align`); `*owner` gets its one reference.
     /// NULL with the error set if it can't be allocated.
-    alloc: fn(*mut PtCtx, usize, usize, *mut *mut PtBuffer) -> *mut u8 = rt_alloc;
-    buffer_incref: fn(*mut PtCtx, *mut PtBuffer) = rt_incref;
-    buffer_decref: fn(*mut PtCtx, *mut PtBuffer) = rt_decref;
+    alloc: fn(ctx: *mut PtCtx, bytes: usize, align: usize, owner: *mut *mut PtBuffer) -> *mut u8 = rt_alloc;
+    buffer_incref: fn(ctx: *mut PtCtx, buffer: *mut PtBuffer) = rt_incref;
+    buffer_decref: fn(ctx: *mut PtCtx, buffer: *mut PtBuffer) = rt_decref;
     /// Scratch memory (64-byte aligned) until the task ends, or until a
     /// `scratch_release` of an earlier mark.
-    scratch: fn(*mut PtCtx, usize) -> *mut u8 = rt_scratch;
+    scratch: fn(ctx: *mut PtCtx, bytes: usize) -> *mut u8 = rt_scratch;
     /// Fail at the site (`crate::runtime::error`), with `len` bytes of detail (may
     /// be null if `len` is 0).
-    fail: fn(*mut PtCtx, *const PtErrorSite, *const c_char, usize) = rt_fail;
+    fail: fn(ctx: *mut PtCtx, site: *const PtErrorSite, detail: *const c_char, len: usize) = rt_fail;
     /// The current scratch position; `scratch_release` frees what was taken since.
-    scratch_mark: fn(*mut PtCtx) -> i64 = rt_scratch_mark;
-    scratch_release: fn(*mut PtCtx, i64) = rt_scratch_release;
+    scratch_mark: fn(ctx: *mut PtCtx) -> i64 = rt_scratch_mark;
+    scratch_release: fn(ctx: *mut PtCtx, mark: i64) = rt_scratch_release;
     /// Random numbers from the context's random state (`crate::runtime::random`).
-    rng_u64: fn(*mut PtCtx) -> u64 = crate::runtime::random::rng_u64;
-    rng_uniform: fn(*mut PtCtx) -> f64 = crate::runtime::random::rng_uniform;
-    rng_normal: fn(*mut PtCtx) -> f64 = crate::runtime::random::rng_normal;
-    rng_fill_uniform: fn(*mut PtCtx, *mut f64, i64) = crate::runtime::random::rng_fill_uniform;
-    rng_fill_normal: fn(*mut PtCtx, *mut f64, i64) = crate::runtime::random::rng_fill_normal;
-    rng_gamma: fn(*mut PtCtx, f64) -> f64 = crate::runtime::random::rng_gamma;
-    rng_beta: fn(*mut PtCtx, f64, f64) -> f64 = crate::runtime::random::rng_beta;
-    rng_poisson: fn(*mut PtCtx, f64) -> i64 = crate::runtime::random::rng_poisson;
-    rng_binomial: fn(*mut PtCtx, i64, f64) -> i64 = crate::runtime::random::rng_binomial;
+    rng_u64: fn(ctx: *mut PtCtx) -> u64 = crate::runtime::random::rng_u64;
+    rng_uniform: fn(ctx: *mut PtCtx) -> f64 = crate::runtime::random::rng_uniform;
+    rng_normal: fn(ctx: *mut PtCtx) -> f64 = crate::runtime::random::rng_normal;
+    rng_fill_uniform: fn(ctx: *mut PtCtx, out: *mut f64, n: i64) = crate::runtime::random::rng_fill_uniform;
+    rng_fill_normal: fn(ctx: *mut PtCtx, out: *mut f64, n: i64) = crate::runtime::random::rng_fill_normal;
+    rng_gamma: fn(ctx: *mut PtCtx, shape: f64) -> f64 = crate::runtime::random::rng_gamma;
+    rng_beta: fn(ctx: *mut PtCtx, a: f64, b: f64) -> f64 = crate::runtime::random::rng_beta;
+    rng_poisson: fn(ctx: *mut PtCtx, lam: f64) -> i64 = crate::runtime::random::rng_poisson;
+    rng_binomial: fn(ctx: *mut PtCtx, n: i64, p: f64) -> i64 = crate::runtime::random::rng_binomial;
     /// `parallel_for(ctx, n, grain, body, captures)`: chunks of `0..n` on the runtime's
     /// thread pool (`crate::runtime::parallel`).
-    parallel_for: fn(*mut PtCtx, i64, i64, crate::runtime::parallel::BodyFn, *const u8) -> i32 = crate::runtime::parallel::rt_parallel_for;
+    parallel_for: fn(ctx: *mut PtCtx, n: i64, grain: i64, body: crate::runtime::parallel::BodyFn, captures: *const u8) -> i32 = crate::runtime::parallel::rt_parallel_for;
     /// Give up the scratch memory `p` (a result of `scratch`). Anything else, null and
     /// memory already released are ignored. The memory is reused once everything
     /// taken after it is freed too (or released).
-    scratch_free: fn(*mut PtCtx, *mut u8) = rt_scratch_free;
+    scratch_free: fn(ctx: *mut PtCtx, p: *mut u8) = rt_scratch_free;
     /// The error passes up through a level of the program, which failed at `step`.
-    error_frame: fn(*mut PtCtx, i64) = rt_error_frame;
+    error_frame: fn(ctx: *mut PtCtx, step: i64) = rt_error_frame;
     /// Nanoseconds on a monotonic clock (profiling).
     clock_ns: fn() -> u64 = rt_clock_ns;
     /// Add to a counter, atomically (profiling: calls may run concurrently).
-    counter_add: fn(*mut u64, u64) = rt_counter_add;
+    counter_add: fn(counter: *mut u64, n: u64) = rt_counter_add;
     /// 32 random bits (with `rng_u64` and `rng_uniform`, numpy's `bitgen_t`
     /// interface: numba kernels draw through it).
-    rng_u32: fn(*mut PtCtx) -> u32 = crate::runtime::random::rng_u32;
+    rng_u32: fn(ctx: *mut PtCtx) -> u32 = crate::runtime::random::rng_u32;
     /// The memory of an output of `bytes` (aligned to `align`, at most 64), of the
     /// kind the output's `*flags` ask for (`crate::abi`): scratch memory for
     /// `PT_WANT_SCRATCH`, else a new buffer, whose reference goes to `*owner`. The
     /// flags then say which (`PT_SCRATCH` or `PT_OWNED`). NULL with the error set if
     /// it can't be allocated.
-    alloc_result: fn(*mut PtCtx, usize, usize, *mut i32, *mut *mut PtBuffer) -> *mut u8 = rt_alloc_result;
+    alloc_result: fn(ctx: *mut PtCtx, bytes: usize, align: usize, flags: *mut i32, owner: *mut *mut PtBuffer) -> *mut u8 = rt_alloc_result;
     /// Free what an output holds, by its `data`, `owner` and `flags` (`crate::abi`): the
     /// reference to `owner` for `PT_OWNED`, the scratch memory at `data` for
     /// `PT_SCRATCH`, nothing else.
-    release: fn(*mut PtCtx, *mut u8, *mut PtBuffer, i32) = rt_release;
+    release: fn(ctx: *mut PtCtx, data: *mut u8, owner: *mut PtBuffer, flags: i32) = rt_release;
     /// The error passes out of an iteration of a loop: the next frame takes it. With
     /// `drop_frames` nonzero, the frames recorded so far are dropped
     /// (`ErrorState::iteration`).
-    error_iteration: fn(*mut PtCtx, i64, i32) = rt_error_iteration;
+    error_iteration: fn(ctx: *mut PtCtx, iteration: i64, drop_frames: i32) = rt_error_iteration;
 }
 
 /// The process-wide runtime: the function table every context points to, and the
@@ -143,12 +159,14 @@ runtime_functions! {
 pub struct Runtime {
     pub functions: PtRuntime,
     /// the thread pool for parallel loops, and its size (0: not chosen yet)
+    #[cfg(feature = "parallel")]
     pool: OnceLock<rayon::ThreadPool>,
     n_threads: AtomicUsize,
 }
 
 static RUNTIME: Runtime = Runtime {
     functions: FUNCTIONS,
+    #[cfg(feature = "parallel")]
     pool: OnceLock::new(),
     n_threads: AtomicUsize::new(0),
 };
@@ -160,6 +178,7 @@ pub fn runtime() -> &'static Runtime {
 impl Runtime {
     /// The thread pool parallel loops run on. Its size is fixed when first used:
     /// `set_threads`, else `PYTENSOR_LLVM_THREADS`, else rayon's default (one per CPU).
+    #[cfg(feature = "parallel")]
     pub fn pool(&self) -> &rayon::ThreadPool {
         self.pool.get_or_init(|| {
             let want = self.n_threads.load(Ordering::Relaxed);
@@ -179,12 +198,46 @@ impl Runtime {
         })
     }
 
-    /// The number of threads parallel loops use.
+    /// The number of threads parallel loops use: one without the `parallel` feature.
     pub fn threads(&self) -> usize {
-        self.pool().current_num_threads()
+        #[cfg(feature = "parallel")]
+        return self.pool().current_num_threads();
+        #[cfg(not(feature = "parallel"))]
+        return 1;
+    }
+
+    /// Run `f` on one of the pool's threads and wait for it, so that the parallel work
+    /// it starts stays on the pool (see `Function::runs_on_pool`). Without the
+    /// `parallel` feature, on the calling thread.
+    pub fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        #[cfg(feature = "parallel")]
+        return self.pool().install(f);
+        #[cfg(not(feature = "parallel"))]
+        return f();
+    }
+
+    /// faer's parallelism on the pool's threads (`install`): `Par::Seq` without the
+    /// `parallel` feature.
+    pub fn faer_par(&self) -> faer::Par {
+        #[cfg(feature = "parallel")]
+        return faer::Par::rayon(self.threads());
+        #[cfg(not(feature = "parallel"))]
+        return faer::Par::Seq;
+    }
+
+    /// Choose the pool's size; only before it is first used. Without the `parallel`
+    /// feature, only one thread.
+    #[cfg(not(feature = "parallel"))]
+    pub fn set_threads(&self, n: usize) -> Result<(), String> {
+        if n <= 1 {
+            Ok(())
+        } else {
+            Err("the runtime was built without the thread pool (feature `parallel`)".into())
+        }
     }
 
     /// Choose the pool's size; only before it is first used.
+    #[cfg(feature = "parallel")]
     pub fn set_threads(&self, n: usize) -> Result<(), String> {
         if let Some(p) = self.pool.get() {
             return if p.current_num_threads() == n {

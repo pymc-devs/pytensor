@@ -149,6 +149,14 @@ jobs:
         working-directory: rust/pytensor-llvm
         run: cargo test --release -p pytensor-llvm-runtime
 
+      # Exported packages run on wasm32 with the runtime built without its thread pool.
+      - name: Runtime for wasm32
+        if: matrix.name == 'linux-x86_64'
+        working-directory: rust/pytensor-llvm
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --release -p pytensor-llvm-runtime --target wasm32-unknown-unknown --no-default-features
+
       - name: Build wheel
         working-directory: rust/pytensor-llvm
         env:

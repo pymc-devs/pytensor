@@ -584,8 +584,9 @@ fn label_of(st: &ModuleState) -> String {
 
 impl Module {
     /// Finish the module for compilation: verify, give exported functions and globals
-    /// their symbols (`ModuleState::symbol`).
-    fn prepare(&self, py: Python<'_>) -> PyResult<Prepared> {
+    /// their symbols (`ModuleState::symbol`). `for_jit`: it is to run in this process,
+    /// so its target must run here (an exported module's needn't).
+    fn prepare(&self, py: Python<'_>, for_jit: bool) -> PyResult<Prepared> {
         let st = self.m.lock(py)?;
         st.check_open()?;
         for (name, f, _) in st.functions.borrow().iter() {
@@ -621,7 +622,7 @@ impl Module {
             unsafe { c::LLVMSetValueName2(*f, s.as_ptr(), sym.len()) };
             symbols.push((name.clone(), sym));
         }
-        if !st.target.runs_here {
+        if for_jit && !st.target.runs_here {
             return err(format!(
                 "module {} is generated for {} ({}), which can't run in this process",
                 st.name, st.target.triple, st.target.cpu
@@ -767,7 +768,7 @@ pub fn compile_modules(
     let prepared: Vec<Prepared> = units
         .iter()
         .map(|u| match u {
-            Unit::Module(m) => m.prepare(py),
+            Unit::Module(m) => m.prepare(py, true),
             Unit::Object(o) => Ok(o.prepare(py)),
         })
         .collect::<PyResult<_>>()?;
@@ -913,6 +914,125 @@ pub fn compile_many(
         })
         .collect();
     compile_modules(py, &refs, opt_level, keep_objects)
+}
+
+/// Link `modules`, all generated for one target, into one object file for it: an
+/// exported package, which a program linked with the runtime crate calls without
+/// Python or the JIT. The modules are linked into one LLVM module, so code is inlined
+/// across them; everything but `exports` becomes internal, then the module is optimized
+/// at `opt_level` and compiled once. `exports`: (symbol, name) of what stays visible, by
+/// the symbol it has in its module (`Module.symbol`), under `name`, e.g. a package's
+/// entry function. Afterwards the modules can't change.
+#[pyfunction]
+#[pyo3(signature = (modules, exports, opt_level = 3))]
+pub fn export_object<'py>(
+    py: Python<'py>,
+    modules: Vec<PyRef<'py, Module>>,
+    exports: Vec<(String, String)>,
+    opt_level: u32,
+) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    use llvm_sys::bit_reader::LLVMParseBitcodeInContext2;
+    use llvm_sys::bit_writer::LLVMWriteBitcodeToMemoryBuffer;
+    use llvm_sys::linker::LLVMLinkModules2;
+
+    let Some(first) = modules.first() else {
+        return err("export_object needs a module");
+    };
+    let (target, first_name) = {
+        let st = first.m.lock(py)?;
+        (st.target.clone(), st.name.clone())
+    };
+    for m in &modules {
+        m.prepare(py, false)?;
+        let st = m.m.lock(py)?;
+        if *st.target != *target {
+            return err(format!(
+                "module {} is generated for another target than {first_name}",
+                st.name
+            ));
+        }
+    }
+    let renames: HashMap<&str, &str> = exports
+        .iter()
+        .map(|(sym, name)| (sym.as_str(), name.as_str()))
+        .collect();
+    /// The linked module and its context, disposed when it goes.
+    struct Linked(LLVMContextRef, LLVMModuleRef);
+    impl Drop for Linked {
+        fn drop(&mut self) {
+            // SAFETY: the module and context `export_object` made, used by nothing else.
+            unsafe {
+                if !self.1.is_null() {
+                    c::LLVMDisposeModule(self.1);
+                }
+                c::LLVMContextDispose(self.0);
+            }
+        }
+    }
+    // SAFETY: a new context, owned by `linked`.
+    let mut linked = Linked(unsafe { c::LLVMContextCreate() }, std::ptr::null_mut());
+    for m in &modules {
+        let st = m.m.lock(py)?;
+        // SAFETY: the module is finished; its bitcode is read into our context, and the
+        // buffer is freed. Linking consumes the module read.
+        unsafe {
+            let buf = LLVMWriteBitcodeToMemoryBuffer(st.module);
+            let mut read = std::ptr::null_mut();
+            let bad = LLVMParseBitcodeInContext2(linked.0, buf, &mut read);
+            c::LLVMDisposeMemoryBuffer(buf);
+            if bad != 0 {
+                return err(format!(
+                    "module {}: its bitcode can't be read back",
+                    st.name
+                ));
+            }
+            if linked.1.is_null() {
+                linked.1 = read;
+            } else if LLVMLinkModules2(linked.1, read) != 0 {
+                return err(format!(
+                    "module {} can't be linked with the others",
+                    st.name
+                ));
+            }
+        }
+    }
+    let mut missing: Vec<&str> = renames.keys().copied().collect();
+    // SAFETY: the functions and globals of our module, renamed or made internal.
+    unsafe {
+        let mut values = vec![];
+        let mut f = c::LLVMGetFirstFunction(linked.1);
+        while !f.is_null() {
+            values.push(f);
+            f = c::LLVMGetNextFunction(f);
+        }
+        let mut g = c::LLVMGetFirstGlobal(linked.1);
+        while !g.is_null() {
+            values.push(g);
+            g = c::LLVMGetNextGlobal(g);
+        }
+        for v in values {
+            if c::LLVMIsDeclaration(v) != 0 {
+                continue;
+            }
+            let mut len = 0;
+            let name = c::LLVMGetValueName2(v, &mut len);
+            let name = std::str::from_utf8(std::slice::from_raw_parts(name as *const u8, len))
+                .unwrap_or("");
+            if let Some(&new) = renames.get(name) {
+                missing.retain(|&m| m != name);
+                let n = cstring(new);
+                c::LLVMSetValueName2(v, n.as_ptr(), new.len());
+                c::LLVMSetLinkage(v, LLVMLinkage::LLVMExternalLinkage);
+            } else if c::LLVMGetLinkage(v) != LLVMLinkage::LLVMPrivateLinkage {
+                c::LLVMSetLinkage(v, LLVMLinkage::LLVMInternalLinkage);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return err(format!("no definition of {} to export", missing.join(", ")));
+    }
+    let object = codegen(linked.1, &target, opt_level).map_err(PyRuntimeError::new_err)?;
+    Ok(pyo3::types::PyBytes::new(py, &object))
 }
 
 /// A compiled module: addresses of its exported functions.

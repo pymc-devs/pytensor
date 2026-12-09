@@ -213,6 +213,10 @@ typedef struct {
     void (*set_parallel)(PtSession *s, int32_t on);
 } PtFunctionApi;
 
+/* The function table, for programs linked with the runtime crate (exported packages);
+ * Python hands it out as `c_api_table()`. */
+const PtFunctionApi *ptl_function_api(void);
+
 /*
  * For programs linked with the runtime crate instead of loaded from Python (an
  * exported package): make the function of a program from its kernel (a function with

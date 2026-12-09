@@ -58,7 +58,33 @@ use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const ABI_VERSION: u32 = 1;
+/// The ABI version as a literal, for `RUNTIME_SYMBOL`.
+macro_rules! abi_version {
+    () => {
+        1
+    };
+}
+
+pub const ABI_VERSION: u32 = abi_version!();
+
+/// The symbol only a runtime of this crate version and ABI defines, e.g.
+/// `ptl_runtime_v0.1.0_abi1`. A package's entry calls it, so a package linked with
+/// another runtime fails to link, naming the version it was exported for.
+pub const RUNTIME_SYMBOL: &str = concat!(
+    "ptl_runtime_v",
+    env!("CARGO_PKG_VERSION"),
+    "_abi",
+    abi_version!()
+);
+
+/// `RUNTIME_SYMBOL`: does nothing.
+#[unsafe(export_name = concat!(
+    "ptl_runtime_v",
+    env!("CARGO_PKG_VERSION"),
+    "_abi",
+    abi_version!()
+))]
+pub extern "C" fn ptl_runtime_version() {}
 
 /// `PtArray::flags` (in): the caller asks for scratch memory for an allocated output.
 pub const PT_WANT_SCRATCH: i32 = 1;
@@ -82,7 +108,11 @@ pub struct PtArray {
     pub flags: i32,
 }
 
+// The layout the C header and generated code assume: four pointers and three i32s.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<PtArray>() == 48);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<PtArray>() == 28);
 
 /// Byte size of an array of `shape`, with numpy's limits: no negative lengths, and the
 /// size must fit in `isize`. Every allocation sized from a shape goes through this, so

@@ -920,6 +920,17 @@ fails if their IR differs from the stored one: a key that misses something the c
 depends on. `PYTENSOR_LLVM_CACHE_DIR` moves the cache.
 `cache.clear()` removes every entry.
 
+**Export** (`export.py`). `export(f, "model", directory)` writes a compiled function as
+a package for a program without Python: `model.o` and `model.h`. The program's modules
+are generated again for the target (by default a baseline CPU of the host's
+architecture, without libmvec), linked into one LLVM module with one entry function,
+`ptl_package_model`, and compiled once. The entry sets the modules up and makes the
+function from the program's kernel and its saved `FunctionSignature`
+(`ptl_function_new`). The host links the object with the `pytensor-llvm-runtime` crate
+and calls the function through the C API (`ptl_function_api()`);
+`rust/pytensor-llvm/run-package` is such a host. Nodes run with numba can't be
+exported.
+
 `program.dump()` prints a program as tables: every value with its type, its memory
 (`input 0`, `constant`, `stack +64` or `scratch +0` in a frame, `output 0` for a value
 produced straight into an output, `view` for a value that is always a view of its

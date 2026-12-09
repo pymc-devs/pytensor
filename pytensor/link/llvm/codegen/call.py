@@ -202,6 +202,12 @@ class LinkTable:
         return self._keep
 
     @property
+    def has_setup(self) -> bool:
+        """Does the module get setup and release functions (`finish`)? It does if it
+        calls Rust kernels, whose configs they load and free."""
+        return bool(self._rust)
+
+    @property
     def written_by_python(self) -> bool:
         """Does Python write entries of the table once the module is linked, for the
         numba kernels it calls? Such a module can't be stored in the disk cache:

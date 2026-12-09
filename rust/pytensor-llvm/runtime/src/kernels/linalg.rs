@@ -167,9 +167,9 @@ fn run_faer<K: FaerKernel>(
     if !(parallel && ctx.parallel && rt.threads() > 1 && kernel.worth_parallel(&args)) {
         return kernel.run(ctx, args, Par::Seq);
     }
-    let par = Par::rayon(rt.threads());
+    let par = rt.faer_par();
     let call = CallerWaits((ctx, args));
-    rt.pool().install(move || {
+    rt.install(move || {
         let (ctx, args) = call.into_inner();
         kernel.run(ctx, args, par)
     })

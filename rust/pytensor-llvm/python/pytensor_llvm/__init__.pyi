@@ -4,6 +4,9 @@ from . import ir as ir
 from . import runtime as runtime
 
 ABI_VERSION: int
+#: The symbol only a runtime of this version and ABI defines: an exported package's
+#: entry calls it, so that linking it with another runtime fails.
+RUNTIME_SYMBOL: str
 #: the version of the extension and of the runtime crate it was built with
 __version__: str
 
