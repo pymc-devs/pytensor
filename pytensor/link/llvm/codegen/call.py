@@ -28,8 +28,8 @@ import numpy as np
 from pytensor.link.llvm.codegen.types import (
     dtype_code,
     ir,
-    memory_type,
     kernel_params,
+    memory_type,
     ptarray_field,
     runtime,
 )
@@ -103,10 +103,10 @@ class LinkTable:
     each a global of the module (`Builder.global_ptr`):
 
     * entries Python writes once the module is linked (`write`): the address and cfunc
-      of each numba kernel it calls, and arrays Python reads after a call (the profile
-      cells). They are exported, so that their addresses can be looked up;
-    * the config of each Rust kernel it calls, which the module's init function loads
-      from the kernel's saved bytes when it is set up, and its fini function frees
+      of each numba kernel it calls. They are exported, so that their addresses can be
+      looked up;
+    * the config of each Rust kernel it calls, which the module's setup function loads
+      from the kernel's saved bytes when it is set up, and its release function frees
       (`finish`).
 
     Array constants are constant globals instead (`array`), and calls into other
@@ -131,7 +131,9 @@ class LinkTable:
         self._written.append((name, value))
         return entry
 
-    def kernel(self, cg: Codegen, kernel: Kernel) -> tuple[ir.Value | ir.Function, ir.Value]:
+    def kernel(
+        self, cg: Codegen, kernel: Kernel
+    ) -> tuple[ir.Value | ir.Function, ir.Value]:
         """What calls `kernel`: its function (a Rust kernel's symbol) or its address
         (loaded from the table), and its config, loaded from the table."""
         b = cg.b
@@ -160,23 +162,18 @@ class LinkTable:
             self._arrays[key] = value
         return value
 
-    def written(self, cg: Codegen, array: np.ndarray) -> ir.Value:
-        """A pointer to the memory of `array`, which code writes and Python reads (kept
-        alive with the table), loaded from the table."""
-        self._keep.append(array)
-        return cg.b.load(ir.ptr, self._written_entry(cg, array.ctypes.data))
-
     def finish(self, unit: KernelModule) -> None:
-        """Before the module is compiled: its init and fini functions (`INIT`, `FINI`)
-        if it calls Rust kernels. Init loads each kernel's config into its entry, and
-        fails with the loader's message if one can't be loaded; fini frees them."""
+        """Before the module is compiled: its setup and release functions (`SETUP`,
+        `RELEASE`) if it calls Rust kernels. Setup loads each kernel's config into its
+        entry, and fails with the loader's message if one can't be loaded; release
+        frees them."""
         if not self._rust:
             return
         module = unit.module
         load_type = [ir.ptr, ir.i64, ir.ptr, ir.i64]
-        init = module.function(INIT, [ir.ptr, ir.i64], ir.i32, exported=True)
-        b = init.builder()
-        error, error_len = init.params
+        setup = module.function(SETUP, [ir.ptr, ir.i64], ir.i32, exported=True)
+        b = setup.builder()
+        error, error_len = setup.params
         for (load_symbol, saved), entry in self._rust.items():
             load = module.external(load_symbol, load_type, ir.ptr)
             data = b.const_bytes(saved)
@@ -186,8 +183,8 @@ class LinkTable:
             with b.if_(b.eq(config, b.null())):
                 b.ret(1)
         b.ret(0)
-        fini = module.function(FINI, [], ir.void, exported=True)
-        b = fini.builder()
+        release = module.function(RELEASE, [], ir.void, exported=True)
+        b = release.builder()
         free = module.external("ptl_kernel_free", [ir.ptr], ir.void)
         for entry in self._rust.values():
             b.call(free, [b.load(ir.ptr, entry)])
@@ -204,11 +201,18 @@ class LinkTable:
         """What the entries Python wrote point into."""
         return self._keep
 
+    @property
+    def written_by_python(self) -> bool:
+        """Does Python write entries of the table once the module is linked, for the
+        numba kernels it calls? Such a module can't be stored in the disk cache:
+        another process would have to write them again."""
+        return bool(self._written)
 
-#: The module's init and fini functions (`LinkTable.finish`), which the package runs
-#: when it is linked and before its code goes (`ir::module::INIT`, `FINI`).
-INIT = "init"
-FINI = "fini"
+
+#: The module's setup and release functions (`LinkTable.finish`), which the package
+#: runs when it is linked and before its code goes (`ir::module::SETUP`, `RELEASE`).
+SETUP = "setup"
+RELEASE = "release"
 
 
 class _Argument(NamedTuple):
@@ -418,8 +422,8 @@ def call_node_kernel(
 
 
 __all__ = [
-    "FINI",
-    "INIT",
+    "RELEASE",
+    "SETUP",
     "Kernel",
     "LinkTable",
     "call_kernel",

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import re
 import textwrap
 import time
@@ -27,10 +28,11 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from pytensor.graph.basic import Constant
-from pytensor.link.llvm.cache import module_key
+from pytensor.link.llvm import cache
 from pytensor.link.llvm.codegen.context import STACK_TEMPORARY_BYTES
 from pytensor.link.llvm.codegen.errors import ExceptionClasses
 from pytensor.link.llvm.codegen.graph import (
+    PROFILE,
     PROFILE_CALLS,
     PROFILE_ITEMS,
     PROFILE_ON,
@@ -104,6 +106,14 @@ class Options:
     #: must run here (`Target.runs_here`), e.g. `Target(cpu="x86-64-v3")` to generate
     #: the code a machine of that level would get.
     target: Target | None = None
+    #: load the modules of steps compiled on their own from the disk cache, and store
+    #: those generated (cache.py). None: as PYTENSOR_LLVM_CACHE says, on if it isn't
+    #: set; `PYTENSOR_LLVM_CACHE=0` turns it off.
+    cache: bool | None = None
+    #: generate the modules found in the disk cache too, and fail if their IR differs
+    #: from the stored one: a key that misses something the code depends on (for
+    #: testing). None: as PYTENSOR_LLVM_CACHE_VERIFY says, off if it isn't set.
+    cache_verify: bool | None = None
 
     @property
     def codegen(self) -> CodegenOptions:
@@ -128,6 +138,12 @@ class Options:
             self.check_memory = True
         if os.environ.get("PYTENSOR_LLVM_DEBUG_INFO", "0") not in ("", "0"):
             self.debug_info = True
+        if self.cache is None:
+            self.cache = os.environ.get("PYTENSOR_LLVM_CACHE", "1") not in ("", "0")
+        if self.cache_verify is None:
+            self.cache_verify = os.environ.get(
+                "PYTENSOR_LLVM_CACHE_VERIFY", "0"
+            ) not in ("", "0")
 
 
 _DEBUG_METADATA = re.compile(r"^!(\d+) = (?:distinct )?!(DI\w+)\((.*)\)$")
@@ -245,6 +261,8 @@ class Stats:
     #: the steps compiled on their own that call another step's module, which has
     #: their key (cache.py)
     n_shared: int = 0
+    #: the node modules loaded from the disk cache (cache.py) instead of generated
+    n_cached: int = 0
     n_rust_kernels: int = 0
     n_numba: int = 0
     n_units: int = 0
@@ -332,8 +350,12 @@ class Program:
     #: the size in bytes of the frames of the program's function, which hold its
     #: temporary values of a fixed size (planning/memory.py)
     frame_bytes: int
-    #: the profiling cells: on/off, calls, then nanoseconds per step (`PROFILE_*`)
+    #: the profiling cells, the program module's global `PROFILE`: on/off, calls,
+    #: then nanoseconds per step (`PROFILE_*`)
     profile_cells: np.ndarray
+    #: the program's `FunctionSignature`, saved: what its function is made from, in
+    #: Python and in an exported package
+    function_signature: bytes
     #: the address of the program's kernel (its config is unused: 0)
     address: int
     #: may it run work on the runtime's thread pool? Calls then run on the pool.
@@ -354,7 +376,6 @@ class Program:
         node_function,
         planned,
         layout_of,
-        profile,
         contiguous,
         modes,
         uses_pool,
@@ -364,16 +385,19 @@ class Program:
         self.planned = planned
         self.descriptions = [step.description for step in steps]
         self.frame_bytes = sum(planned.memory.frame_bytes.values())
-        self.profile_cells = profile
+        # Read through the address of the global: the function keeps its code alive.
+        n_cells = PROFILE_ITEMS + len(steps)
+        self.profile_cells = np.ctypeslib.as_array(
+            (ctypes.c_uint64 * n_cells).from_address(unit.compiled.address(PROFILE))
+        )
         self.address = unit.address
         self.uses_pool = uses_pool
 
         def shape(k):
             return [None if n is None else int(n) for n in types[k].shape]
 
-        self.function = _runtime().Function(
-            self.address,
-            0,
+        runtime = _runtime()
+        self.function_signature = runtime.save_function_signature(
             [
                 (np.dtype(types[k].dtype), shape(k), c)
                 for k, c in zip(in_ids, contiguous, strict=True)
@@ -382,13 +406,17 @@ class Program:
                 (np.dtype(types[k].dtype), shape(k), m is Passing.CALLER_BUFFER)
                 for k, m in zip(out_ids, modes, strict=True)
             ],
-            # (the package's code, and what the link tables point into)
+            uses_pool,
+        )
+        self.function = runtime.Function.from_function_signature(
+            self.address,
+            self.function_signature,
+            # The package's code, and what the link tables point into.
             [
                 unit.compiled,
-                unit.links.keepalive,
-                *(m.links.keepalive for m in unit.own_modules.values()),
+                unit.keepalive,
+                *(m.keepalive for m in unit.own_modules.values()),
             ],
-            uses_pool,
             # The table of exception classes is complete: everything is generated.
             unit.exceptions.classes,
         )
@@ -796,7 +824,12 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
     """Generate the modules of the steps compiled on their own and the program's
     function around the planned graph `planned`, compile them together, and wrap them
     in a `Program`.
-    `contiguous`: per input of the function, is it guaranteed C-contiguous?"""
+    `contiguous`: per input of the function, is it guaranteed C-contiguous?
+
+    A step's module with a key is loaded from the disk cache if it is there, else
+    generated, named from its key's hash and stored once linked (cache.py). With
+    `cache_verify`, modules found in the cache are generated anyway, and their IR
+    compared with the stored one."""
     opts, stats = planner.opts, planner.stats
     types = planner.values.types
     steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
@@ -809,21 +842,38 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
     # with that key.
     modules: dict = {}
     by_key: dict = {}
+    # generated modules with a key, by the hash they are stored or verified under
+    to_store: dict[KernelModule, str] = {}
+    to_verify: dict[KernelModule, str] = {}
     for step in steps:
         if not step.own_module:
             continue
-        key = module_key(step, opts.codegen, opts.opt_level)
+        key = cache.module_key(step, opts.codegen, opts.opt_level)
         module = None if key is None else by_key.get(key)
         if module is None:
-            module_stats = Stats()
-            module = build_own_module(
-                step,
-                Planner(opts, module_stats),
-                opts.codegen,
-                ExceptionClasses(),
-                module_stats,
+            hashed = None if key is None or not opts.cache else cache.key_hash(key)
+            loaded = (
+                None
+                if hashed is None
+                else cache.load(hashed, step.signature, opts.target)
             )
-            stats.add(module_stats)
+            if loaded is not None and not opts.cache_verify:
+                module = loaded
+                stats.add(loaded.stats)
+                stats.n_cached += 1
+            else:
+                module_stats = Stats()
+                module = build_own_module(
+                    step,
+                    Planner(opts, module_stats),
+                    opts.codegen,
+                    ExceptionClasses(),
+                    module_stats,
+                    hashed,
+                )
+                stats.add(module_stats)
+                if hashed is not None:
+                    (to_verify if loaded is not None else to_store)[module] = hashed
             exceptions.update(module.exceptions)
             if key is not None:
                 by_key[key] = module
@@ -831,7 +881,6 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
     distinct = list({id(m): m for m in modules.values()}.values())
     unit = KernelModule.new("program", planner, opts.codegen, exceptions, stats)
     unit.own_modules = modules
-    profile = np.zeros(PROFILE_ITEMS + len(steps), dtype=np.uint64)
     # Returned outputs are handed over in any layout.
     outputs = []
     for k, passing in zip(out_ids, modes, strict=True):
@@ -850,14 +899,29 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
         [types[k] for k in in_ids],
         [planner.layout(k, planned.layouts) for k in in_ids],
         outputs,
-        profile=profile,
+        profile=True,
     )
     build_kernel_wrapper(unit, node_function)
     t1 = time.perf_counter()
 
     # compile and link everything at once
     unit.module.label = f"ptl:program[{len(steps)}]"
-    link([*distinct, unit], opts.opt_level)
+    link([*distinct, unit], opts.opt_level, keep_objects=bool(to_store))
+    for m, hashed in to_store.items():
+        cache.store(hashed, m)
+    if to_store:
+        # The objects of modules that aren't stored would stay in memory.
+        for m in (*distinct, unit):
+            if m.compiled is not None:
+                m.compiled.take_object()
+    for m, hashed in to_verify.items():
+        assert m.compiled is not None
+        if m.compiled.ir != cache.stored_ir(hashed):
+            raise AssertionError(
+                f"{m.description}: the IR generated for its key differs from the one "
+                f"stored under it ({cache.entry_path(hashed)}): the key misses "
+                "something the code depends on"
+            )
     for m in distinct:
         assert m.compiled is not None
         stats.modules.append(GeneratedModule(m.description, m.compiled))
@@ -874,7 +938,6 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
         node_function,
         planned,
         lambda k: planner.layout(k, planned.layouts),
-        profile,
         contiguous,
         modes,
         any(m.uses_pool for m in (*modules.values(), unit)),

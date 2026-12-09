@@ -95,6 +95,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MatrixPinv>()?;
     m.add_class::<Function>()?;
     m.add_function(wrap_pyfunction!(c_api_table, m)?)?;
+    m.add_function(wrap_pyfunction!(function::save_function_signature, m)?)?;
     m.add_function(wrap_pyfunction!(numba_entry, m)?)?;
     Ok(())
 }

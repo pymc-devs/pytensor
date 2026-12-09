@@ -4,6 +4,8 @@ from . import ir as ir
 from . import runtime as runtime
 
 ABI_VERSION: int
+#: the version of the extension and of the runtime crate it was built with
+__version__: str
 
 def llvm_version() -> str: ...
 def c_header() -> str:

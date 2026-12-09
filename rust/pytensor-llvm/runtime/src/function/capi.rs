@@ -12,8 +12,11 @@ use super::{Destination, Function as Compiled, Session};
 use crate::abi::{ABI_VERSION, OwnedBuf, PtArray, PtBuffer};
 use crate::array::{OutSlot, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
-use crate::runtime::error::{PtErrorFrame, PtErrorSite, PtStr, SITE_ARGUMENT, SITE_INTERNAL};
+use crate::runtime::error::{
+    PtErrorFrame, PtErrorSite, PtStr, SITE_ARGUMENT, SITE_INTERNAL, write_message,
+};
 use std::any::Any;
+use std::ffi::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -106,6 +109,58 @@ pub struct PtFunctionApi {
 // Within that contract the functions are sound: everything `call` reads through the
 // arrays it gets is validated first. What can't be validated, and so is the caller's
 // to get right, is that the memory the arrays describe is there (see `run`).
+
+/// Calls a program's `release` function when it is dropped: the keepalive of a
+/// function made by `ptl_function_new`.
+struct Release(Option<extern "C" fn()>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let Some(release) = self.0 {
+            release();
+        }
+    }
+}
+
+/// Make a function of a program linked with the runtime (an exported package): its
+/// kernel `kernel`, whose config is unused, and its `FunctionSignature`, saved
+/// (`FunctionSignature::save`) in the `len` bytes at `signature`. Returns a new
+/// reference, or NULL with a message in `error` (`error_len` bytes, with the NUL).
+///
+/// `release`, if not NULL, is called once nothing uses the program's code any more:
+/// when the last reference to the function goes, or right away if the function can't
+/// be made. It undoes the program's setup.
+///
+/// # Safety
+/// `kernel` is a function with the kernel ABI computing what the signature says, valid
+/// until `release` is called, from any thread. `signature` points to `len` readable
+/// bytes; `error` to `error_len` writable ones, or is NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ptl_function_new(
+    kernel: usize,
+    signature: *const u8,
+    len: usize,
+    release: Option<extern "C" fn()>,
+    error: *mut c_char,
+    error_len: usize,
+) -> *const Function {
+    let release = Release(release);
+    let made = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the function's contract.
+        let bytes = unsafe { std::slice::from_raw_parts(signature, len) };
+        let signature = super::FunctionSignature::load(bytes)?;
+        // SAFETY: the function's contract; the config is unused.
+        unsafe { Compiled::new(kernel, 0, signature) }
+    }));
+    let message = match made {
+        Ok(Ok(prog)) => return Function::new(Arc::new(prog), Box::new(release)).into_handle(),
+        Ok(Err(message)) => message,
+        Err(_) => "ptl_function_new panicked".to_string(),
+    };
+    // SAFETY: the function's contract.
+    unsafe { write_message(&message, error, error_len) };
+    std::ptr::null()
+}
 
 unsafe extern "C" fn function_incref(f: *const Function) {
     // SAFETY: `f` is live (contract).

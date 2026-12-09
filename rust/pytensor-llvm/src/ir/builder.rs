@@ -1079,6 +1079,34 @@ impl Cx<'_> {
         Ok(self.konst(g, Ty::Ptr))
     }
 
+    fn global_zeros(&self, name: &str, size: u64, align: u32, exported: bool) -> PyResult<Value> {
+        self.open()?;
+        let n = cstring(name);
+        // SAFETY: looking up and adding a global in this module.
+        let g = unsafe {
+            if !c::LLVMGetNamedGlobal(self.m.module, n.as_ptr()).is_null() {
+                return err(format!("global {name} already exists"));
+            }
+            let t = c::LLVMArrayType2(self.lt(&Ty::Int(8)), size);
+            let g = c::LLVMAddGlobal(self.m.module, t, n.as_ptr());
+            c::LLVMSetInitializer(g, c::LLVMConstNull(t));
+            c::LLVMSetAlignment(g, align.max(1));
+            c::LLVMSetLinkage(
+                g,
+                if exported {
+                    llvm_sys::LLVMLinkage::LLVMExternalLinkage
+                } else {
+                    llvm_sys::LLVMLinkage::LLVMInternalLinkage
+                },
+            );
+            g
+        };
+        if exported {
+            self.m.add_exported_global(name, g);
+        }
+        Ok(self.konst(g, Ty::Ptr))
+    }
+
     fn const_array(&self, ty: PyType, values: Vec<f64>) -> PyResult<Value> {
         self.open()?;
         let t = self.lt(&ty.0);
@@ -2383,6 +2411,25 @@ impl Builder {
     #[pyo3(signature = (name, exported = false))]
     fn global_ptr(&self, py: Python<'_>, name: &str, exported: bool) -> PyResult<Value> {
         self.with(py, |cx| cx.global_ptr(name, exported))
+    }
+
+    /// Pointer to a new global `name` of the module: `size` writable bytes, zero at
+    /// first, aligned to `align` bytes. An `exported` one keeps a symbol, so that its
+    /// address can be looked up once the module is compiled
+    /// (`CompiledModule.address(name)`) and read from outside, as the program's
+    /// profile counters are:
+    ///
+    ///     cells = b.global_zeros("profile", 8 * n, 8, exported=True)
+    #[pyo3(signature = (name, size, align = 8, exported = false))]
+    fn global_zeros(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        size: u64,
+        align: u32,
+        exported: bool,
+    ) -> PyResult<Value> {
+        self.with(py, |cx| cx.global_zeros(name, size, align, exported))
     }
 
     /// Give float instructions built from now on only `contract` (`on`), or the

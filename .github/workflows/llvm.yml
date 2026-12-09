@@ -227,3 +227,16 @@ jobs:
 
       - name: Run tests
         run: python -m pytest tests/link/llvm -r A --durations=20
+
+      # The disk cache's keys: the suite twice with one cache, generating the modules it
+      # finds there too and failing if their IR differs from the stored one
+      # (`Options.cache_verify`). The second run checks the key of every module the
+      # first stored.
+      - name: Verify the cache keys
+        if: matrix.name == 'linux-x86_64' && matrix.python-version == '3.12'
+        env:
+          PYTENSOR_LLVM_CACHE_DIR: ${{ runner.temp }}/llvm-cache
+          PYTENSOR_LLVM_CACHE_VERIFY: "1"
+        run: |
+          python -m pytest tests/link/llvm -q
+          python -m pytest tests/link/llvm -q

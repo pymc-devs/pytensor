@@ -1,7 +1,9 @@
 import os
 import re
+import shutil
 import sys
 import sysconfig
+import tempfile
 
 import pytest
 
@@ -18,9 +20,16 @@ def pytest_sessionstart(session):
         ]
     )
     os.environ["NUMBA_BOUNDSCHECK"] = "1"
+    # The LLVM backend's disk cache: one of the session's own, so that tests neither
+    # read entries of other runs nor leave theirs behind.
+    if "PYTENSOR_LLVM_CACHE_DIR" not in os.environ:
+        session.llvm_cache_dir = tempfile.mkdtemp(prefix="pytensor-llvm-cache-")
+        os.environ["PYTENSOR_LLVM_CACHE_DIR"] = session.llvm_cache_dir
 
 
 def pytest_sessionfinish(session, exitstatus):
+    if hasattr(session, "llvm_cache_dir"):
+        shutil.rmtree(session.llvm_cache_dir, ignore_errors=True)
     # On a free-threaded build, importing any single-phase-init C extension
     # re-enables the GIL. The default (numba) backend must not, so if the GIL is
     # back on, some test pulled in PyTensor's own C extensions. Checked after the

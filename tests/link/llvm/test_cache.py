@@ -1,5 +1,8 @@
 import gc
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -63,14 +66,42 @@ def test_programs_are_linked_apart():
 
 def test_node_modules_set_themselves_up():
     """Node modules that call Rust kernels and hold constants need nothing from Python
-    once linked: their init loads the kernels' configs, and Python writes no entry of
+    once linked: their setup loads the kernels' configs, and Python writes no entry of
     their link tables (only numba kernels need that)."""
     x = pt.matrix("x")
     out = pt.linalg.cholesky(x @ x.T + 3 * np.eye(3)) * np.arange(3.0)
     f = pytensor.function([x], out, mode=LLVM)
     modules = [m.ir for m in f.maker.linker.stats.modules if m.description != "program"]
-    assert any("define i32 @init" in ir for ir in modules)
+    assert any("define i32 @setup" in ir for ir in modules)
     assert not any(re.search(r"= global ptr", ir) for ir in modules)
     xv = np.arange(9.0).reshape(3, 3) / 10
     want = np.linalg.cholesky(xv @ xv.T + 3 * np.eye(3)) * np.arange(3.0)
     np.testing.assert_allclose(f(xv), want)
+
+
+def test_modules_are_loaded_in_a_fresh_process(tmp_path, monkeypatch):
+    """Node modules stored by one process are loaded by the next, which only
+    generates those of the nodes that changed. Their error sites raise the classes
+    they name."""
+    monkeypatch.setenv("PYTENSOR_LLVM_CACHE_DIR", str(tmp_path))
+    # Verifying generates every module found, so none would be loaded.
+    monkeypatch.delenv("PYTENSOR_LLVM_CACHE_VERIFY", raising=False)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.link.llvm.test_cache import model; model(1.0)",
+        ],
+        cwd=Path(__file__).parents[3],
+        check=True,
+    )
+    f = model(2.0)
+    stats = f.maker.linker.stats
+    assert 0 < stats.n_cached < stats.n_modules
+    x, y = np.ones((3, 3)), np.arange(3.0)
+    monkeypatch.setenv("PYTENSOR_LLVM_CACHE", "0")
+    want = model(2.0)(x, y)
+    for got, w in zip(f(x, y), want, strict=True):
+        np.testing.assert_allclose(got, w)
+    with pytest.raises(TooBig, match="x is too big"):
+        f(np.full((3, 3), 20.0), y)

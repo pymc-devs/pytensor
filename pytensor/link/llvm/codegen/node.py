@@ -44,6 +44,7 @@ from pytensor.link.llvm.types import (
 
 if TYPE_CHECKING:
     from pytensor.graph.type import Type
+    from pytensor.link.llvm.cache import CachedModule
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
     from pytensor.link.llvm.planning.plan import ValueId
 
@@ -98,7 +99,7 @@ def node_function(
     signature: Signature,
     parallel: bool | None = None,
     exported: bool = False,
-    module: KernelModule | None = None,
+    module: KernelModule | CachedModule | None = None,
 ) -> NodeFunction:
     """Build the LLVM function of `node` in `unit`, always inlined unless `exported`:
     its parameters from `signature` (`node_signature`), its body the node's code (its
@@ -117,7 +118,9 @@ def node_function(
             unit, name, signature, exported, _debug_name(unit, node) or name
         )
         params = function.params
-        cg = Codegen(function.builder(), params[0], unit, name=name, origin=str(node.op))
+        cg = Codegen(
+            function.builder(), params[0], unit, name=name, origin=str(node.op)
+        )
         _call_own_module(cg, module, signature, params[1:])
         return NodeFunction(function, signature)
 
@@ -244,7 +247,7 @@ def emit_node(
 
 def _call_own_module(
     cg: Codegen,
-    module: KernelModule,
+    module: KernelModule | CachedModule,
     signature: Signature,
     params: Sequence[ir.Value],
 ) -> None:
@@ -258,9 +261,7 @@ def _call_own_module(
         raise AssertionError(
             f"{module.description}: its module was built for another signature"
         )
-    callee = cg.module.external(
-        module.module.symbol(NODE), param_types(signature), ir.i32
-    )
+    callee = cg.module.external(module.symbol(NODE), param_types(signature), ir.i32)
     rc = b.call(callee, [cg.ctx, *params])
     assert rc is not None
     b.ret(rc)

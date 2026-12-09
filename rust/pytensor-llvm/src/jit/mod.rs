@@ -10,7 +10,7 @@
 //! code under the same names, and a symbol only has to be unique within its package.
 //! Every package sees the runtime's functions and the process's symbols.
 //!
-//! The package owns its code (`Package`): dropping it runs the modules' `fini`
+//! The package owns its code (`Package`): dropping it runs the modules' `release`
 //! functions and removes the code and symbols from the JIT. The compiled modules of the
 //! package share it (`ir::CompiledModule`), and everything that may call into the code
 //! keeps one of them alive (a program's function), so the code goes exactly when
@@ -218,7 +218,7 @@ impl Jit {
             Package {
                 rt: LLVMOrcJITDylibCreateResourceTracker(jd.0),
                 jd: Some(jd),
-                finis: Vec::new(),
+                releases: Vec::new(),
             }
         };
         for obj in objects {
@@ -326,19 +326,19 @@ pub struct Package {
     rt: LLVMOrcResourceTrackerRef,
     /// its JITDylib, given back to `FREE` when it is dropped
     jd: Option<Dylib>,
-    /// functions of the package to call before its code goes (`add_fini`)
-    finis: Vec<extern "C" fn()>,
+    /// functions of the package to call before its code goes (`add_release`)
+    releases: Vec<extern "C" fn()>,
 }
 
 impl Package {
-    /// Call `fini`, a function of the package, when the package is dropped, before its
-    /// code is removed (`ir::module::FINI`).
+    /// Call `release`, a function of the package, when the package is dropped, before
+    /// its code is removed (`ir::module::RELEASE`).
     ///
     /// # Safety
-    /// `fini` is a function of this package that may be called once, from any thread,
-    /// when nothing else runs the package's code.
-    pub unsafe fn add_fini(&mut self, fini: extern "C" fn()) {
-        self.finis.push(fini);
+    /// `release` is a function of this package that may be called once, from any
+    /// thread, when nothing else runs the package's code.
+    pub unsafe fn add_release(&mut self, release: extern "C" fn()) {
+        self.releases.push(release);
     }
 }
 
@@ -350,8 +350,8 @@ unsafe impl Sync for Package {}
 
 impl Drop for Package {
     fn drop(&mut self) {
-        for fini in self.finis.drain(..) {
-            fini();
+        for release in self.releases.drain(..) {
+            release();
         }
         // Not under the `jit()` mutex: ORC synchronizes the removal itself, and a
         // package may be dropped while that mutex is held (when linking fails part way).

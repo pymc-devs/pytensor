@@ -186,14 +186,8 @@ unsafe fn load_for_c(
     match load(bytes) {
         Ok(loaded) => Box::into_raw(loaded) as *const Config,
         Err(message) => {
-            if !error.is_null() && error_len > 0 {
-                let n = message.len().min(error_len - 1);
-                // SAFETY: the function's contract; `n + 1 <= error_len`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(message.as_ptr(), error as *mut u8, n);
-                    *error.add(n) = 0;
-                }
-            }
+            // SAFETY: the function's contract.
+            unsafe { crate::runtime::error::write_message(&message, error, error_len) };
             std::ptr::null()
         }
     }

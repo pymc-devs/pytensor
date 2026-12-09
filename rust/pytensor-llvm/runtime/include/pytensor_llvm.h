@@ -213,6 +213,22 @@ typedef struct {
     void (*set_parallel)(PtSession *s, int32_t on);
 } PtFunctionApi;
 
+/*
+ * For programs linked with the runtime crate instead of loaded from Python (an
+ * exported package): make the function of a program from its kernel (a function with
+ * the kernel ABI, whose config is unused) and its saved FunctionSignature (`len` bytes
+ * at `signature`, a constant of the program). Returns a new reference, or NULL with a
+ * message in `error` (`error_len` bytes, with the NUL).
+ *
+ * `release`, if not NULL, is called once nothing uses the program's code any more:
+ * when the last reference to the function goes, or right away if the function can't
+ * be made. It undoes the program's setup. A package's entry function calls this; a
+ * host doesn't need to.
+ */
+const PtFunction *ptl_function_new(const void *kernel, const uint8_t *signature,
+                                   size_t len, void (*release)(void),
+                                   char *error, size_t error_len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -23,6 +23,7 @@ use crate::dtype::DType;
 use crate::runtime::error::{PtErrorSite, SITE_ALLOC, SITE_ARGUMENT, SITE_INTERNAL};
 use crate::runtime::parallel::CallerWaits;
 use crate::runtime::{PtCtx, runtime};
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
 pub type R<T> = Result<T, String>;
@@ -34,7 +35,7 @@ pub struct CallFailed;
 
 /// The type of an argument: dtype and static lengths (None where only known at run
 /// time).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArgType {
     pub dtype: DType,
     pub shape: Vec<Option<u64>>,
@@ -76,6 +77,36 @@ impl ArgType {
             }
         }
         Ok(())
+    }
+}
+
+/// What a compiled function takes and returns, and how it runs: everything the runtime
+/// needs besides the kernel to make a `Function` of it. The extension saves it from
+/// what the compiled program knows (`save`), and every function is made from those
+/// bytes (`load`, `Function::new`): in Python, and in a program exported to run
+/// without Python (`capi::ptl_function_new`), which holds them as a constant.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FunctionSignature {
+    pub inputs: Vec<ArgType>,
+    /// per input: does the generated code assume C-contiguous memory?
+    pub contiguous_inputs: Vec<bool>,
+    pub outputs: Vec<ArgType>,
+    /// per output: does the kernel write it into memory the caller provides (static
+    /// shapes only), else return a buffer?
+    pub provided: Vec<bool>,
+    /// may the kernel run work on the runtime's thread pool?
+    pub uses_pool: bool,
+}
+
+impl FunctionSignature {
+    /// The signature as bytes (postcard), for `load`.
+    pub fn save(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).expect("a function signature always serializes")
+    }
+
+    /// The signature `save` made the bytes `bytes` of.
+    pub fn load(bytes: &[u8]) -> R<FunctionSignature> {
+        postcard::from_bytes(bytes).map_err(|e| format!("invalid function signature: {e}"))
     }
 }
 
@@ -127,19 +158,17 @@ impl Function {
     /// # Safety
     /// `address` is a function with the kernel ABI and `config` the config it expects,
     /// both valid as long as the function is used, from any thread. It computes
-    /// outputs of the types `outputs` from inputs of the types `inputs`, writing the
-    /// `provided` ones into the C-contiguous memory it gets and returning a buffer
-    /// reference for the others (the kernel contract). `uses_pool`: may it run work
-    /// on the runtime's thread pool?
-    pub unsafe fn new(
-        address: usize,
-        config: usize,
-        inputs: Vec<ArgType>,
-        contiguous_inputs: Vec<bool>,
-        outputs: Vec<ArgType>,
-        provided: Vec<bool>,
-        uses_pool: bool,
-    ) -> R<Function> {
+    /// outputs of the types `signature.outputs` from inputs of the types
+    /// `signature.inputs`, writing the `provided` ones into the C-contiguous memory it
+    /// gets and returning a buffer reference for the others (the kernel contract).
+    pub unsafe fn new(address: usize, config: usize, signature: FunctionSignature) -> R<Function> {
+        let FunctionSignature {
+            inputs,
+            contiguous_inputs,
+            outputs,
+            provided,
+            uses_pool,
+        } = signature;
         // SAFETY: a null or a function pointer of this type (the function's contract).
         let kernel = unsafe { std::mem::transmute::<usize, Option<KernelFn>>(address) }
             .ok_or("null function")?;

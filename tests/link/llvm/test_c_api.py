@@ -373,3 +373,41 @@ def test_provided_output_with_other_strides(harness, static):
     )
     np.testing.assert_allclose(out, np.exp(xv) + 1)
     ctypes.CFUNCTYPE(None, ctypes.c_void_p)(a.function_decref)(fn)
+
+
+def test_function_from_its_signature(harness):
+    """An exported package makes its function from the program's kernel and saved
+    `FunctionSignature` (`ptl_function_new`), and the function calls `release` when
+    the last reference goes; if the function can't be made, right away."""
+    f, vals = _model()
+    program = f.maker.linker.program
+    release_type = ctypes.CFUNCTYPE(None)
+    new = ctypes.CDLL(pytensor_llvm.pytensor_llvm.__file__).ptl_function_new
+    new.restype = ctypes.c_void_p
+    new.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        release_type,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    released = []
+    release = release_type(lambda: released.append(True))
+    signature = program.function_signature
+    err = ctypes.create_string_buffer(512)
+    fn = new(program.address, signature, len(signature), release, err, 512)
+    assert fn is not None, err.value
+    a = api()
+    ins, _keep = as_ptarrays(vals)
+    outs_np = [np.empty_like(r) for r in f(*vals)]
+    outs, _keep2 = as_ptarrays(outs_np)
+    assert harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512) == 0
+    for got, want in zip(outs_np, f(*vals), strict=True):
+        np.testing.assert_allclose(got, want)
+    assert not released
+    ctypes.CFUNCTYPE(None, ctypes.c_void_p)(a.function_decref)(fn)
+    assert released == [True]
+    assert new(program.address, b"\xff", 1, release, err, 512) is None
+    assert err.value.startswith(b"invalid function signature")
+    assert released == [True, True]

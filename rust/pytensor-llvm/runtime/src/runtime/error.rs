@@ -243,6 +243,23 @@ impl ErrorState {
 }
 
 /// "message: detail", or whichever of them isn't empty.
+/// Write `message` into the C buffer `error` of `error_len` bytes, NUL-terminated and
+/// cut to fit: how functions called from C without a context report failures, such as
+/// a kernel's loader or `ptl_function_new`.
+///
+/// # Safety
+/// `error` points to `error_len` writable bytes, or is null.
+pub unsafe fn write_message(message: &str, error: *mut c_char, error_len: usize) {
+    if !error.is_null() && error_len > 0 {
+        let n = message.len().min(error_len - 1);
+        // SAFETY: the function's contract; `n + 1 <= error_len`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(message.as_ptr(), error as *mut u8, n);
+            *error.add(n) = 0;
+        }
+    }
+}
+
 pub fn join(message: &str, detail: &str) -> String {
     match (message.is_empty(), detail.is_empty()) {
         (_, true) => message.to_string(),

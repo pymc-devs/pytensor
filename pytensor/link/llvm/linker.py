@@ -63,6 +63,8 @@ class LLVMLinker(JITLinker):
         "debug_info",
         "recoverable_exceptions",
         "target",
+        "cache",
+        "cache_verify",
     )
 
     #: the program compiled last, and its statistics (None before compiling)
@@ -82,6 +84,8 @@ class LLVMLinker(JITLinker):
         debug_info=False,
         recoverable_exceptions=(),
         target=None,
+        cache=None,
+        cache_verify=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -98,6 +102,8 @@ class LLVMLinker(JITLinker):
         self.debug_info = debug_info
         self.recoverable_exceptions = tuple(recoverable_exceptions)
         self.target = target
+        self.cache = cache
+        self.cache_verify = cache_verify
         self.program = None
         self.stats = None
 

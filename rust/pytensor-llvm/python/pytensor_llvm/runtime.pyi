@@ -35,24 +35,19 @@ PT_SCRATCH: int
 class Function:
     """A compiled program's function, callable from Python and (`c_function`) from C."""
 
-    def __init__(
-        self,
+    @staticmethod
+    def from_function_signature(
         address: int,
-        config: int,
-        inputs: Sequence[tuple[np.dtype, Sequence[int | None], bool]],
-        outputs: Sequence[tuple[np.dtype, Sequence[int | None], bool]],
+        function_signature: bytes,
         keepalive: Sequence[Any],
-        uses_pool: bool,
         exceptions: Mapping[str, type[BaseException]],
-    ) -> None:
-        """`inputs`: `(dtype, shape, contiguous)` per graph input (shape: None where
-        only known at run time; contiguous: the generated code assumes C-contiguous
-        memory); `outputs`: `(dtype, shape, provided)` per graph output (provided:
-        written into memory the caller provides, else returned in a buffer).
-        `keepalive` is kept as long as the function: what `address` and `config` belong
-        to. `uses_pool`: may the function run work on the runtime's thread pool?
-        `exceptions`: the exception classes of the program's error sites that aren't
-        builtins, by their qualified names.
+    ) -> Function:
+        """The function of a compiled program: its kernel at `address` (its config is
+        unused), and what it takes and returns, `function_signature`, saved by
+        `save_function_signature`. Exported programs make their functions from the
+        same bytes (`ptl_function_new`). `keepalive` is kept as long as the function:
+        what the kernel's code belongs to. `exceptions`: the exception classes of the
+        program's error sites that aren't builtins, by their qualified names.
 
         A failed call raises the exception of the site that failed, with the
         attribute `llvm_error`: its `kind`, `recoverable`, `origin`, `message`,
@@ -71,6 +66,19 @@ class Function:
     @staticmethod
     def c_api_table() -> int:
         """The address of the `PtFunctionApi` table for functions from `c_function()`."""
+
+def save_function_signature(
+    inputs: Sequence[tuple[np.dtype, Sequence[int | None], bool]],
+    outputs: Sequence[tuple[np.dtype, Sequence[int | None], bool]],
+    uses_pool: bool,
+) -> bytes:
+    """The `FunctionSignature` of a compiled program, saved: what
+    `Function.from_function_signature` and `ptl_function_new` make its function from.
+    `inputs`: `(dtype, shape, contiguous)` per graph input (shape: None where only
+    known at run time; contiguous: the generated code assumes C-contiguous memory);
+    `outputs`: `(dtype, shape, provided)` per graph output (provided: written into
+    memory the caller provides, else returned in a buffer). `uses_pool`: may the
+    function run work on the runtime's thread pool?"""
 
 def c_api_table() -> int:
     """The address of the `PtFunctionApi` table for functions from

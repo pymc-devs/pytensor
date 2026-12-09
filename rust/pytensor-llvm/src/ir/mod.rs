@@ -100,6 +100,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<module::Function>()?;
     m.add_class::<module::Value>()?;
     m.add_class::<module::CompiledModule>()?;
+    m.add_class::<module::ObjectFile>()?;
     m.add_class::<module::Inline>()?;
     m.add_class::<builder::Builder>()?;
     m.add_class::<builder::Loop>()?;

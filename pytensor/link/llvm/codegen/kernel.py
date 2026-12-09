@@ -242,6 +242,7 @@ def build_own_module(
     options: CodegenOptions,
     exceptions: ExceptionClasses,
     stats: Stats | None = None,
+    symbol_prefix: str | None = None,
 ) -> KernelModule:
     """Build the module of a step the planner compiles on its own (`Step.own_module`): its
     node function, from the step's signature, exported as `NODE` and wrapped as a
@@ -253,12 +254,18 @@ def build_own_module(
     ScalarType inputs or outputs has none (they don't cross the kernel ABI). For example, an Elemwise of the program without a Rust kernel becomes a
     module `node_Elemwise` specialized for its inputs' layouts. The exception classes
     of their error sites go into the program's `exceptions`, what their code
-    generation counts into `stats`."""
+    generation counts into `stats`. `symbol_prefix`: what its symbols are named from,
+    the hash of its key if the disk cache stores it (cache.py)."""
     if not step.own_module:
         raise TypeError(f"{step.description} isn't compiled on its own")
     node = step.node
     unit = KernelModule.new(
-        f"node_{type(node.op).__name__}", planner, options, exceptions, stats
+        f"node_{type(node.op).__name__}",
+        planner,
+        options,
+        exceptions,
+        stats,
+        symbol_prefix,
     )
     function = node_function(unit, NODE, node, step.signature, exported=True)
     unit.signature = step.signature

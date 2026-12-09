@@ -310,21 +310,23 @@ module needs nothing from the process that generated it:
 
 * A **Rust kernel** is called by its symbol in the runtime
   (`ptl_kernel_<kernel>_<dtype>`). Its config is an entry of the module's **link
-  table** (`LinkTable`), a global of the module, which the module's init function
+  table** (`LinkTable`), a global of the module, which the module's setup function
   loads from the kernel's saved bytes (`ptl_load_<kernel>_<dtype>`) when it is linked;
-  its fini function frees it before the code goes.
+  its release function frees it before the code goes.
 * **Code of another module** (a step's own module) is called by its symbol
   (`Module.symbol`, `Module.external`).
 * **Array constants** are constants of the module (`Builder.const_bytes`, packed in
   their memory order; equal ones share one).
 * A **numba kernel** only exists in this process: its address and cfunc are entries of
   the link table that Python writes once the module is linked (exported globals,
-  looked up by name), as is the address of the profile counters.
+  looked up by name).
+* The **profile counters** are a global of the program module (`PROFILE`), which
+  Python reads at its address.
 
 Everything generated into one module (`codegen/kernel_module.py`: `KernelModule`, with
 the options and the link table its code shares) becomes one kernel. The modules of a
 program are compiled and linked together as one package (`link`): their symbols
-resolve within it, each module is set up (`init`), and Python writes its entries;
+resolve within it, each module is set up (`setup`), and Python writes its entries;
 nothing is patched later.
 
 Every node is planned and generated the same way, wherever it is: its op's emitter runs
@@ -900,6 +902,23 @@ A module is generated for its key alone, with its own planner, statistics and ex
 classes, which the program adds to its own (`Stats.add`, `ExceptionClasses.update`), so
 it is right for every step with its key. `stats.n_shared` counts the steps that call
 another step's module.
+
+**The disk cache** (`cache.py`). A module with a key is stored on disk once linked, and
+later processes load its object file instead of generating and compiling it again
+(`stats.n_cached` counts them). Its symbols are named from the hash of its key
+(`pt_<hash>_<name>`), the sha256 of `str(key)`, so they are the same in every process.
+Entries are zip files (the object, its metadata, its IR for introspection) under
+`base_compiledir/llvm/<code version>`, where the code version is PyTensor's version,
+the extension's, LLVM's and `cache.EMITTER_VERSION`, which is bumped for changes not
+yet committed. They are written to a temporary file and renamed into place, so
+concurrent processes need no lock. Modules that call numba kernels aren't stored.
+The linker option `cache` turns it off or on (e.g.
+`mode.clone(link_kwargs={"cache": False})`); by default `PYTENSOR_LLVM_CACHE` decides,
+and the cache is on if it isn't set. `cache_verify` (by default
+`PYTENSOR_LLVM_CACHE_VERIFY`, off if unset) generates the modules found anyway and
+fails if their IR differs from the stored one: a key that misses something the code
+depends on. `PYTENSOR_LLVM_CACHE_DIR` moves the cache.
+`cache.clear()` removes every entry.
 
 `program.dump()` prints a program as tables: every value with its type, its memory
 (`input 0`, `constant`, `stack +64` or `scratch +0` in a frame, `output 0` for a value

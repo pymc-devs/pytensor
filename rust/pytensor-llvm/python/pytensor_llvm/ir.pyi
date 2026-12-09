@@ -164,6 +164,14 @@ class CompiledModule:
     @property
     def ir(self) -> str:
         """The module's LLVM IR as compiled, before optimization."""
+    @property
+    def symbols(self) -> list[tuple[str, str]]:
+        """(name, symbol) of its exported functions and globals, a function first: what
+        an `ObjectFile` of it needs."""
+    def take_object(self) -> bytes | None:
+        """The object file generated for it, once: None if it wasn't kept
+        (`compile_many(..., keep_objects=True)`), was taken already, or the module came
+        from an object file."""
     def optimized_ir(self, opt_level: int | None = None, remarks: bool = False) -> str:
         """The IR after optimization (by default at the level the module was compiled
         with), computed on demand from `ir`. `remarks`: start with LLVM's optimization
@@ -212,7 +220,12 @@ class Module:
         fastmath: bool = True,
         debug_info: bool = False,
         target: Target | None = None,
-    ) -> None: ...
+        symbol_prefix: str | None = None,
+    ) -> None:
+        """`symbol_prefix`: what its symbols are named from (`symbol`), letters, digits
+        and underscores; default a process-wide id. A module stored in the disk cache
+        needs symbols that are the same in every process, so it is named from its
+        key."""
     @property
     def name(self) -> str: ...
     @property
@@ -239,9 +252,34 @@ class Module:
     def verify(self) -> None: ...
     def compile(self, opt_level: int = 3) -> CompiledModule: ...
 
+class ObjectFile:
+    """A module compiled before, as an object file: for example one the disk cache
+    (`pytensor/link/llvm/cache.py`) stored in an earlier process. `compile_many` links
+    it with the modules it compiles, without LLVM.
+
+    `symbols`: (name, symbol) of its exported functions and globals, as the module had
+    them (`CompiledModule.symbols`), a function first. `label`: what it is called in
+    perf maps. `ir`: a function returning its IR before optimization, called when
+    something asks for it (`CompiledModule.ir`). `target`: what it was compiled for,
+    default the host."""
+
+    def __init__(
+        self,
+        data: bytes,
+        symbols: Sequence[tuple[str, str]],
+        label: str,
+        ir: Callable[[], str],
+        target: Target | None = None,
+    ) -> None: ...
+
 def compile_many(
-    modules: Sequence[Module], opt_level: int = 3
-) -> list[CompiledModule]: ...
+    units: Sequence[Module | ObjectFile],
+    opt_level: int = 3,
+    keep_objects: bool = False,
+) -> list[CompiledModule]:
+    """Compile the modules among `units` in parallel and link everything as one
+    package; a compiled module per unit, in order. `keep_objects`: keep the object
+    file generated for each module (`CompiledModule.take_object`)."""
 
 def call_kernel(
     address: int, inputs: Sequence[np.ndarray], outputs: Sequence[Any], config: int = 0
@@ -308,6 +346,13 @@ class Builder:
         """Pointer to a new global `name` holding a pointer, NULL at first: an entry of
         the module's link table. An `exported` one keeps a symbol, so its address can be
         looked up once compiled (`CompiledModule.address(name)`)."""
+    def global_zeros(
+        self, name: str, size: int, align: int = 8, exported: bool = False
+    ) -> Value:
+        """Pointer to a new global `name`: `size` writable bytes, zero at first,
+        aligned to `align` bytes. An `exported` one keeps a symbol, so its address can
+        be looked up once compiled (`CompiledModule.address(name)`) and read from
+        outside, as the program's profile counters are."""
     def const_array(self, ty: Type, values: Sequence[float]) -> Value:
         """Pointer to a private constant array of `ty` (a float or integer type) holding
         `values`."""

@@ -78,6 +78,8 @@ impl Shared {
 pub struct ModuleState {
     /// `Shared::id`: identifies the module's handles
     pub id: u64,
+    /// what its symbols start with (`symbol`), if they don't come from `id`
+    prefix: Option<String>,
     pub ctx: LLVMContextRef,
     pub module: LLVMModuleRef,
     pub name: String,
@@ -120,10 +122,14 @@ impl ModuleState {
         self.globals.borrow_mut().push((name.to_string(), g));
     }
 
-    /// The symbol of the exported function or global `name` once compiled: unique in
-    /// the process, so unique in any package (`Module.symbol`).
+    /// The symbol of the exported function or global `name` once compiled
+    /// (`Module.symbol`): `pt_<prefix>_<name>` with a prefix, the same in every process,
+    /// else `pt<id>_<name>`, unique in the process. Either way unique in its package.
     pub fn symbol(&self, name: &str) -> String {
-        format!("pt{}_{name}", self.id)
+        match &self.prefix {
+            Some(prefix) => format!("pt_{prefix}_{name}"),
+            None => format!("pt{}_{name}", self.id),
+        }
     }
 
     pub fn check_open(&self) -> PyResult<()> {
@@ -344,16 +350,28 @@ impl Module {
     /// `debug_info`: give every instruction a debug location, the Python code that
     /// emitted it (see `debug.rs`); functions are named by their `debug_name`.
     /// `target`: what code is generated for (`Target`), default the host.
+    /// `symbol_prefix`: what its symbols are named from (`symbol`), letters, digits and
+    /// underscores; default a process-wide id. A module stored in the disk cache needs
+    /// symbols that are the same in every process, so it is named from its key.
     #[new]
-    #[pyo3(signature = (name, fastmath = true, debug_info = false, target = None))]
+    #[pyo3(signature = (name, fastmath = true, debug_info = false, target = None, symbol_prefix = None))]
     fn new(
         name: &str,
         fastmath: bool,
         debug_info: bool,
         target: Option<PyRef<'_, super::PyTarget>>,
+        symbol_prefix: Option<String>,
     ) -> PyResult<Self> {
         static IDS: AtomicU64 = AtomicU64::new(0);
         init_llvm();
+        if let Some(prefix) = &symbol_prefix
+            && (prefix.is_empty()
+                || !prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            return err(format!("invalid symbol prefix {prefix:?}"));
+        }
         let target = match target {
             Some(t) => t.0.clone(),
             None => Target::host().clone(),
@@ -374,6 +392,7 @@ impl Module {
         let id = IDS.fetch_add(1, Ordering::Relaxed);
         let state = ModuleState {
             id,
+            prefix: symbol_prefix,
             ctx,
             module,
             name: name.to_string(),
@@ -554,7 +573,7 @@ impl Module {
     /// its own. Afterwards the module can't change. Its target must run in this process (`Target.runs_here`).
     #[pyo3(signature = (opt_level = 3))]
     fn compile(&self, py: Python<'_>, opt_level: u32) -> PyResult<CompiledModule> {
-        let mut r = compile_modules(py, &[self], opt_level)?;
+        let mut r = compile_modules(py, &[Unit::Module(self)], opt_level, false)?;
         Ok(r.remove(0))
     }
 }
@@ -611,7 +630,7 @@ impl Module {
         Ok(Prepared {
             symbols,
             name: label_of(&st),
-            ir: text,
+            ir: IrText::Text(text),
             target: st.target.clone(),
         })
     }
@@ -621,34 +640,145 @@ struct Prepared {
     symbols: Vec<(String, String)>,
     name: String,
     /// the IR before optimization
-    ir: String,
+    ir: IrText,
     target: Arc<Target>,
 }
 
-/// The exported function that sets a module up once it is linked, if it has one:
-/// `int32 init(char *error, int64 error_len)`, 0 if it succeeded, else 1 with a message
-/// in `error`. Generated code loads the configs of the Rust kernels it calls there.
-pub const INIT: &str = "init";
-/// The exported function that undoes `INIT` before the module's code goes, if it has
-/// one: `void fini()`. It must also undo an `INIT` that failed part way.
-pub const FINI: &str = "fini";
+/// The IR of a compiled module, before optimization: the text of a module compiled
+/// here, or read when first asked for, for an object file (`ObjectFile`).
+enum IrText {
+    Text(String),
+    Lazy {
+        read: Py<PyAny>,
+        text: std::sync::OnceLock<String>,
+    },
+}
 
-/// Compile several modules: prepared one by one, optimized and code-generated in
-/// parallel (without the GIL), linked together as one package (`jit::Jit::link`), and
-/// set up (`INIT`).
+impl IrText {
+    fn get(&self, py: Python<'_>) -> PyResult<&str> {
+        match self {
+            IrText::Text(text) => Ok(text),
+            IrText::Lazy { read, text } => {
+                if let Some(t) = text.get() {
+                    return Ok(t);
+                }
+                let read: String = read.call0(py)?.extract(py)?;
+                Ok(text.get_or_init(|| read))
+            }
+        }
+    }
+}
+
+/// A module compiled before, as an object file: for example one the disk cache
+/// (`pytensor/link/llvm/cache.py`) stored in an earlier process. `compile_many` links
+/// it with the modules it compiles, without LLVM.
+///
+/// `symbols`: (name, symbol) of its exported functions and globals, as the module had
+/// them (`CompiledModule.symbols`), a function first. `label`: what it is called in
+/// perf maps. `ir`: a function returning its IR before optimization, called when
+/// something asks for it (`CompiledModule.ir`). `target`: what it was compiled for,
+/// default the host.
+#[pyclass(module = "pytensor_llvm.ir", frozen)]
+pub struct ObjectFile {
+    data: Vec<u8>,
+    symbols: Vec<(String, String)>,
+    label: String,
+    ir: Py<PyAny>,
+    target: Arc<Target>,
+}
+
+#[pymethods]
+impl ObjectFile {
+    #[new]
+    #[pyo3(signature = (data, symbols, label, ir, target = None))]
+    fn new(
+        data: &[u8],
+        symbols: Vec<(String, String)>,
+        label: String,
+        ir: Py<PyAny>,
+        target: Option<PyRef<'_, super::PyTarget>>,
+    ) -> PyResult<Self> {
+        let target = match target {
+            Some(t) => t.0.clone(),
+            None => Target::host().clone(),
+        };
+        if symbols.is_empty() {
+            return err(format!("object file {label} has no symbols"));
+        }
+        if !target.runs_here {
+            return err(format!(
+                "object file {label} is compiled for {} ({}), which can't run in this process",
+                target.triple, target.cpu
+            ));
+        }
+        Ok(ObjectFile {
+            data: data.to_vec(),
+            symbols,
+            label,
+            ir,
+            target,
+        })
+    }
+}
+
+impl ObjectFile {
+    fn prepare(&self, py: Python<'_>) -> Prepared {
+        Prepared {
+            symbols: self.symbols.clone(),
+            name: self.label.clone(),
+            ir: IrText::Lazy {
+                read: self.ir.clone_ref(py),
+                text: std::sync::OnceLock::new(),
+            },
+            target: self.target.clone(),
+        }
+    }
+}
+
+/// What `compile_modules` links: a module to compile, or an object file compiled before.
+pub enum Unit<'a> {
+    Module(&'a Module),
+    Object(&'a ObjectFile),
+}
+
+/// The exported function that sets a module up once it is linked, if it has one:
+/// `int32 setup(char *error, int64 error_len)`, 0 if it succeeded, else 1 with a
+/// message in `error`. Generated code loads the configs of the Rust kernels it calls
+/// there.
+pub const SETUP: &str = "setup";
+/// The exported function that undoes `SETUP` before the module's code goes, if it has
+/// one: `void release()`. It must also undo a `SETUP` that failed part way.
+pub const RELEASE: &str = "release";
+
+/// Compile several modules and link them with object files compiled before: the
+/// modules prepared one by one, optimized and code-generated in parallel (without the
+/// GIL), everything linked together as one package (`jit::Jit::link`) and set up
+/// (`SETUP`). `keep_objects`: the compiled modules keep the object files generated for
+/// them (`CompiledModule.take_object`).
 pub fn compile_modules(
     py: Python<'_>,
-    modules: &[&Module],
+    units: &[Unit<'_>],
     opt_level: u32,
+    keep_objects: bool,
 ) -> PyResult<Vec<CompiledModule>> {
     use rayon::prelude::*;
+    use std::borrow::Cow;
     let t0 = std::time::Instant::now();
-    let prepared: Vec<Prepared> = modules
+    let prepared: Vec<Prepared> = units
         .iter()
-        .map(|m| m.prepare(py))
+        .map(|u| match u {
+            Unit::Module(m) => m.prepare(py),
+            Unit::Object(o) => Ok(o.prepare(py)),
+        })
         .collect::<PyResult<_>>()?;
     // the workers lock the modules they compile (plainly: they don't run Python code)
-    let jobs: Vec<&Shared> = modules.iter().map(|m| &*m.m).collect();
+    let jobs: Vec<&Shared> = units
+        .iter()
+        .filter_map(|u| match u {
+            Unit::Module(m) => Some(&*m.m),
+            Unit::Object(_) => None,
+        })
+        .collect();
     let results: Vec<Result<(Vec<u8>, f64), String>> = py.detach(move || {
         jobs.into_par_iter()
             .map(|m| {
@@ -661,9 +791,16 @@ pub fn compile_modules(
             })
             .collect()
     });
-    let mut objects = Vec::with_capacity(prepared.len());
-    for r in results {
-        objects.push(r.map_err(PyRuntimeError::new_err)?);
+    let mut compiled = results.into_iter();
+    let mut objects: Vec<(Cow<'_, [u8]>, f64)> = Vec::with_capacity(prepared.len());
+    for u in units {
+        objects.push(match u {
+            Unit::Module(_) => {
+                let (obj, s) = compiled.next().unwrap().map_err(PyRuntimeError::new_err)?;
+                (Cow::Owned(obj), s)
+            }
+            Unit::Object(o) => (Cow::Borrowed(&o.data[..]), 0.0),
+        });
     }
     let symbols: Vec<&str> = prepared
         .iter()
@@ -691,21 +828,21 @@ pub fn compile_modules(
                 .collect()
         })
         .collect();
-    // Set the modules up (`INIT`), and have the package undo it before its code goes
-    // (`FINI`). A module whose setup fails is undone with the others when the package
-    // is dropped.
+    // Set the modules up (`SETUP`), and have the package undo it before its code goes
+    // (`RELEASE`). A module whose setup fails is undone with the others when the
+    // package is dropped.
     for (p, a) in prepared.iter().zip(&addresses) {
-        if let Some(&fini) = a.get(FINI) {
-            // SAFETY: the module's exported `FINI`, a `void()` function.
-            unsafe { package.add_fini(std::mem::transmute::<usize, extern "C" fn()>(fini)) };
+        if let Some(&release) = a.get(RELEASE) {
+            // SAFETY: the module's exported `RELEASE`, a `void()` function.
+            unsafe { package.add_release(std::mem::transmute::<usize, extern "C" fn()>(release)) };
         }
-        if let Some(&init) = a.get(INIT) {
+        if let Some(&setup) = a.get(SETUP) {
             let mut error = [0u8; 512];
-            // SAFETY: the module's exported `INIT`, an `i32(char*, i64)` function,
+            // SAFETY: the module's exported `SETUP`, an `i32(char*, i64)` function,
             // given a buffer of that many bytes.
             let rc = unsafe {
-                let init: extern "C" fn(*mut u8, i64) -> i32 = std::mem::transmute(init);
-                init(error.as_mut_ptr(), error.len() as i64)
+                let setup: extern "C" fn(*mut u8, i64) -> i32 = std::mem::transmute(setup);
+                setup(error.as_mut_ptr(), error.len() as i64)
             };
             if rc != 0 {
                 let end = error.iter().position(|&c| c == 0).unwrap_or(error.len());
@@ -720,30 +857,62 @@ pub fn compile_modules(
     let package = Arc::new(package);
     let total_s = t0.elapsed().as_secs_f64();
     let mut out = Vec::with_capacity(prepared.len());
-    for ((p, (_, compile_s)), addresses) in prepared.into_iter().zip(objects).zip(addresses) {
+    for ((p, (obj, compile_s)), addresses) in prepared.into_iter().zip(objects).zip(addresses) {
+        let object = match obj {
+            Cow::Owned(obj) if keep_objects => Some(obj),
+            _ => None,
+        };
         out.push(CompiledModule {
             addresses,
+            symbols: p.symbols,
             compile_s,
             total_s,
             ir: p.ir,
             target: p.target,
             opt_level,
+            object: Mutex::new(object),
             _package: package.clone(),
         });
     }
     Ok(out)
 }
 
-/// Compile several modules in parallel (see `Module.compile`).
+/// Compile several modules in parallel, and link them as one package with object files
+/// compiled before (`ObjectFile`); see `Module.compile`. Returns a compiled module per
+/// item of `units`, in order. `keep_objects`: keep the object file generated for each
+/// module, for `CompiledModule.take_object`.
 #[pyfunction]
-#[pyo3(signature = (modules, opt_level = 3))]
+#[pyo3(signature = (units, opt_level = 3, keep_objects = false))]
 pub fn compile_many(
     py: Python<'_>,
-    modules: Vec<PyRef<'_, Module>>,
+    units: Vec<Bound<'_, PyAny>>,
     opt_level: u32,
+    keep_objects: bool,
 ) -> PyResult<Vec<CompiledModule>> {
-    let refs: Vec<&Module> = modules.iter().map(|m| &**m).collect();
-    compile_modules(py, &refs, opt_level)
+    enum Held<'py> {
+        Module(PyRef<'py, Module>),
+        Object(PyRef<'py, ObjectFile>),
+    }
+    let held: Vec<Held<'_>> = units
+        .iter()
+        .map(|u| {
+            if let Ok(m) = u.cast::<Module>() {
+                Ok(Held::Module(m.borrow()))
+            } else if let Ok(o) = u.cast::<ObjectFile>() {
+                Ok(Held::Object(o.borrow()))
+            } else {
+                err("compile_many takes modules and object files")
+            }
+        })
+        .collect::<PyResult<_>>()?;
+    let refs: Vec<Unit<'_>> = held
+        .iter()
+        .map(|h| match h {
+            Held::Module(m) => Unit::Module(m),
+            Held::Object(o) => Unit::Object(o),
+        })
+        .collect();
+    compile_modules(py, &refs, opt_level, keep_objects)
 }
 
 /// A compiled module: addresses of its exported functions.
@@ -755,11 +924,14 @@ pub fn compile_many(
 #[pyclass(module = "pytensor_llvm.ir", frozen)]
 pub struct CompiledModule {
     addresses: HashMap<String, usize>,
+    symbols: Vec<(String, String)>,
     compile_s: f64,
     total_s: f64,
-    ir: String,
+    ir: IrText,
     target: Arc<Target>,
     opt_level: u32,
+    /// the object file generated for it, if kept (`take_object`)
+    object: Mutex<Option<Vec<u8>>>,
     _package: Arc<crate::jit::Package>,
 }
 
@@ -774,8 +946,27 @@ impl CompiledModule {
 
     /// The module's LLVM IR as it was compiled, before optimization.
     #[getter]
-    fn ir(&self) -> &str {
-        &self.ir
+    fn ir(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.ir.get(py)?.to_string())
+    }
+
+    /// (name, symbol) of its exported functions and globals, a function first: what an
+    /// `ObjectFile` of it needs.
+    #[getter]
+    fn symbols(&self) -> Vec<(String, String)> {
+        self.symbols.clone()
+    }
+
+    /// The object file generated for it, once: None if it wasn't kept
+    /// (`compile_many(..., keep_objects=True)`), was taken already, or the module came
+    /// from an object file.
+    fn take_object<'py>(&self, py: Python<'py>) -> Option<Bound<'py, pyo3::types::PyBytes>> {
+        let object = self
+            .object
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        Some(pyo3::types::PyBytes::new(py, &object))
     }
 
     /// The IR after the optimization pipeline the module was compiled with (or
@@ -793,7 +984,8 @@ impl CompiledModule {
         remarks: bool,
     ) -> PyResult<String> {
         let level = opt_level.unwrap_or(self.opt_level);
-        py.detach(|| optimized_text(&self.ir, &self.target, level, remarks))
+        let ir = self.ir.get(py)?;
+        py.detach(|| optimized_text(ir, &self.target, level, remarks))
             .map_err(PyRuntimeError::new_err)
     }
 

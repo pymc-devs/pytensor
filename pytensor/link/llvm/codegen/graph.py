@@ -259,7 +259,7 @@ def build_graph_function(
     in_types: Sequence[Type],
     in_layouts: Sequence[Layout | None],
     outputs: Sequence[Output],
-    profile: np.ndarray | None = None,
+    profile: bool = False,
 ) -> NodeFunction:
     """Build an LLVM function in `unit` that runs the graph `planned` (the program's
     top level). The kernels it calls and its array constants go into `unit`'s link
@@ -272,8 +272,9 @@ def build_graph_function(
       layout the graph was prepared for;
     * `outputs`: one `Output` per graph output: memory the caller provides
       (`CALLER_BUFFER`), or new memory the function returns (`CALLEE_SLOT`);
-    * `profile`: if given, an array of counters (`PROFILE_ITEMS + len(planned.steps)`
-      uint64 values) that the code adds the time of each step to;
+    * `profile`: give the module the profile counters, an exported global `PROFILE`
+      of `PROFILE_ITEMS + len(planned.steps)` uint64 values, zero at first, which the
+      code adds the time of each step to while profiling is on (`PROFILE_ON`);
 
     The returned `NodeFunction` also says where the array constants are in the link
     table (`constants`)."""
@@ -295,7 +296,13 @@ def build_graph_function(
         destinations: list[OutputDestination | None],
     ) -> None:
         graph = GraphFunction.bind(cg, planned, name)
-        cells = None if profile is None else unit.links.written(cg, profile)
+        cells = (
+            cg.b.global_zeros(
+                PROFILE, 8 * (PROFILE_ITEMS + len(planned.steps)), exported=True
+            )
+            if profile
+            else None
+        )
         graph.emit_call(cg, inputs, destinations, profile=cells)
         bound.append(graph)
 
@@ -327,6 +334,8 @@ def build_graph_function(
 #: the cells of a profile (`_emit_steps`'s `profile`): profiling on (nonzero),
 #: number of calls, then nanoseconds per step
 PROFILE_ON, PROFILE_CALLS, PROFILE_ITEMS = 0, 1, 2
+#: the program module's global of profile counters (`build_graph_function`)
+PROFILE = "profile"
 
 
 def _writes_into(memory: Array, output: Output) -> bool:

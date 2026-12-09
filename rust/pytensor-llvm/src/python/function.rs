@@ -3,7 +3,9 @@
 use super::{descr, dtype_of, err};
 use crate::array::{OwnedArray, PtArrayRef};
 use crate::dtype::DType;
-use crate::function::{ArgType, CallFailed, Destination, Function as RFunction, Session};
+use crate::function::{
+    ArgType, CallFailed, Destination, Function as RFunction, FunctionSignature, Session,
+};
 use crate::runtime::error::{ErrorState, join};
 use crate::runtime::{
     ERR_ARGUMENT, ERR_ASSERTION, ERR_INDEX, ERR_LINALG, ERR_VALUE, PT_RECOVERABLE,
@@ -12,7 +14,7 @@ use numpy::npyffi::{NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, npy_intp};
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple, PyType};
+use pyo3::types::{PyBytes, PyCapsule, PyDict, PyList, PyTuple, PyType};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -50,6 +52,40 @@ fn wrap_output<'py>(py: Python<'py>, array: OwnedArray) -> PyResult<Bound<'py, P
     }
 }
 
+/// The `FunctionSignature` of a compiled program, saved: what
+/// `Function.from_function_signature` and `ptl_function_new` make its function from.
+/// `inputs`: `(dtype, shape, contiguous)` per graph input (shape: None where only known
+/// at run time; contiguous: the generated code assumes C-contiguous memory);
+/// `outputs`: `(dtype, shape, provided)` per graph output (provided: written into
+/// memory the caller provides, else returned in a buffer). `uses_pool`: may the
+/// function run work on the runtime's thread pool?
+#[pyfunction]
+pub fn save_function_signature<'py>(
+    py: Python<'py>,
+    inputs: Vec<(Bound<'py, PyArrayDescr>, Vec<Option<u64>>, bool)>,
+    outputs: Vec<(Bound<'py, PyArrayDescr>, Vec<Option<u64>>, bool)>,
+    uses_pool: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let types = |args: &[(Bound<'py, PyArrayDescr>, Vec<Option<u64>>, bool)]| {
+        args.iter()
+            .map(|(d, shape, _)| {
+                Ok(ArgType {
+                    dtype: dtype_of(d)?,
+                    shape: shape.clone(),
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()
+    };
+    let signature = FunctionSignature {
+        inputs: types(&inputs)?,
+        contiguous_inputs: inputs.iter().map(|(_, _, c)| *c).collect(),
+        outputs: types(&outputs)?,
+        provided: outputs.iter().map(|(_, _, p)| *p).collect(),
+        uses_pool,
+    };
+    Ok(PyBytes::new(py, &signature.save()))
+}
+
 /// A compiled function: the generated kernel of a graph (`driver.py`), callable with
 /// arrays, and from C (`c_function`).
 #[pyclass(module = "pytensor_llvm.runtime", frozen)]
@@ -66,51 +102,24 @@ pub struct Function {
 
 #[pymethods]
 impl Function {
-    /// `inputs`: `(dtype, shape, contiguous)` per graph input (shape: None where only
-    /// known at run time; contiguous: the generated code assumes C-contiguous memory);
-    /// `outputs`: `(dtype, shape, provided)` per graph output (provided: written into
-    /// memory the caller provides, else returned in a buffer). `keepalive` is kept as
-    /// long as the function: what `address` and `config` belong to. `uses_pool`: may
-    /// the function run work on the runtime's thread pool? `exceptions`: the
-    /// exception classes of the program's sites that aren't builtins, by their
-    /// qualified names.
-    #[new]
-    fn new(
+    /// The function of a compiled program: its kernel at `address` (its config is
+    /// unused), and what it takes and returns, `function_signature`, saved by
+    /// `save_function_signature`. Exported programs make their functions from the same
+    /// bytes (`ptl_function_new`). `keepalive` is kept as long as the function: what
+    /// the kernel's code belongs to. `exceptions`: the exception classes of the
+    /// program's sites that aren't builtins, by their qualified names.
+    #[staticmethod]
+    fn from_function_signature(
         address: usize,
-        config: usize,
-        inputs: Vec<(Bound<'_, PyArrayDescr>, Vec<Option<u64>>, bool)>,
-        outputs: Vec<(Bound<'_, PyArrayDescr>, Vec<Option<u64>>, bool)>,
+        function_signature: &[u8],
         keepalive: Vec<Py<PyAny>>,
-        uses_pool: bool,
         exceptions: HashMap<String, Py<PyType>>,
     ) -> PyResult<Self> {
-        let mut in_types = vec![];
-        let mut contiguous = vec![];
-        for (d, shape, c) in &inputs {
-            in_types.push(ArgType {
-                dtype: dtype_of(d)?,
-                shape: shape.clone(),
-            });
-            contiguous.push(*c);
-        }
-        let mut out_types = vec![];
-        let mut provided = vec![];
-        for (d, shape, p) in &outputs {
-            out_types.push(ArgType {
-                dtype: dtype_of(d)?,
-                shape: shape.clone(),
-            });
-            provided.push(*p);
-        }
-        // SAFETY: what Python promises: `address` and `config` are those of a compiled
-        // driver for these types (`driver.py`), and `keepalive` holds what they belong
-        // to.
-        let f = unsafe {
-            RFunction::new(
-                address, config, in_types, contiguous, out_types, provided, uses_pool,
-            )
-        }
-        .map_err(PyValueError::new_err)?;
+        let signature =
+            FunctionSignature::load(function_signature).map_err(PyValueError::new_err)?;
+        // SAFETY: what Python promises: `address` is the kernel of a compiled program
+        // with this signature, and `keepalive` holds what it belongs to.
+        let f = unsafe { RFunction::new(address, 0, signature) }.map_err(PyValueError::new_err)?;
         Ok(Function {
             f: Arc::new(f),
             keepalive,

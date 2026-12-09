@@ -46,6 +46,7 @@ fn pytensor_llvm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(llvm_version, m)?)?;
     m.add_function(wrap_pyfunction!(c_header, m)?)?;
     m.add("ABI_VERSION", abi::ABI_VERSION)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     let ir_mod = PyModule::new(m.py(), "ir")?;
     ir::register(&ir_mod)?;
     m.add_submodule(&ir_mod)?;

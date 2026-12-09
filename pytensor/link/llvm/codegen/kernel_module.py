@@ -23,6 +23,7 @@ from pytensor.link.llvm.codegen.types import ir
 
 
 if TYPE_CHECKING:
+    from pytensor.link.llvm.cache import CachedModule
     from pytensor.link.llvm.planning.plan import Step
     from pytensor.link.llvm.planning.planner import Planner
     from pytensor.link.llvm.planning.signature import Signature
@@ -83,8 +84,8 @@ class KernelModule:
         default_factory=dict
     )
     #: the modules of the steps compiled on their own that its code calls, built
-    #: before it (`kernel.build_own_module`)
-    own_modules: dict[Step, KernelModule] = field(default_factory=dict)
+    #: before it (`kernel.build_own_module`) or loaded from the disk cache (cache.py)
+    own_modules: dict[Step, KernelModule | CachedModule] = field(default_factory=dict)
     #: of a step's own module: the signature of its exported node function (`NODE`),
     #: which the program calls with that function's parameters
     signature: Signature | None = None
@@ -142,16 +143,20 @@ class KernelModule:
         options: CodegenOptions | None = None,
         exceptions: ExceptionClasses | None = None,
         stats: Stats | None = None,
+        symbol_prefix: str | None = None,
     ) -> KernelModule:
         """A new, empty module named `name`, whose inner graphs `planner` plans; the
         exception classes of its error sites in `exceptions` (default: a table of its
-        own), what its code generation counts in `stats`."""
+        own), what its code generation counts in `stats`. `symbol_prefix`: what its
+        symbols are named from (`ir.Module`), the hash of its key for a module the
+        disk cache stores (cache.py); default a process-wide id."""
         options = CodegenOptions() if options is None else options
         module = ir.Module(
             name,
             fastmath=options.fastmath,
             debug_info=options.debug_info,
             target=options.target,
+            symbol_prefix=symbol_prefix,
         )
         return cls(
             module,
@@ -161,6 +166,16 @@ class KernelModule:
             exceptions=ExceptionClasses() if exceptions is None else exceptions,
             stats=stats,
         )
+
+    def symbol(self, name: str) -> str:
+        """The symbol of its exported function or global `name`, for code of other
+        modules of its package to call, e.g. `unit.symbol(NODE)`."""
+        return self.module.symbol(name)
+
+    @property
+    def keepalive(self) -> list[object]:
+        """What its code points into that Python must keep alive (`LinkTable`)."""
+        return self.links.keepalive
 
     @property
     def address(self) -> int:
@@ -175,7 +190,6 @@ class KernelModule:
         return self.compiled.address(symbol)
 
 
-
 #: The name of a module's kernel (`kernel.build_kernel_wrapper`).
 KERNEL = "kernel"
 #: The name of the exported node function of a step's own module
@@ -183,18 +197,30 @@ KERNEL = "kernel"
 NODE = "node"
 
 
-def link(units: Sequence[KernelModule], opt_level: int = 3) -> None:
+def link(
+    units: Sequence[KernelModule | CachedModule],
+    opt_level: int = 3,
+    keep_objects: bool = False,
+) -> None:
     """Compile the modules `units` together and link them, as one package which no
     other code sees (`ir.compile_many`): the modules they call by symbol must be among
-    `units`. Each is set up (its init function: `LinkTable.finish`), and the entries of
+    `units`. Modules loaded from the disk cache (`CachedModule`) are linked as they
+    are. Each is set up (its setup function: `LinkTable.finish`), and the entries of
     its link table that Python writes are written. Their kernels can be called from
-    then on (`address`)."""
+    then on (`address`). `keep_objects`: the generated modules keep their object
+    files, for the disk cache to store (`CompiledModule.take_object`)."""
     for unit in units:
-        unit.links.finish(unit)
-    compiled = ir.compile_many([unit.module for unit in units], opt_level=opt_level)
+        if isinstance(unit, KernelModule):
+            unit.links.finish(unit)
+    compiled = ir.compile_many(
+        [u.module if isinstance(u, KernelModule) else u.object_file for u in units],
+        opt_level=opt_level,
+        keep_objects=keep_objects,
+    )
     for unit, c in zip(units, compiled, strict=True):
         unit.compiled = c
-        unit.links.write(c)
+        if isinstance(unit, KernelModule):
+            unit.links.write(c)
 
 
 __all__ = ["KERNEL", "NODE", "CodegenOptions", "KernelModule", "link"]
