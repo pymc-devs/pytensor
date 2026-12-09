@@ -929,7 +929,8 @@ function from the program's kernel and its saved `FunctionSignature`
 (`ptl_function_new`). The host links the object with the `pytensor-llvm-runtime` crate
 and calls the function through the C API (`ptl_function_api()`);
 `rust/pytensor-llvm/run-package` is such a host. Nodes run with numba can't be
-exported.
+exported. With `target=ir.Target.wasm32()`, the package is a WebAssembly object, linked
+with the runtime built for wasm32 without its thread pool (`--no-default-features`).
 
 `program.dump()` prints a program as tables: every value with its type, its memory
 (`input 0`, `constant`, `stack +64` or `scratch +0` in a frame, `output 0` for a value

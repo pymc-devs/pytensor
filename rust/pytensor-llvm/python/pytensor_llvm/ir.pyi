@@ -196,6 +196,24 @@ class Target:
     @staticmethod
     def host() -> Target:
         """The host, with its CPU and features: the default target."""
+    @staticmethod
+    def wasm32() -> Target:
+        """WebAssembly with 32-bit pointers (`wasm32-unknown-unknown`, with SIMD), for
+        packages that run in a browser. Code for it can only be exported."""
+    @property
+    def size_t(self) -> Type:
+        """The integer type of C's `size_t` (Rust's `usize`): i64 or i32, by the
+        pointer width. Lengths passed to the runtime have it, e.g. those of a kernel
+        loader."""
+    @property
+    def ptarray_offsets(self) -> dict[str, int]:
+        """The byte offset of each field of the kernel ABI's array (`PtArray`) on this
+        target: `data`, `shape`, `strides`, `owner` (pointers), `ndim`, `dtype`,
+        `flags` (i32), e.g. `{"data": 0, "shape": 8, ...}` with 64-bit pointers."""
+    @property
+    def ptarray_size(self) -> int:
+        """The size in bytes of the kernel ABI's array on this target: 48 with 64-bit
+        pointers, 28 with 32-bit ones."""
     @property
     def triple(self) -> str: ...
     @property
@@ -324,6 +342,12 @@ class Parallel:
 
 class Builder:
     """Builds the body of one function. Every method checks its operands and raises."""
+
+    @property
+    def target(self) -> Target:
+        """What the module's code is generated for (`Module.target`): code that
+        depends on it reads it here, such as the layout of the kernel ABI's array
+        (`Target.ptarray_offsets`)."""
 
     @property
     def terminated(self) -> bool:

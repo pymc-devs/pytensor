@@ -19,6 +19,7 @@ pub mod dtype;
 pub mod function;
 pub mod kernels;
 pub mod layout;
+pub mod package;
 pub mod runtime;
 #[cfg(test)]
 pub mod testing;

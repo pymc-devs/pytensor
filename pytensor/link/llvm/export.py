@@ -84,6 +84,9 @@ def export(
     opts.target = baseline_target() if target is None else target
     opts.cache = opts.cache_verify = False
     opts.numba_fallback = False
+    if opts.target.triple.startswith("wasm"):
+        # The runtime has no thread pool there (its feature `parallel` is off).
+        opts.parallel = opts.linalg_parallel = False
     fgraph = fn.maker.fgraph
     planner = Planner(opts, Stats())
     planned = planner.program(fgraph)
@@ -114,12 +117,13 @@ def export(
     for u in set_up:
         b.call(entry_module.external(u.symbol(RELEASE), [], ir.void), [])
     b.ret()
-    entry = entry_module.function("package", [ir.ptr, ir.i64], ir.ptr, exported=True)
+    size_t = opts.target.size_t
+    entry = entry_module.function("package", [ir.ptr, size_t], ir.ptr, exported=True)
     b = entry.builder()
     error, error_len = entry.params
     b.call(entry_module.external(pytensor_llvm.RUNTIME_SYMBOL, [], ir.void), [])
     for u in set_up:
-        setup = entry_module.external(u.symbol(SETUP), [ir.ptr, ir.i64], ir.i32)
+        setup = entry_module.external(u.symbol(SETUP), [ir.ptr, size_t], ir.i32)
         rc = b.call(setup, [error, error_len])
         assert rc is not None
         with b.if_(b.ne(rc, b.i32(0))):
@@ -131,7 +135,7 @@ def export(
     )
     function_new = entry_module.external(
         "ptl_function_new",
-        [ir.ptr, ir.ptr, ir.i64, ir.ptr, ir.ptr, ir.i64],
+        [ir.ptr, ir.ptr, size_t, ir.ptr, ir.ptr, size_t],
         ir.ptr,
     )
     made = b.call(
@@ -139,7 +143,7 @@ def export(
         [
             b.function_ptr(kernel),
             b.const_bytes(signature),
-            b.i64(len(signature)),
+            b.const_int(size_t, len(signature)),
             b.function_ptr(release),
             error,
             error_len,

@@ -112,9 +112,19 @@ def test_target():
     b.ret(b.libm(ir.Libm.Exp, [f.params[0]]))
     assert "vector-function-abi-variant" not in m.ir()
     m.compile()
-    # wasm32: 32-bit pointers, or no backend in the minimal LLVM build
-    with pytest.raises(ValueError):
-        ir.Module("m", target=ir.Target("wasm32-unknown-unknown"))
+    # the kernel ABI's array as the runtime lays it out here
+    from pytensor_llvm import runtime
+
+    assert host.ptarray_offsets == runtime.PTARRAY_OFFSETS
+    assert host.ptarray_size == runtime.PTARRAY_SIZE
+    # wasm32: 32-bit pointers; its code can only be exported
+    wasm = ir.Target.wasm32()
+    assert (wasm.pointer_bits, wasm.ptarray_size, wasm.runs_here) == (32, 28, False)
+    m = ir.Module("m", target=wasm)
+    f = m.function("f", [ir.f64], ir.f64, exported=True)
+    f.builder().ret(f.params[0])
+    with pytest.raises(ValueError, match="can't run in this process"):
+        m.compile()
 
 
 def test_ir_invalid_module_is_an_error():

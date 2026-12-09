@@ -23,31 +23,58 @@ LLVM = get_mode("LLVM")
 RUST = Path(__file__).parents[3] / "rust" / "pytensor-llvm"
 
 
-def test_exported_package_runs_without_python(tmp_path):
+def _run_package(obj: Path, inputs: str, wasm: bool) -> str:
+    """Link the package object `obj` with the runtime (`run-package`), natively or for
+    WebAssembly (WASI, run by Node), and run it on `inputs`: its stdout."""
     cargo = shutil.which("cargo")
     if cargo is None:
         pytest.skip("linking a package needs cargo")
-    x = pt.vector("x", shape=(3,))
-    data = np.array([0.5, -1.0, 2.0])
-    # elemwise code, a reduction, and Rust kernels, which the package sets up
-    logp = (-0.5 * (x - data) ** 2).sum() + pt.linalg.cholesky(
-        pt.outer(x, x) + 3 * np.eye(3)
-    ).sum()
-    f = pytensor.function([x], [logp, pytensor.grad(logp, x)], mode=LLVM)
-    obj, header = export(f, "model", tmp_path)
-    assert "ptl_package_model(char *error, size_t error_len);" in header.read_text()
-    xv = np.array([1.0, 2.0, 3.0])
+    build = [cargo, "build", "--release", "--quiet", "-p", "pytensor-llvm-run-package"]
+    binary = RUST / "target" / "release" / "pytensor-llvm-run-package"
+    command = [str(binary)]
+    if wasm:
+        node = shutil.which("node")
+        sysroot = subprocess.run(
+            ["rustc", "--print", "sysroot"], capture_output=True, text=True
+        ).stdout.strip()
+        if node is None or not (Path(sysroot) / "lib/rustlib/wasm32-wasip1").exists():
+            pytest.skip("running a WebAssembly package needs node and wasm32-wasip1")
+        build += ["--target", "wasm32-wasip1", "--no-default-features"]
+        binary = RUST / "target/wasm32-wasip1/release/pytensor-llvm-run-package.wasm"
+        command = [node, "--no-warnings", "run-package/run-wasi.mjs", str(binary)]
+    env = {**os.environ, "PTL_PACKAGE_OBJECT": str(obj)}
+    built = subprocess.run(build, cwd=RUST, env=env, capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
     run = subprocess.run(
-        [cargo, "run", "--release", "--quiet", "-p", "pytensor-llvm-run-package"],
-        cwd=RUST,
-        input=" ".join(map(str, xv)),
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PTL_PACKAGE_OBJECT": str(obj)},
+        command, cwd=RUST, input=inputs, capture_output=True, text=True
     )
     assert run.returncode == 0, run.stderr
-    got = [np.array(line.split(), dtype=float) for line in run.stdout.splitlines()]
-    for g, want in zip(got, f(xv), strict=True):
+    return run.stdout
+
+
+@pytest.mark.parametrize("wasm", [False, True], ids=["native", "wasm32"])
+def test_exported_package_runs_without_python(tmp_path, wasm):
+    from pytensor_llvm import ir
+
+    x = pt.matrix("x", shape=(4, 3))
+    y = pt.vector("y", shape=(3,))
+    # a scan, elemwise code, reductions, and Rust kernels, which the package sets up
+    rows = pytensor.scan(
+        lambda r, acc: acc + pt.exp(r) * pt.tanh(acc),
+        sequences=[x],
+        outputs_info=[y],
+        return_updates=False,
+    )
+    out = rows[-1].sum() + pt.linalg.cholesky(pt.dot(x.T, x) + 3 * np.eye(3)).sum()
+    f = pytensor.function([x, y], [out, *pytensor.grad(out, [x, y])], mode=LLVM)
+    target = ir.Target.wasm32() if wasm else None
+    obj, header = export(f, "model", tmp_path, target=target)
+    assert "ptl_package_model(char *error, size_t error_len);" in header.read_text()
+    xv = np.arange(12.0).reshape(4, 3) / 10
+    yv = np.array([0.1, -0.2, 0.3])
+    stdout = _run_package(obj, " ".join(map(str, [*xv.ravel(), *yv])), wasm)
+    got = [np.array(line.split(), dtype=float) for line in stdout.splitlines()]
+    for g, want in zip(got, f(xv, yv), strict=True):
         np.testing.assert_allclose(g, np.ravel(want), rtol=1e-12)
 
 

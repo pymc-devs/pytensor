@@ -28,8 +28,9 @@
 
 set(CMAKE_BUILD_TYPE Release CACHE STRING "")
 
-# Only the backend of the machine we build for (Target::initialize_native).
-set(LLVM_TARGETS_TO_BUILD "host" CACHE STRING "")
+# The backend of the machine we build for (Target::initialize_native), and WebAssembly,
+# which packages are exported for (`Target::wasm32`).
+set(LLVM_TARGETS_TO_BUILD "host;WebAssembly" CACHE STRING "")
 set(LLVM_EXPERIMENTAL_TARGETS_TO_BUILD "" CACHE STRING "")
 
 set(LLVM_ENABLE_PROJECTS "" CACHE STRING "")

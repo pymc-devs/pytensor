@@ -46,7 +46,6 @@ pub use error::{
 };
 use std::alloc::{Layout, alloc, dealloc};
 use std::ffi::c_char;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Defines the runtime function table (`PtRuntime`, what kernels reach through
@@ -160,14 +159,14 @@ pub struct Runtime {
     pub functions: PtRuntime,
     /// the thread pool for parallel loops, and its size (0: not chosen yet)
     #[cfg(feature = "parallel")]
-    pool: OnceLock<rayon::ThreadPool>,
+    pool: std::sync::OnceLock<rayon::ThreadPool>,
     n_threads: AtomicUsize,
 }
 
 static RUNTIME: Runtime = Runtime {
     functions: FUNCTIONS,
     #[cfg(feature = "parallel")]
-    pool: OnceLock::new(),
+    pool: std::sync::OnceLock::new(),
     n_threads: AtomicUsize::new(0),
 };
 
@@ -612,11 +611,17 @@ unsafe extern "C" fn rt_error_iteration(ctx: *mut PtCtx, iteration: i64, drop_fr
 }
 
 unsafe extern "C" fn rt_clock_ns() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_nanos() as u64
+    // WebAssembly has no clock std can read (`Instant::now` panics): profiles read 0.
+    #[cfg(target_family = "wasm")]
+    return 0;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos() as u64
+    }
 }
 
 unsafe extern "C" fn rt_counter_add(counter: *mut u64, n: u64) {

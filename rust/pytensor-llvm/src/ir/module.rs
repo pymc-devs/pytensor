@@ -376,13 +376,6 @@ impl Module {
             Some(t) => t.0.clone(),
             None => Target::host().clone(),
         };
-        // The IR assumes 8-byte pointers so far (link table entries, `PtArray` fields).
-        if target.pointer_bits != 64 {
-            return err(format!(
-                "{}: only targets with 64-bit pointers are supported",
-                target.triple
-            ));
-        }
         // SAFETY: creating a fresh context and a module in it.
         let (ctx, module) = unsafe {
             let ctx = c::LLVMContextCreate();
@@ -1023,7 +1016,11 @@ pub fn export_object<'py>(
                 let n = cstring(new);
                 c::LLVMSetValueName2(v, n.as_ptr(), new.len());
                 c::LLVMSetLinkage(v, LLVMLinkage::LLVMExternalLinkage);
-            } else if c::LLVMGetLinkage(v) != LLVMLinkage::LLVMPrivateLinkage {
+            } else if !name.starts_with("llvm.")
+                && c::LLVMGetLinkage(v) != LLVMLinkage::LLVMPrivateLinkage
+            {
+                // LLVM's own globals keep their linkage: `llvm.compiler.used`, which keeps
+                // the libmvec declarations for the vectorizer, must stay appending.
                 c::LLVMSetLinkage(v, LLVMLinkage::LLVMInternalLinkage);
             }
         }

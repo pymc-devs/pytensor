@@ -170,14 +170,16 @@ class LinkTable:
         if not self._rust:
             return
         module = unit.module
-        load_type = [ir.ptr, ir.i64, ir.ptr, ir.i64]
-        setup = module.function(SETUP, [ir.ptr, ir.i64], ir.i32, exported=True)
+        size_t = module.target.size_t
+        load_type = [ir.ptr, size_t, ir.ptr, size_t]
+        setup = module.function(SETUP, [ir.ptr, size_t], ir.i32, exported=True)
         b = setup.builder()
         error, error_len = setup.params
         for (load_symbol, saved), entry in self._rust.items():
             load = module.external(load_symbol, load_type, ir.ptr)
             data = b.const_bytes(saved)
-            config = b.call(load, [data, b.i64(len(saved)), error, error_len])
+            length = b.const_int(size_t, len(saved))
+            config = b.call(load, [data, length, error, error_len])
             assert config is not None
             b.store(config, entry)
             with b.if_(b.eq(config, b.null())):
@@ -345,9 +347,11 @@ def call_kernel(
                 f"{kernel.description}: a {type(destination).__name__} output"
             )
 
-    # (as i64s: the arrays hold pointers, so they are 8-byte aligned)
-    size = runtime.PTARRAY_SIZE
-    args = b.alloca(ir.Type.array(i64, size // 8 * max(len(args_of), 1)))
+    # As pointer-sized integers: the arrays hold pointers, which need their alignment.
+    target = b.target
+    size = target.ptarray_size
+    words = size * 8 // target.pointer_bits
+    args = b.alloca(ir.Type.array(target.size_t, words * max(len(args_of), 1)))
     ptrs: list[ir.Value] = []
     for k, argument in enumerate(args_of):
         data, shape, strides, nd, scalar_type, *_ = argument

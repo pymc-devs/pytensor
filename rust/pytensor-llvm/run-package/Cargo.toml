@@ -6,4 +6,9 @@ publish = false
 description = "Runs a package exported by PyTensor's LLVM backend, linked with the runtime: the test of exports"
 
 [dependencies]
-pytensor-llvm-runtime = { path = "../runtime" }
+pytensor-llvm-runtime = { path = "../runtime", default-features = false }
+
+[features]
+default = ["parallel"]
+# The runtime's thread pool; off for WebAssembly.
+parallel = ["pytensor-llvm-runtime/parallel"]

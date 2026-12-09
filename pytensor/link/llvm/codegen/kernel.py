@@ -76,9 +76,10 @@ def build_kernel_wrapper(
     b = fn.builder()
     # (generated code has no config: what it links to is in its module)
     ctx, args, n_inputs, n_outputs, _ = fn.params
+    ptarray_size = b.target.ptarray_size
 
     def arg(k: int) -> ir.Value:
-        return b.gep_bytes(args, k * runtime.PTARRAY_SIZE)
+        return b.gep_bytes(args, k * ptarray_size)
 
     def field(p: ir.Value, name: str) -> ir.Value:
         return b.load(ir.ptr, ptarray_field(b, p, name))

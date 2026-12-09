@@ -844,6 +844,32 @@ impl Cx<'_> {
         }
     }
 
+    /// The target's `size_t`: the C type of the sizes and lengths runtime functions
+    /// take (`usize` in Rust), i64 or i32 by the pointer width.
+    fn size_t(&self) -> Ty {
+        Ty::Int(self.m.target.pointer_bits)
+    }
+
+    /// The i64 `v`, a size, as an argument of type `size_t`: truncated on 32-bit
+    /// targets. Code computes sizes in i64 everywhere; only where they are passed to
+    /// the runtime do they take the target's width.
+    fn size_t_arg(&self, v: LLVMValueRef) -> LLVMValueRef {
+        if self.m.target.pointer_bits == 64 {
+            return v;
+        }
+        let t = self.lt(&self.size_t());
+        // SAFETY: `v` is an i64 of this module; a constant stays one (an entry block's
+        // scratch needs a constant size), anything else is truncated where the
+        // builder is.
+        unsafe {
+            if !c::LLVMIsAConstantInt(v).is_null() {
+                c::LLVMConstInt(t, c::LLVMConstIntGetZExtValue(v), 0)
+            } else {
+                c::LLVMBuildTrunc(self.b, v, t, NONAME)
+            }
+        }
+    }
+
     fn call_raw(
         &self,
         fnty: LLVMTypeRef,
@@ -1997,7 +2023,8 @@ impl Cx<'_> {
         self.open()?;
         let m = self.m;
         let i32t = self.lt(&Ty::Int(32));
-        let i64t = self.lt(&Ty::Int(64));
+        // the lengths of `PtStr` are `usize`
+        let size_t = self.lt(&self.size_t());
         let mut fields = vec![
             // SAFETY: integer constants of this module's context.
             unsafe { c::LLVMConstInt(i32t, kind as u64, 0) },
@@ -2022,7 +2049,7 @@ impl Cx<'_> {
             };
             fields.push(g);
             // SAFETY: an integer constant of this module's context.
-            fields.push(unsafe { c::LLVMConstInt(i64t, text.len() as u64, 0) });
+            fields.push(unsafe { c::LLVMConstInt(size_t, text.len() as u64, 0) });
         }
         // SAFETY: a private constant global with the layout of `PtErrorSite`: two i32,
         // then three (pointer, length) pairs.
@@ -2043,12 +2070,13 @@ impl Cx<'_> {
         if ctx.ty != Ty::Ptr || site.ty != Ty::Ptr {
             return err("rt_fail(ctx: ptr, site: ptr)");
         }
-        let (f, fnty) = self.declare_cold("ptl_rt_fail", &[Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Int(64)]);
+        let (f, fnty) =
+            self.declare_cold("ptl_rt_fail", &[Ty::Ptr, Ty::Ptr, Ty::Ptr, self.size_t()]);
         // SAFETY: constants of this module's context.
         let (null, zero) = unsafe {
             (
                 c::LLVMConstNull(self.lt(&Ty::Ptr)),
-                c::LLVMConstInt(self.lt(&Ty::Int(64)), 0, 0),
+                c::LLVMConstInt(self.lt(&self.size_t()), 0, 0),
             )
         };
         let mut raw = [self.v(&ctx)?, self.v(&site)?, null, zero];
@@ -2069,14 +2097,14 @@ impl Cx<'_> {
         );
         let (f, fnty) = self.declare(
             "ptl_rt_alloc",
-            &[Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Ptr],
+            &[Ty::Ptr, self.size_t(), self.size_t(), Ty::Ptr],
             &Ty::Ptr,
             false,
         );
         let mut raw = [
             self.v(&ctx)?,
-            self.v(&nbytes)?,
-            self.v(&align)?,
+            self.size_t_arg(self.v(&nbytes)?),
+            self.size_t_arg(self.v(&align)?),
             self.v(&owner_slot)?,
         ];
         Ok(self.call_raw(fnty, f, &mut raw, &Ty::Ptr).unwrap())
@@ -2105,7 +2133,7 @@ impl Cx<'_> {
         );
         let (f, fnty) = self.declare(
             "ptl_rt_alloc_result",
-            &[Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Ptr, Ty::Ptr],
+            &[Ty::Ptr, self.size_t(), self.size_t(), Ty::Ptr, Ty::Ptr],
             &Ty::Ptr,
             false,
         );
@@ -2120,8 +2148,8 @@ impl Cx<'_> {
         };
         let mut raw = [
             self.v(&ctx)?,
-            self.v(&nbytes)?,
-            self.v(&align)?,
+            self.size_t_arg(self.v(&nbytes)?),
+            self.size_t_arg(self.v(&align)?),
             self.v(&flags)?,
             self.v(&owner)?,
         ];
@@ -2160,7 +2188,7 @@ impl Cx<'_> {
         if at_entry && unsafe { c::LLVMIsAConstantInt(self.raw(&nbytes)?) }.is_null() {
             return err("rt_scratch at_entry needs a constant size");
         }
-        let (f, fnty) = self.declare("ptl_rt_scratch", &[Ty::Ptr, Ty::Int(64)], &Ty::Ptr, false);
+        let (f, fnty) = self.declare("ptl_rt_scratch", &[Ty::Ptr, self.size_t()], &Ty::Ptr, false);
         // Like malloc: new memory of `nbytes` (or null), not reachable through any other
         // pointer, that touches no memory LLVM sees. Its end is `rt_scratch_free`.
         scratch_attrs(self.m, f, ALLOC_UNINITIALIZED, MEM_INACCESSIBLE);
@@ -2175,7 +2203,7 @@ impl Cx<'_> {
                 a("allocsize", (1 << 32) | 0xFFFF_FFFF),
             );
         }
-        let mut raw = [self.v(&ctx)?, self.v(&nbytes)?];
+        let mut raw = [self.v(&ctx)?, self.size_t_arg(self.v(&nbytes)?)];
         if !at_entry {
             return Ok(self.call_raw(fnty, f, &mut raw, &Ty::Ptr).unwrap());
         }
@@ -2337,6 +2365,14 @@ impl Cx<'_> {
 
 #[pymethods]
 impl Builder {
+    /// What the module's code is generated for (`Module.target`): code that depends on
+    /// it reads it here, such as the layout of the kernel ABI's array
+    /// (`Target.ptarray_offsets`).
+    #[getter]
+    fn target(&self, py: Python<'_>) -> PyResult<super::PyTarget> {
+        self.with(py, |cx| Ok(super::PyTarget(cx.m.target.clone())))
+    }
+
     // ------------------------------------------------------------ constants
 
     fn const_int(&self, py: Python<'_>, ty: PyType, value: i128) -> PyResult<Value> {

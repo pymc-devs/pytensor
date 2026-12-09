@@ -8,6 +8,10 @@ use inkwell::targets::{
 use std::sync::{Arc, Once, OnceLock};
 
 static INIT: Once = Once::new();
+
+/// The WebAssembly features of `Target::wasm32`.
+pub const WASM32_FEATURES: &str =
+    "+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint";
 static VECLIB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn init_llvm() {
@@ -88,7 +92,7 @@ impl Target {
     /// runs here and the process has libmvec, else none.
     ///
     /// Fails if LLVM can't generate code for it: the minimal LLVM build only has the
-    /// host's backend.
+    /// host's backend and WebAssembly.
     pub fn new(
         triple: Option<&str>,
         cpu: Option<&str>,
@@ -103,6 +107,10 @@ impl Target {
             None => host_triple.clone(),
         };
         let same_triple = triple == host_triple;
+        if triple.starts_with("wasm") {
+            static WASM: Once = Once::new();
+            WASM.call_once(|| LlvmTarget::initialize_webassembly(&InitializationConfig::default()));
+        }
         let host_cpu = TargetMachine::get_host_cpu_name().to_string();
         let host_features = TargetMachine::get_host_cpu_features().to_string();
         let cpu = match cpu {
@@ -152,6 +160,35 @@ impl Target {
         Ok(target)
     }
 
+    /// WebAssembly with 32-bit pointers, for packages that run in a browser: SIMD and
+    /// the features every current engine has (`wasm-ld` rejects objects whose features
+    /// disagree, so the runtime is built with the same ones).
+    pub fn wasm32() -> Result<Target, String> {
+        Target::new(
+            Some("wasm32-unknown-unknown"),
+            Some("generic"),
+            Some(WASM32_FEATURES),
+            Some(vec![]),
+        )
+    }
+
+    /// The layout of the kernel ABI's array (`abi::PtArray`) for this target: the byte
+    /// offset of each field, and its size. Four pointers, then three i32s, rounded up
+    /// to the pointer size: 48 bytes with 64-bit pointers, 28 with 32-bit ones.
+    pub fn ptarray_layout(&self) -> (Vec<(&'static str, u64)>, u64) {
+        let p = u64::from(self.pointer_bits / 8);
+        let offsets = vec![
+            ("data", 0),
+            ("shape", p),
+            ("strides", 2 * p),
+            ("owner", 3 * p),
+            ("ndim", 4 * p),
+            ("dtype", 4 * p + 4),
+            ("flags", 4 * p + 8),
+        ];
+        (offsets, (4 * p + 12).next_multiple_of(p))
+    }
+
     /// A target machine generating code for it at `opt` (0-3).
     pub fn machine(&self, opt: u32) -> Result<TargetMachine, String> {
         let triple = TargetTriple::create(&self.triple);
@@ -176,15 +213,15 @@ impl Target {
         } else {
             CodeModel::Default
         };
+        // WebAssembly packages are linked statically into a module (side modules, which
+        // would need position-independent code, are for later).
+        let reloc = if self.triple.starts_with("wasm") {
+            RelocMode::Static
+        } else {
+            RelocMode::PIC
+        };
         target
-            .create_target_machine(
-                &triple,
-                &self.cpu,
-                &self.features,
-                level,
-                RelocMode::PIC,
-                code_model,
-            )
+            .create_target_machine(&triple, &self.cpu, &self.features, level, reloc, code_model)
             .ok_or_else(|| format!("could not create a target machine for {}", self.triple))
     }
 }

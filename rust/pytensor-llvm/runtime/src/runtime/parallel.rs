@@ -124,13 +124,14 @@ pub unsafe extern "C" fn rt_parallel_for(
     let base = parent.rng.next_u64();
     let parallel = parent.parallel && runtime().threads() > 1;
     let captures = captures as usize;
-    // SAFETY (both): `body` and `captures` as promised by our caller.
     let failed: Vec<Option<PtCtx>> = if parallel {
+        // SAFETY: `body` and `captures` as promised by our caller.
         on_pool(chunks, |k| unsafe {
             run_chunk(body, captures, n, grain, k, mix(base, k as u64), true)
         })
     } else {
         (0..chunks)
+            // SAFETY: as above.
             .map(|k| unsafe {
                 run_chunk(
                     body,

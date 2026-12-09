@@ -51,6 +51,37 @@ impl PyTarget {
         PyTarget(Target::host().clone())
     }
 
+    /// WebAssembly with 32-bit pointers (`wasm32-unknown-unknown`, with SIMD), for
+    /// packages that run in a browser. Code for it can only be exported.
+    #[staticmethod]
+    fn wasm32() -> PyResult<Self> {
+        Target::wasm32()
+            .map(|t| PyTarget(Arc::new(t)))
+            .map_err(PyValueError::new_err)
+    }
+
+    /// The integer type of C's `size_t` (Rust's `usize`): i64 or i32, by the pointer
+    /// width. Lengths passed to the runtime have it, e.g. those of a kernel loader.
+    #[getter]
+    fn size_t(&self) -> PyType {
+        PyType(Ty::Int(self.0.pointer_bits))
+    }
+
+    /// The byte offset of each field of the kernel ABI's array (`PtArray`) on this
+    /// target: `data`, `shape`, `strides`, `owner` (pointers), `ndim`, `dtype`,
+    /// `flags` (i32), e.g. `{"data": 0, "shape": 8, ...}` with 64-bit pointers.
+    #[getter]
+    fn ptarray_offsets(&self) -> std::collections::HashMap<&'static str, u64> {
+        self.0.ptarray_layout().0.into_iter().collect()
+    }
+
+    /// The size in bytes of the kernel ABI's array on this target: 48 with 64-bit
+    /// pointers, 28 with 32-bit ones.
+    #[getter]
+    fn ptarray_size(&self) -> u64 {
+        self.0.ptarray_layout().1
+    }
+
     #[getter]
     fn triple(&self) -> &str {
         &self.0.triple
