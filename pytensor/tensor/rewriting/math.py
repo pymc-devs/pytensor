@@ -700,6 +700,16 @@ def local_exp_log_nan_switch(fgraph, node):
         x = x.owner.inputs[0]
         old_out = node.outputs[0]
         one = np.asarray(1, dtype=old_out.dtype)
+        # For x = -p, emit p <= 1 instead of -p >= -1 so the upper-bound
+        # rewrite can see p directly.
+        match x.owner_op_and_inputs:
+            case (Elemwise(ps.Neg()), p) | (
+                Elemwise(ps.Mul()),
+                TensorConstant(unique_value=-1),
+                p,
+            ) if p.type == x.type and p.type.numpy_dtype.kind == "f":
+                valid, result = le(p, 1), sub(one, p)
+                return [switch(valid, result, np.asarray(np.nan, old_out.dtype))]
         new_out = switch(ge(x, -1), add(one, x), np.asarray(np.nan, old_out.dtype))
         return [new_out]
 
@@ -718,12 +728,11 @@ def local_exp_log_nan_switch(fgraph, node):
         new_out = switch(ge(x, -1), x, np.asarray(np.nan, old_out.dtype))
         return [new_out]
 
-    # Case for exp(log1mexp(x)) -> 1 - exp(x)
+    # Case for exp(log1mexp(x)) -> -expm1(x)
     if isinstance(prev_op, ps_math.Log1mexp) and isinstance(node_op, ps.Exp):
         x = x.owner.inputs[0]
         old_out = node.outputs[0]
-        one = np.asarray(1, dtype=old_out.dtype)
-        new_out = switch(le(x, 0), sub(one, exp(x)), np.asarray(np.nan, old_out.dtype))
+        new_out = switch(le(x, 0), neg(expm1(x)), np.asarray(np.nan, old_out.dtype))
         return [new_out]
 
     # Case for expm1(log1mexp(x)) -> -exp(x)

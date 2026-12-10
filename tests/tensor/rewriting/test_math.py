@@ -2017,33 +2017,24 @@ class TestExpLog:
         np.testing.assert_almost_equal(f(data_valid), expected)
         assert np.all(np.isnan(f(data_invalid)))
 
-    @pytest.mark.parametrize("exp_op", [exp, expm1])
-    def test_exp_log1mexp(self, exp_op):
-        # exp(log1mexp(x)) -> switch(x <= 0, 1 - exp(x), nan)
-        # expm1(log1mexp(x)) -> switch(x <= 0, - exp(x), nan)
-        data_valid = -np.random.random((4, 3)).astype("float32")
-        data_valid[0, 0] = 0  # edge case
+    def test_exp_log1mexp(self):
+        x = fvector("x")
+        outputs = [exp(log1mexp(x)), expm1(log1mexp(x))]
+
+        result = RewriteTester([x], outputs, include="specialize")
+        valid = x <= np.array([0.0], dtype=np.float32)
+        nan = np.array([np.nan], dtype=np.float32)
+        result.assert_graph(
+            switch(valid, -expm1(x), nan),
+            switch(valid, -exp(x), nan),
+            strict_dtype=True,
+        )
+
+        data_valid = np.array([-0.5, -1e-18, 0.0], dtype=np.float32)
         data_invalid = data_valid + 1
-
-        x = fmatrix()
-        f = function([x], exp_op(log1mexp(x)), mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(
-                node.op.scalar_op, ps.Log | ps.Log1p | ps.Log1mexp | ps.Expm1
-            )
-        ]
-        assert len(ops_graph) == 0
-
-        if exp_op == exp:
-            expected = 1 - np.exp(data_valid)
-        else:
-            expected = -np.exp(data_valid)
-        np.testing.assert_almost_equal(f(data_valid), expected)
-        assert np.all(np.isnan(f(data_invalid)))
+        expected = [-np.expm1(data_valid), -np.exp(data_valid)]
+        result.assert_close([data_valid], expected, rtol=1e-6)
+        result.assert_close([data_invalid], [np.nan, np.nan])
 
     @pytest.mark.parametrize("cast_policy", ["custom", "numpy+floatX"])
     @pytest.mark.parametrize("exp_op", [exp, expm1])
