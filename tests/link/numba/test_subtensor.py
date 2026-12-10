@@ -489,3 +489,43 @@ def test_AdvancedIncSubtensor(
             x_orig = x.copy()
             fn(x, y)
             assert not np.all(x == x_orig)
+
+
+@pytest.mark.parametrize(
+    "y_view",
+    [None, np.s_[3:], np.s_[::2], np.s_[::-1]],
+    ids=["contiguous", "unit_stride", "strided", "reversed"],
+)
+@pytest.mark.parametrize(
+    "x_shape, indices",
+    [
+        ((5, 6), ([0, 4, 0, 2, 4, 1, 0],)),
+        ((5, 9), ([0, 4, 0, 2, 4, 1, 0], slice(3, None))),
+        ((5, 3, 6), ([0, 4, 0, 2, 4, 1, 0], [2, 0, 2, 1, 0, 1, 2])),
+        ((5, 2, 6), ([0, 4, 0, 2, 4, 1, 0],)),
+        ((9, 5), (slice(3, None), [0, 4, 0, 2, 4, 1, 0])),
+    ],
+    ids=["matrix", "column_slice", "two_indices", "tensor3", "last_axis"],
+)
+@pytest.mark.parametrize("inplace", (False, True))
+def test_AdvancedIncSubtensor_value_layout(y_view, x_shape, indices, inplace):
+    # Views are typed as non-contiguous, whatever the stride of their last axis
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=x_shape)
+    y_shape = x[indices].shape
+    if y_view is None:
+        y = rng.normal(size=y_shape)
+    else:
+        wide_y = rng.normal(size=(*y_shape[:-1], 2 * y_shape[-1] + 3))
+        y = wide_y[..., y_view][..., : y_shape[-1]]
+        assert not y.flags.c_contiguous
+
+    x_pt = pt.as_tensor(x).type("x")
+    y_pt = pt.tensor("y", shape=y.shape)
+    mode = (numba_inplace_mode if inplace else numba_mode).including("specialize")
+    for write in (inc_subtensor, set_subtensor):
+        out_pt = write(x_pt[indices], y_pt, inplace=inplace)
+        assert isinstance(out_pt.owner.op, AdvancedIncSubtensor)
+        compare_numba_and_py(
+            [x_pt, y_pt], out_pt, [x, y], numba_mode=mode, inplace=inplace
+        )
