@@ -1,3 +1,4 @@
+import argparse
 import logging
 import os
 import shutil
@@ -31,81 +32,80 @@ def remove_extra_caches(base_compiledir: Path) -> None:
     clear_generated_src()
 
 
-def print_help(exit_status):
-    stream = sys.stderr if exit_status else sys.stdout
-    if exit_status:
-        print(f'command "{" ".join(sys.argv)}" not recognized', file=stream)
-    print(
-        'Type "pytensor-cache" to print the cache location\n'
-        'Type "pytensor-cache help" to print this help\n'
-        'Type "pytensor-cache clear" to erase the cache\n'
-        'Type "pytensor-cache list" to print the cache content\n'
-        'Type "pytensor-cache unlock" to unlock the cache directory\n'
-        'Type "pytensor-cache cleanup" to delete keys in the old format/code version\n'
-        'Type "pytensor-cache purge" to force deletion of the cache directory\n'
-        'Type "pytensor-cache basecompiledir" to print the parent of the cache directory\n'
-        'Type "pytensor-cache basecompiledir list" to print the content of the base compile dir\n'
-        'Type "pytensor-cache basecompiledir purge" to remove everything in the base compile dir, '
-        "that is, erase ALL cache directories",
-        file=stream,
-    )
-    sys.exit(exit_status)
-
-
 def main():
-    if len(sys.argv) == 1:
+    parser = argparse.ArgumentParser(
+        prog="pytensor-cache",
+        description="Manage the PyTensor cache. Run without a command to print its location.",
+    )
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("list", help="Print the cache contents")
+    commands.add_parser("clear", help="Erase the cache")
+    commands.add_parser(
+        "cleanup", help="Delete keys from older formats or code versions"
+    )
+    commands.add_parser("purge", help="Force deletion of the cache directory")
+    commands.add_parser("unlock", help="Unlock the cache directory")
+    commands.add_parser("help", help="Print this help")
+    base_parser = commands.add_parser(
+        "basecompiledir",
+        help="Manage the base compile directory",
+        description="Run without a subcommand to print the parent of the cache directory.",
+    )
+    base_commands = base_parser.add_subparsers(dest="base_command")
+    base_commands.add_parser(
+        "list", help="Print the contents of the base compile directory"
+    )
+    base_purge_help = "Remove everything in the base compile directory, including all cache directories"
+    base_commands.add_parser("purge", help=base_purge_help, description=base_purge_help)
+
+    args = parser.parse_args()
+
+    if args.command is None:
         print(config.compiledir)
-    elif len(sys.argv) == 2:
-        if sys.argv[1] == "help":
-            print_help(exit_status=0)
-        if sys.argv[1] == "clear":
-            # We skip the refresh on module cache creation because the refresh will
-            # be done when calling clear afterwards.
-            cache = get_module_cache(init_args=dict(do_refresh=False))
-            cache.clear(
-                unversioned_min_age=-1, clear_base_files=True, delete_if_problem=True
+    elif args.command == "help":
+        parser.print_help()
+        parser.exit()
+    elif args.command == "clear":
+        # We skip the refresh on module cache creation because the refresh will
+        # be done when calling clear afterwards.
+        cache = get_module_cache(init_args=dict(do_refresh=False))
+        cache.clear(
+            unversioned_min_age=-1, clear_base_files=True, delete_if_problem=True
+        )
+
+        # Print a warning if some cached modules were not removed, so that the
+        # user knows he should manually delete them, or call
+        # pytensor-cache purge, # to properly clear the cache.
+        items = list(Path(cache.dirname).glob("tmp*"))
+        if items:
+            _logger.warning(
+                "There remain elements in the cache dir that you may "
+                f"need to erase manually. The cache dir is:\n  {config.compiledir}\n"
+                'You can also call "pytensor-cache purge" to '
+                "remove everything from that directory."
             )
+            _logger.debug(f"Remaining elements ({len(items)}): {items}")
+        remove_extra_caches(config.base_compiledir)
 
-            # Print a warning if some cached modules were not removed, so that the
-            # user knows he should manually delete them, or call
-            # pytensor-cache purge, # to properly clear the cache.
-            items = list(Path(cache.dirname).glob("tmp*"))
-            if items:
-                _logger.warning(
-                    "There remain elements in the cache dir that you may "
-                    f"need to erase manually. The cache dir is:\n  {config.compiledir}\n"
-                    'You can also call "pytensor-cache purge" to '
-                    "remove everything from that directory."
-                )
-                _logger.debug(f"Remaining elements ({len(items)}): {items}")
-            remove_extra_caches(config.base_compiledir)
-
-        elif sys.argv[1] == "list":
-            pytensor.compile.compiledir.print_compiledir_content()
-        elif sys.argv[1] == "cleanup":
-            pytensor.compile.compiledir.cleanup()
-            cache = get_module_cache(init_args=dict(do_refresh=False))
-            cache.clear_old()
-        elif sys.argv[1] == "unlock":
-            pytensor.compile.compilelock.force_unlock(config.compiledir)
-            print("Lock successfully removed!")
-        elif sys.argv[1] == "purge":
-            pytensor.compile.compiledir.compiledir_purge()
-            remove_extra_caches(config.base_compiledir)
-        elif sys.argv[1] == "basecompiledir":
-            # Simply print the base_compiledir
-            print(pytensor.config.base_compiledir)
-        else:
-            print_help(exit_status=1)
-    elif len(sys.argv) == 3 and sys.argv[1] == "basecompiledir":
-        if sys.argv[2] == "list":
+    elif args.command == "list":
+        pytensor.compile.compiledir.print_compiledir_content()
+    elif args.command == "cleanup":
+        pytensor.compile.compiledir.cleanup()
+        cache = get_module_cache(init_args=dict(do_refresh=False))
+        cache.clear_old()
+    elif args.command == "unlock":
+        pytensor.compile.compilelock.force_unlock(config.compiledir)
+        print("Lock successfully removed!")
+    elif args.command == "purge":
+        pytensor.compile.compiledir.compiledir_purge()
+        remove_extra_caches(config.base_compiledir)
+    elif args.command == "basecompiledir":
+        if args.base_command is None:
+            print(config.base_compiledir)
+        elif args.base_command == "list":
             pytensor.compile.compiledir.basecompiledir_ls()
-        elif sys.argv[2] == "purge":
+        elif args.base_command == "purge":
             pytensor.compile.compiledir.basecompiledir_purge()
-        else:
-            print_help(exit_status=1)
-    else:
-        print_help(exit_status=1)
 
 
 if __name__ == "__main__":
