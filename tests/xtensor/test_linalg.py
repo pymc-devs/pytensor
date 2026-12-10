@@ -10,11 +10,9 @@ from xarray import DataArray
 from xarray_einstats.linalg import (
     cholesky as xr_cholesky,
 )
-from xarray_einstats.linalg import (
-    solve as xr_solve,
-)
 
 from pytensor.xtensor.linalg import cholesky, solve
+from pytensor.xtensor.math import dot
 from pytensor.xtensor.type import xtensor
 from tests.xtensor.util import check_vectorization, xr_assert_allclose, xr_function
 
@@ -36,44 +34,36 @@ def test_cholesky():
     )
 
 
-def test_solve_vector_b():
-    a = xtensor("a", dims=("city", "country", "galaxy"), shape=(None, 4, 1))
-    b = xtensor("b", dims=("city", "planet"), shape=(None, 2))
-    x = solve(a, b, dims=["country", "city"])
-    assert x.type.dims == ("galaxy", "planet", "country")
-    # Core Solve doesn't make use of the fact A must be square in the static shape
-    assert x.type.shape == (1, 2, None)
+@pytest.mark.parametrize("b_ndim", [1, 2])
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_solve(b_ndim, reverse_order):
+    a = xtensor("a", dims=("recipes", "ingredients", "book"), shape=(None, 4, 1))
+    matrix_dims = ("ingredients", "recipes")
+    if reverse_order:
+        matrix_dims = matrix_dims[::-1]
 
-    fn = xr_function([a, b], x)
+    if b_ndim == 1:
+        b = xtensor("b", dims=("recipes", "week"), shape=(None, 2))
+        x = solve(a, b, dims=matrix_dims)
+        assert x.type.dims == ("book", "week", "ingredients")
+        assert x.type.shape == (1, 2, None)
+        b_test_shape = (4, 2)
+    else:
+        b = xtensor("b", dims=("menu", "recipes", "week"), shape=(5, None, 2))
+        x = solve(a, b, dims=(*matrix_dims, "menu"))
+        assert x.type.dims == ("book", "week", "ingredients", "menu")
+        assert x.type.shape == (1, 2, None, 5)
+        b_test_shape = (5, 4, 2)
 
-    rng = np.random.default_rng(25)
-    a_test = DataArray(rng.random(size=(4, 4, 1)), dims=a.type.dims)
-    b_test = DataArray(rng.random(size=(4, 2)), dims=b.type.dims)
-
-    xr_assert_allclose(
-        fn(a_test, b_test),
-        xr_solve(a_test, b_test, dims=["country", "city"]),
-    )
-
-
-def test_solve_matrix_b():
-    a = xtensor("a", dims=("city", "country", "galaxy"), shape=(None, 4, 1))
-    b = xtensor("b", dims=("district", "city", "planet"), shape=(5, None, 2))
-    x = solve(a, b, dims=["country", "city", "district"])
-    assert x.type.dims == ("galaxy", "planet", "country", "district")
-    # Core Solve doesn't make use of the fact A must be square in the static shape
-    assert x.type.shape == (1, 2, None, 5)
-
-    fn = xr_function([a, b], x)
+    fn = xr_function([a, b], dot(a, x, dim="ingredients"))
 
     rng = np.random.default_rng(25)
     a_test = DataArray(rng.random(size=(4, 4, 1)), dims=a.type.dims)
-    b_test = DataArray(rng.random(size=(5, 4, 2)), dims=b.type.dims)
+    b_test = DataArray(rng.random(size=b_test_shape), dims=b.type.dims)
 
-    xr_assert_allclose(
-        fn(a_test, b_test),
-        xr_solve(a_test, b_test, dims=["country", "city", "district"]),
-    )
+    recovered = fn(a_test, b_test)
+    expected = b_test.expand_dims(book=1).transpose(*recovered.dims)
+    xr_assert_allclose(recovered, expected)
 
 
 def test_cholesky_string_dims():
