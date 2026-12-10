@@ -412,13 +412,11 @@ class RewriteTester:
        out the expected graph is harder, but it makes the test explicit about
        *exactly* what the rewrite should produce.
 
-    2. **Numerical equivalence** — the original and rewritten graphs produce
-       the same values when evaluated.  This is an independent safety net: a
-       graph can look structurally correct yet compute something subtly
-       different from the original (e.g. operand order swapped in a
-       non-commutative Op).  Both graphs are compiled with ``optimizer=None``
-       so no further rewrites can mask a problem.  If you are confident the
-       structural check is sufficient, the numerical check can be skipped.
+    2. **Numerical behavior** — use ``assert_eval`` to compare the original and
+       rewritten graphs. For stability rewrites, use ``assert_close`` with
+       reference values when the original graph loses precision or overflows.
+       Graphs are compiled with ``optimizer=None`` so no further rewrites can
+       mask a problem.
 
     Example — canonicalize removes redundant transposes (``x.T.T → x``)::
 
@@ -563,6 +561,15 @@ class RewriteTester:
                 rtol=rtol or 1e-7,
                 atol=atol or 0,
                 err_msg=f"Output {i} mismatch between original and rewritten graph",
+            )
+
+    def assert_close(self, inputs, expected, *, rtol=1e-7, atol=0):
+        """Evaluate the rewritten graph and compare to one expected value per output."""
+        __tracebackhide__ = True
+        actual = self.rewr_fn(*inputs)
+        for i, (value, reference) in enumerate(zip(actual, expected, strict=True)):
+            np.testing.assert_allclose(
+                value, reference, rtol=rtol, atol=atol, err_msg=f"Rewritten output {i}"
             )
 
     def assert_graph(self, *expected_outputs, strict_dtype=False, **kwargs):

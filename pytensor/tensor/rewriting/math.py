@@ -1054,45 +1054,38 @@ def local_mul_pow_to_pow_add(fgraph, node):
 @register_canonicalize
 @node_rewriter([add, sub])
 def local_expm1(fgraph, node):
-    """Detect ``exp(a) - 1`` or ``-1 + exp(a)`` and convert them to ``expm1(a)``."""
+    """Use expm1 to preserve small differences between an exponential and one.
+
+    exp(x) - 1 -> expm1(x)
+    -1 + exp(x) -> expm1(x)
+    1 - exp(x) -> -expm1(x)
+    """
     if len(node.inputs) != 2:
         # TODO: handle more than two inputs in add
         return None
 
-    if isinstance(node.op.scalar_op, ps.Sub):
-        exp_x, other_inp = node.inputs
-        if not (
-            exp_x.owner
-            and isinstance(exp_x.owner.op, Elemwise)
-            and isinstance(exp_x.owner.op.scalar_op, ps.Exp)
-            and get_underlying_scalar_constant_value(
-                other_inp, raise_not_constant=False
-            )
-            == 1
-        ):
-            return None
-    else:
-        # Try both orders
-        other_inp, exp_x = node.inputs
-        for i in range(2):
-            if i == 1:
-                other_inp, exp_x = exp_x, other_inp
-            if (
-                exp_x.owner
-                and isinstance(exp_x.owner.op, Elemwise)
-                and isinstance(exp_x.owner.op.scalar_op, ps.Exp)
-                and get_underlying_scalar_constant_value(
-                    other_inp, raise_not_constant=False
+    subtraction = isinstance(node.op.scalar_op, ps.Sub)
+    # The operand opposite exp(x) is 1 for subtraction and -1 for addition.
+    offset = 1 if subtraction else -1
+    # Try exp(x) - 1 first for subtraction and -1 + exp(x) first for addition.
+    exp_indices = (0, 1) if subtraction else (1, 0)
+    for index in exp_indices:
+        match node.inputs[index].owner_op_and_inputs:
+            case Elemwise(ps.Exp()), x if (
+                get_underlying_scalar_constant_value(
+                    node.inputs[1 - index], raise_not_constant=False
                 )
-                == -1
+                == offset
             ):
-                break
-        else:  # no break
-            return None
-
-    [x] = exp_x.owner.inputs
-    new_out = expm1(x)
-    return [broadcast_like_elemwise(new_out, node, fgraph=fgraph, stack_trace=True)]
+                result = expm1(x)
+                if subtraction and index == 1:
+                    result = neg(result)
+                return [
+                    broadcast_like_elemwise(
+                        result, node, fgraph=fgraph, stack_trace=True
+                    )
+                ]
+    return None
 
 
 @register_specialize

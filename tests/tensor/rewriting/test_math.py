@@ -4540,20 +4540,19 @@ def test_local_expm1():
     z = exp(x) - 2.0
     t = exp(x) - x
     s = exp(u) - np.ones((4, 3)).astype(config.floatX)
-    MODE = get_default_mode().including("local_expm1")
-    f = function([x], y, mode=MODE)
+    MODE = get_default_mode().including("local_expm1").excluding("fusion")
+    result = RewriteTester([x], [y, 1.0 - exp(x)])
     g = function([x], z, mode=MODE)
     h = function([x], t, mode=MODE)
     r = function([u], s, mode=MODE)
     x_val = np.random.random((4, 3)).astype(config.floatX)
-    f_val = f(x_val)
-    f_test = function([x], expm1(x), mode=MODE)
-
-    utt.assert_allclose(f_val, f_test(x_val))
+    x_val[0, 0] = -1e-18
+    expected = np.expm1(x_val)
+    result.assert_close([x_val], [expected, -expected], rtol=1e-6)
 
     assert any(
         isinstance(n.op, Elemwise) and isinstance(n.op.scalar_op, ps.basic.Expm1)
-        for n in f.maker.fgraph.toposort()
+        for n in result.rewr_fg.apply_nodes
     )
 
     assert not any(
