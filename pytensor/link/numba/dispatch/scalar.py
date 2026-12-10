@@ -28,6 +28,8 @@ from pytensor.scalar.basic import (
     Composite,
     Identity,
     IntDiv,
+    Maximum,
+    Minimum,
     Mul,
     Pow,
     Reciprocal,
@@ -286,6 +288,36 @@ def numba_funcify_IntDiv(op, node, **kwargs):
         return x // y
 
     return floor_div, scalar_op_cache_key(op, cache_version=2)
+
+
+@register_scalar_funcify(Maximum)
+def numba_funcify_Maximum(op, node, **kwargs):
+    # Numba's np.maximum computes int64 with float32 in float32
+    out_dtype = np.dtype(node.outputs[0].type.dtype)
+
+    @numba_basic.numba_njit
+    def maximum(x, y):
+        return np.maximum(
+            numba_basic.direct_cast(x, out_dtype),
+            numba_basic.direct_cast(y, out_dtype),
+        )
+
+    return maximum, scalar_op_cache_key(op, out_dtype=str(out_dtype))
+
+
+@register_scalar_funcify(Minimum)
+def numba_funcify_Minimum(op, node, **kwargs):
+    # Numba's np.minimum computes int64 with float32 in float32
+    out_dtype = np.dtype(node.outputs[0].type.dtype)
+
+    @numba_basic.numba_njit
+    def minimum(x, y):
+        return np.minimum(
+            numba_basic.direct_cast(x, out_dtype),
+            numba_basic.direct_cast(y, out_dtype),
+        )
+
+    return minimum, scalar_op_cache_key(op, out_dtype=str(out_dtype))
 
 
 @register_scalar_funcify(Switch)

@@ -173,6 +173,21 @@ def test_float_floor_div_mixed_dtypes():
     compare_numba_and_py([x, y], pt.floor_div(x, y), [x_test, y_test])
 
 
+@pytest.mark.parametrize("op", [pt.maximum, pt.minimum])
+def test_maximum_minimum_mixed_dtypes(op):
+    x = pt.lvector("x")
+    y = pt.fvector("y")
+    # NumPy promotes both operands to float64, preserving 2**24 + 1 exactly.
+    x_test = np.array([2**24 + 1, -(2**24) - 1], dtype="int64")
+    y_test = np.array([1.0, -1.0], dtype="float32")
+    compare_numba_and_py(
+        [x, y],
+        [op(x, y), op(y, x)],
+        [x_test, y_test],
+        assert_fn=np.testing.assert_equal,
+    )
+
+
 @pytest.mark.parametrize("composite", (False, True))
 def test_isnan(composite):
     # Testing with tensor just to make sure Elemwise does not revert the scalar behavior of fastmath
