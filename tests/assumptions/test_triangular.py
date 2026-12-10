@@ -1,5 +1,7 @@
+import numpy as np
 import pytest
 
+import pytensor
 import pytensor.tensor as pt
 from pytensor.assumptions import (
     DIAGONAL,
@@ -8,6 +10,7 @@ from pytensor.assumptions import (
     FactState,
 )
 from pytensor.assumptions.specify import assume
+from pytensor.compile.mode import Mode
 from pytensor.tensor.basic import alloc_diag
 from tests.assumptions.conftest import make_fgraph
 
@@ -62,6 +65,58 @@ def test_kron_of_eyes_is_triangular(key):
     k = pt.linalg.kron(pt.eye(3), pt.eye(4))
     _, af = make_fgraph(k)
     assert af.check(k, key)
+
+
+@pytest.mark.parametrize("key", [LOWER_TRIANGULAR, UPPER_TRIANGULAR])
+def test_block_diag_of_square_eyes_is_triangular(key):
+    bd = pt.linalg.block_diag(pt.eye(2), pt.eye(3))
+    _, af = make_fgraph(bd)
+    assert af.check(bd, key)
+
+
+@pytest.mark.parametrize("key", [LOWER_TRIANGULAR, UPPER_TRIANGULAR])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(
+            pt.linalg.block_diag(pt.eye(1, 2), pt.eye(3, 2)),
+            id="block_diag_rectangular",
+        ),
+        pytest.param(
+            pt.linalg.kron(pt.eye(2, 3), pt.eye(3, 2)),
+            id="kron_rectangular",
+        ),
+        pytest.param(
+            pt.linalg.kron(pt.eye(2), pt.eye(3, 2)),
+            id="kron_rectangular_rhs",
+        ),
+    ],
+)
+def test_rectangular_block_diag_and_kron_not_inferred_triangular(expr, key):
+    _, af = make_fgraph(expr)
+    assert af.get(expr, key) == FactState.UNKNOWN
+
+
+def test_solve_with_rectangular_block_diag_matches_unoptimized():
+    x = pt.matrix("x", dtype="float64", shape=(3, 2))
+    a = pt.eye(4) + pt.linalg.block_diag(pt.eye(1, 2), x * pt.eye(3, 2))
+    solution = pt.linalg.solve(a, pt.ones(4))
+
+    f_unopt = pytensor.function([x], solution, mode=Mode("py", None))
+    f_opt = pytensor.function([x], solution, mode=Mode("py", "fast_run"))
+    x_val = np.ones((3, 2))
+    np.testing.assert_allclose(f_opt(x_val), f_unopt(x_val))
+
+
+def test_solve_with_rectangular_kron_matches_unoptimized():
+    x = pt.matrix("x", dtype="float64", shape=(3, 2))
+    a = pt.eye(6) + pt.linalg.kron(pt.eye(2, 3), x * pt.eye(3, 2))
+    solution = pt.linalg.solve(a, pt.ones(6))
+
+    f_unopt = pytensor.function([x], solution, mode=Mode("py", None))
+    f_opt = pytensor.function([x], solution, mode=Mode("py", "fast_run"))
+    x_val = np.ones((3, 2))
+    np.testing.assert_allclose(f_opt(x_val), f_unopt(x_val))
 
 
 @pytest.mark.parametrize(
