@@ -7,9 +7,9 @@ incompatibly without notice, and it is not ready for real work. PyTensor warns t
 first time a function is compiled with it.
 :::
 
-This tutorial implements a new op for the LLVM backend, start to finish. It first
-introduces the interface the implementation is written with, `pytensor_llvm.ir`, and
-then uses it for a small tensor op and a scalar op, and explains layouts (what the
+This tutorial implements a new op for the LLVM backend. It
+introduces the llvm interface the backend uses, `pytensor_llvm.ir`, and
+then implements a small tensor op and a scalar op. It explains layouts (what the
 backend knows about the strides of each array, and how an op takes part in that),
 views and writing over inputs, temporary memory and random variables.
 See {ref}`libdoc_link_llvm_getting_started` for installation and the test command.
@@ -20,11 +20,12 @@ only shows how to use them.
 
 A node of the graph runs in one of three ways:
 
-* **Generated code**: an emitter, registered with `llvm_emit`, writes LLVM IR for the
-  node. The code is specialized to the node's dtypes, static shapes and layouts, and
-  several nodes can be compiled into one function. This is what the tutorial covers,
-  and what most ops should use.
-* **A Rust kernel** (`kernels/rust.py`): precompiled code that looks at its arguments
+* **Generated code**: an emitter, registered with `llvm_emit`. It writes LLVM IR
+  for the node. The code is specialized to the node's dtypes, static shapes and
+  layouts, and several nodes can be compiled into one function. This is what the
+  tutorial covers, and what most ops should use.
+* **A Rust kernel** (`kernels/rust.py`): precompiled code that looks at its
+  arguments
   when it runs. For ops whose work is a library call (a Cholesky factorization, a
   sort), where there is nothing to specialize.
 * **A numba kernel**: PyTensor's numba implementation of the op, called through a
@@ -32,13 +33,13 @@ A node of the graph runs in one of three ways:
   graph with an op the backend doesn't know still runs. It costs numba's compile time
   and the op can't be compiled together with its neighbors.
 
-It is the same wherever the node is: the op's emitter runs it if it supports the node,
-else the fallback emitter, whose code calls its Rust kernel, else numba. An emitter can call an existing
-implementation itself for some of its nodes, as Dot's calls faer for large products.
+An emitter can also call an existing implementation itself for some of its
+nodes, as Dot's calls faer for large products, which is implemented as a Rust
+kernel.
 
-An op whose emitter handles only some of its nodes says which with a check,
-`llvm_supports`, and the fallback runs the others. Supporting only the
-easy cases of an op is therefore fine.
+If an llvm emitter can only handle some of the nodes of an op, it must declare
+that in a `llvm_supports` function. The backend will then fall back to other
+implementations like numba for the nodes it can't handle.
 
 ## 2. The builder
 
@@ -82,18 +83,16 @@ What happened:
 
 * A `Module` holds functions. `module.function(name, parameter types, return type)`
   declares one, and `function.builder()` gives the builder for its body.
-* Each builder method appends one instruction and returns its result, a `Value`. Python
-  runs once, while the code is *generated*; the values are what the generated code
-  computes later. `b.fmul(value, value)` multiplies nothing now.
-* `b.fold(n, init, body)` is a loop with carried values. It calls `add_square` once, to
-  generate the loop body, with the loop index and the carried value, and returns the
-  values after the loop.
+* Each builder method appends one instruction and returns its result, a `Value`.
+  Such a value is the compile time representation of a runtime value, just as a
+  pytensor Tensor.
+* * `b.fold(n, init, body)` is a loop with carried values. It calls `add_square`
+  once, to generate the loop body, with the loop index and the carried value,
+  and returns the values after the loop.
 * `module.compile()` verifies, optimizes and compiles the module and loads it into the
-  process; `compiled.address(name)` is the function's address. A compiled module is
-  closed: nothing can be added to it.
+  process; `compiled.address(name)` is the function's address.
 
-`module.ir()` is the module as LLVM IR text, the first thing to look at when something
-misbehaves. Before `compile()` it is what the builder wrote.
+`module.ir()` is the module as LLVM IR text representing the code we generated.
 
 ```python
 print(unoptimized)
@@ -115,14 +114,13 @@ fold:                                             ; preds = %fold, %body
   ...
 ```
 
-The flags on `fmul` and `fadd` are the fast-math flags the backend uses by default
-(`Module(name, fastmath=False)` and the linker option `fastmath` turn them off).
+The flags on `fmul` and `fadd` are the fast-math flags the backend uses by
+default. This can be controlled through the `fastmath` flag to the `Model`
+constructor, or in the llvm backend at large as a linker option.
 
-The compiled module keeps both versions of its IR: `compiled.ir` as it was generated,
-and `compiled.optimized_ir()` after the optimization pipeline (here: a vectorized
-loop), which is what the machine code is made from. The optimized IR is computed when
-asked for. (After `compile()` the module itself is closed and its `ir()` may have been
-optimized.)
+The compiled module keeps both versions of its IR: `compiled.ir` as it was
+generated, and `compiled.optimized_ir()` after the optimization pipeline, which
+corresponds closely to the generated machine code.
 
 ```python
 optimized = compiled.optimized_ir()
@@ -143,7 +141,8 @@ optimized = compiled.optimized_ir()
 | Vectors | `ir.Type.vector(ir.f64, 4)`; float arithmetic on vectors; `b.splat(x, 4)`, `b.extract_element(v, i)`, `b.insert_element(v, x, i)`, `b.reduce_fadd(v)`, `b.intrinsic(ir.Intrinsic.FmulAdd, [x, y, acc])`; `ir.target_simd()` (rarely needed: LLVM vectorizes loops) |
 | Control flow | `with b.loop(n) as i:`, `with b.if_(cond):`, `with b.else_():`, `b.fold(n, init, body)`, `b.if_else(cond, then, else_)`, `b.ret(value)` |
 
-Five things are worth knowing before writing an emitter.
+Here are a few things worth knowing about llvm and our wrapper when writing
+emitters.
 
 **Integers have no sign, and floats have their own instructions.** An `i64` is 64 bits;
 whether it is signed is decided by the instruction (`sdiv` or `udiv`, `slt` or `ult`).
@@ -191,9 +190,10 @@ assert repr(b.mul(i, 1)) == repr(i)  # no instruction: this is `i`
 assert b.add(i, 1).const_int is None
 ```
 
-This matters because the lengths of an array with a static shape are constants. An
-emitter can do its index arithmetic without thinking about it, and ask `.const_int`
-when it wants to generate different code for a known size.
+This matters because the lengths of an array with a static shape are constants.
+An emitter can do its index arithmetic without worrying if the values are
+compile time constants or not, and ask `.const_int` when it wants to generate
+different code for a known size.
 
 **A value is not a Python condition.** `if b.slt(i, n):` would test a Python object,
 which is always true. A decision the generated code must make is a `b.select`, or a
@@ -241,8 +241,7 @@ class CumMax(Op):
 cummax = CumMax()
 ```
 
-The backend doesn't know it. With the numba fallback switched off, which is how the
-backend's own tests run, compiling fails:
+With the numba fallback switched off compiling fails:
 
 ```python
 LLVM = get_mode("LLVM")
@@ -276,11 +275,18 @@ def _(op, node, cg, inputs, outputs): ...
   * `a.layout`: what is known about the strides while generating (section 5).
 
   Inputs must not be written.
-* `outputs` has one entry per output, to be filled. For a tensor,
-  `outputs[k].allocate(shape)` returns the `Array` to write: either memory the caller
-  provides (static shapes), or memory allocated here with that shape. The emitter
-  doesn't need to know which. (An op whose `view_map` lets an output be a view of an
-  input can hand over a view instead; section 5.)
+* `outputs` has one entry per output that has to be filled. For a tensor it is a
+  `TensorOutput`:
+  * `allocate(shape)` returns the `Array` to write: either memory the caller provides
+    (static shapes), or memory allocated here with that shape. The emitter doesn't
+    need to know which.
+  * `set_view(array)` makes `array`, a view of an input, the result, where the op's
+    `view_map` allows it (section 5).
+  * `may_overwrite(x)` and `overwrite(x)` put the result into the memory of input `x`,
+    where the op's `destroy_map` allows it (section 5).
+
+  A ScalarType output gets a `ScalarOutput` instead, with `set(value)`, and an output
+  without data, such as a random generator, gets `None`.
 
 Elements are read and written through the array:
 
@@ -293,8 +299,7 @@ Elements are read and written through the array:
 * `a.ptr(b, i, j)` is the address of an element.
 
 Indices are `i64` values or Python ints, one per axis. All four follow the strides, so
-they work for any view, and none checks bounds. Use them and not `b.load`: a bool is a
-byte in memory and an `i1` in a register, and they know.
+they work for any view, and none checks bounds. Use them and not `b.load`.
 
 ### The emitter
 
@@ -449,11 +454,9 @@ cg.check(b.sgt(n, 0), "CumMax of an empty vector")
 
 and calling the function with an empty vector would raise an error with that message. A check on a constant that holds generates nothing.
 
-Conditions known while generating are ordinary Python. An emitter doesn't decline a
-node while generating it, though: whether it can is asked before, when the planner
-chooses how the node runs. An emitter that handles only some nodes registers a check,
-which looks at the node alone (not at layouts); the default only asks that every input
-and output has a type the backend supports:
+An emitter can not decline generating code while it runs. If it is only able to
+generate code under some conditions, it has to declare that in a `llvm_supports`
+function.
 
 ```py
 from pytensor.link.llvm.registry import llvm_supports, supported_types
@@ -566,14 +569,14 @@ rows = Layout.make((None, None), order=(0, 1), strides=(DYNAMIC, PACKED))
 assert [str(c), str(unknown), str(fortran), str(rows)] == [
     "C",
     "[?, ?]",
-    "[P0, P1]",
+    "F",
     "[?, P0]",
 ]
 ```
 
 The printed form is what program dumps show: `C`, or one entry per axis, where `?` is
 dynamic, a number is a static stride in bytes, and `P0`, `P1`, ... are the packed axes
-counted from the innermost. `[P0, P1]` is Fortran order: axis 0 is the innermost.
+counted from the innermost. `F` is Fortran order: axis 0 is the innermost.
 `[?, P0]` describes rows that are contiguous while nothing is known about the step from
 row to row. The first argument of `Layout.make` is the static shape (`None` for unknown
 lengths); an axis of static length 1 never matters for addressing and is always packed.
@@ -606,8 +609,7 @@ without looking at its strides, so a wrong claim gives wrong results, not an err
   aren't, and the C API rejects them.
 * Numba kernels allocate their outputs C-contiguous.
 
-A value has the layout whatever makes it declares (section "What an op says about its
-outputs" below); the planner records it as it plans each node, and
+A value has the layout whatever makes it declares (section "Views" below); the planner records it as it plans each node, and
 `f.maker.linker.program.dump()` shows every value's. For a matrix `A`:
 
 | | input unknown | input C-contiguous |
@@ -686,48 +688,22 @@ For loops that visit every element of several arrays, `cg.for_each(shape, arrays
 body)` does exactly this: it picks a flat loop when the layouts allow it, a nest when
 they rule it out, and generates both with a check when they leave it open.
 
-### What an op says about its outputs
+### Reusing memory
 
-Most of what the backend needs to know about an output, the op already says:
-
-* its `view_map` lists the inputs the output may be a view of;
-* its `destroy_map` lists the input the output may overwrite.
-
-The one thing it doesn't say is the output's layout. An implementation declares that
-with `llvm_layout(op, node, input_layouts, ctx)`, which returns one layout per tensor
-output (`ctx` holds what else it may use, such as `ctx.plan_graph`, with which an
-OpFromGraph's plans its graph). The default, `default_layouts(node)`, is C-contiguous
-new memory, and nothing known for a view. New memory has the layout declared, which
-must be packed; an output that may be a view can declare less, and where it is a copy
-the copy is packed in a layout that implies it. `CumMax` didn't need one.
-
-From these, the planner works out each output's layout and how it is passed, and the
-emitter gets a `TensorOutput` per tensor output:
-
-| the emitter calls | for | does |
-|---|---|---|
-| `allocate(shape)` | new memory (once per output) | returns memory in the output's layout: the caller's, or new |
-| `set_view(array)` | an output the `view_map` lists | makes `array` the result, with the output's layout |
-| `may_overwrite(x)` | an output the `destroy_map` lists | says whether the result may go into `x`'s memory |
-| `overwrite(x)` | the same, where `may_overwrite(x)` | makes `x`'s memory the result, and returns it |
-
-ScalarType outputs get a `ScalarOutput` (`set(value)`), and outputs without data get
-None.
+`CumMax` got its output from `allocate`: new memory. An output can also be a
+view of an input, like `x.T`, or an input updated in place. An op allows these
+with PyTensor's `view_map` and `destroy_map`. The next two sections show both.
 
 ### Views
 
-Whether an output may share memory with an input is a property of the op: PyTensor's
-`view_map`. `view_map = {0: [0]}` says output 0 may be a view of input 0, and the
-backend plans accordingly: it keeps the input's memory alive as long as the output is
-used, and it never hands the op memory to write that output into.
-
-Here is an op with a view: a vector backwards.
+Here is an op whose output is a view: a vector backwards.
 
 ```python
 class Reverse(Op):
     """A vector backwards, as a view."""
 
     __props__ = ()
+    # We declare that output 0 *may* be a view of input 0.
     view_map = {0: [0]}
 
     def make_node(self, x):
@@ -743,9 +719,26 @@ class Reverse(Op):
 reverse = Reverse()
 ```
 
-Its `llvm_layout` says what is known about the view's strides, given its input's
-layout. The stride of a reversed vector is minus the stride of the input, so if the one
-is known, so is the other:
+`view_map = {0: [0]}` lets output 0 be a view of input 0. The emitter builds the view
+with `x.view(data, shape, strides)` and hands it over with `set_view`:
+
+```python
+@llvm_emit.register(Reverse)
+def _(op, node, cg, inputs, outputs):
+    b = cg.b
+    (x,) = inputs
+    (n,) = x.shape
+    (stride,) = x.strides
+    # the last element, or the first for an empty vector, to stay inside the array
+    last = b.select(b.sgt(n, 0), b.mul(b.sub(n, 1), stride, nsw=True), 0)
+    outputs[0].set_view(x.view(b.gep_bytes(x.data, last), [n], [b.neg(stride)]))
+```
+
+The steps that read the view are generated before it exists, so they need to
+know its strides in advance. An op says what it knows about them with
+`llvm_layout`, which gets the layouts of the inputs and returns one layout per
+output. The stride of the reversed vector is minus the stride of the input, so
+if one is known, so is the other. `static_stride` returns `None` when it isn't:
 
 ```python
 from pytensor.link.llvm.registry import llvm_layout
@@ -764,35 +757,12 @@ def _(op, node, input_layouts, ctx):
     ]
 ```
 
-The emitter builds the view from the input, with `x.view(data, shape, strides)` or
-`x.at(...)`, which remember where they come from, and hands it to `set_view`. It
-doesn't repeat the layout: `set_view` gives the view the declared one.
+With a C-contiguous input, `CumMax` is generated for a vector with a stride of
+-8 bytes, and reads the reversed input directly:
 
 ```python
-@llvm_emit.register(Reverse)
-def _(op, node, cg, inputs, outputs):
-    b = cg.b
-    (x,) = inputs
-    (n,) = x.shape
-    (stride,) = x.strides
-    # the last element (the first, for an empty vector: stay inside the array)
-    last = b.select(b.sgt(n, 0), b.mul(b.sub(n, 1), stride, nsw=True), 0)
-    outputs[0].set_view(x.view(b.gep_bytes(x.data, last), [n], [b.neg(stride)]))
-```
-
-Whether the view is handed on as a view or copied (into memory a caller provides, say)
-is not the emitter's business.
-
-```python
-r = pytensor.function([x], cummax(reverse(x)), mode=STRICT)
+r = pytensor.function([x], cummax(reverse(x)), mode=C_INPUTS)
 np.testing.assert_array_equal(r(values), [4.0, 5.0, 5.0, 5.0, 5.0])
-
-CHECKED = STRICT.clone(link_kwargs={"input_layout": "c", "check_layouts": True})
-r = pytensor.function([x], cummax(reverse(x)), mode=CHECKED)
-np.testing.assert_array_equal(r(values), [4.0, 5.0, 5.0, 5.0, 5.0])
-np.testing.assert_array_equal(
-    r(values[::2]), [4.0, 4.0, 4.0]
-)  # not contiguous: copied on the way in
 print(r.maker.linker.program.dump())
 ```
 
@@ -808,74 +778,47 @@ print(r.maker.linker.program.dump())
      done   %1
 ```
 
-`CumMax` runs backwards over the input with a constant stride of -8 bytes, with no copy
-in between. `Layout.dynamic(ndim)` is always a correct layout, and never a fast one.
-The layout rules of the backend's own views are next to their emitters, for example
-in `dispatch/shape.py` (DimShuffle) and `dispatch/subtensor.py` (Subtensor).
+Without an `llvm_layout`, the strides of a view count as unknown, and new memory
+is C-contiguous. That is why `CumMax` didn't need one. An op can also declare
+new memory in another order, as long as it is packed: `Elemwise` allocates in
+the memory order of its inputs, so that an operation on a transposed matrix
+gives a transposed result instead of a strided loop. The generated code relies
+on what is declared, so declare `DYNAMIC` for any stride the op can't guarantee.
 
-An output the `view_map` lists may also be new memory: a reshape of a non-contiguous
-array copies. Its emitter calls `set_view(array)` or `allocate(shape)`, possibly in two
-branches of the generated code, and both get the declared layout. The reverse is an
-error: `set_view` of an output the `view_map` doesn't list fails while generating.
+If the result has to end up in memory the caller provides, the backend copies
+the view there. An output the `view_map` lists may also be new memory: a reshape
+of a non-contiguous array has to copy, so its emitter calls `allocate` in that
+case. The layout rules of the backend's own views are next to their emitters,
+for example in `dispatch/shape.py` (DimShuffle) and `dispatch/subtensor.py`
+(Subtensor).
 
-Inputs are only read; writing one is caught while generating:
+### Updating an input in place
 
-```python
-class Careless(Op):
-    __props__ = ()
+`destroy_map = {0: [0]}` says that output 0 may be written into the memory of
+input 0. PyTensor's inplace rewrites put such an op into a graph only where
+nothing reads that input afterwards. The emitter asks `may_overwrite(x)`, which
+is true when the op destroys `x` for this output and the planner made `x`
+writable: `x` isn't an input of the function, and its layout gives the output
+the declared layout. If it is, `overwrite(x)` returns `x`'s memory as the
+result; otherwise the emitter allocates. The answer is known while generating,
+so the `if` is plain Python and the generated code has no branch.
 
-    def make_node(self, x):
-        return Apply(self, [x], [x.type()])
-
-    def perform(self, node, inputs, output_storage):
-        output_storage[0][0] = inputs[0].copy()
-
-
-@llvm_emit.register(Careless)
-def _(op, node, cg, inputs, outputs):
-    inputs[0].store(cg.b, 0.0, 0)  # an input
-
-
-with pytest.raises(ValueError, match="storing into an input"):
-    pytensor.function([x], Careless()(x), mode=STRICT)
-```
-
-These checks cover the array helpers, not raw pointers: the backend trusts an
-implementation to do what its op declares.
-
-### Writing over an input
-
-The other thing an op says about memory is `destroy_map`: `{0: [0]}` means computing
-output 0 invalidates input 0. PyTensor's inplace rewrites put such ops into a graph
-where it is safe, and they are an offer, not an obligation: an emitter that ignores
-`destroy_map` and calls `allocate` is correct.
-
-The input may be overwritten when the op destroys it for this output and its layout
-gives the output the one `llvm_layout` declares. That nothing else needs the memory,
-PyTensor's `DestroyHandler` checked when the op was put into the graph (as every graph
-that went through the inplace rewrites has it); the backend relies on it. The planner
-decides before the code is generated, and the emitter asks: `may_overwrite(x)`. If it may,
-`overwrite(x)` makes `x`'s memory the result; if not, it allocates. The question is
-answered while generating, so the `if` is plain Python: the generated code has no
-branch.
+This op sets the first element of a vector to zero:
 
 ```python
 class ZeroFirst(Op):
-    """A vector with its first element set to zero."""
+    """A vector with its first element set to zero, in place."""
 
-    __props__ = ("inplace",)
-
-    def __init__(self, inplace=False):
-        self.inplace = inplace
-        if inplace:
-            self.destroy_map = {0: [0]}
+    __props__ = ()
+    # Output 0 may reuse the memory from input 0.
+    destroy_map = {0: [0]}
 
     def make_node(self, x):
         x = pt.as_tensor_variable(x)
         return Apply(self, [x], [x.type()])
 
     def perform(self, node, inputs, output_storage):
-        x = inputs[0] if self.inplace else inputs[0].copy()
+        x = inputs[0]
         x[:1] = 0
         output_storage[0][0] = x
 
@@ -883,7 +826,8 @@ class ZeroFirst(Op):
 @llvm_emit.register(ZeroFirst)
 def _(op, node, cg, inputs, outputs):
     b = cg.b
-    x, out = inputs[0], outputs[0]
+    (x,) = inputs
+    (out,) = outputs
     if out.may_overwrite(x):
         result = out.overwrite(x)
     else:
@@ -891,78 +835,54 @@ def _(op, node, cg, inputs, outputs):
         result.copy_from(cg, x)
     with b.if_(b.sgt(result.shape[0], 0)):
         result.store(b, 0.0, 0)
-
-
-z = pytensor.function([x], ZeroFirst()(x), mode=STRICT)
-np.testing.assert_array_equal(z(values), [0.0, *values[1:]])
 ```
 
-This is right for both versions of the op. `ZeroFirst()` destroys nothing, so it may
-never overwrite, and its output is a copy of the input. `ZeroFirst(inplace=True)`
-writes over its input where its layout lets it. An emitter that reads each element
-before writing it doesn't need the copy: Elemwise allocates without copying.
+An emitter that writes in place must be correct when the result and `x` are the
+same memory. The other inputs never share memory with `x`. An emitter that reads
+each element of `x` before it writes that element, like `CumMax`'s, is correct
+as it is.
 
-A rewrite would normally put `ZeroFirst(inplace=True)` into the graph. Here we build
-such a graph by hand:
+Usually an inplace rewrite inserts such an op. Built by hand,
+`pytensor.function` has to be told with `accept_inplace=True`:
 
 ```python
-from pytensor.graph.destroyhandler import DestroyHandler
-from pytensor.graph.fg import FunctionGraph
-from pytensor.link.llvm.program import Options, build_program
+z = pytensor.function([x], ZeroFirst()(pt.exp(x)), mode=STRICT, accept_inplace=True)
+np.testing.assert_array_equal(z(values), [0.0, *np.exp(values[1:])])
+assert z.maker.linker.stats.inplace == ["ZeroFirst"]
 
-graph = FunctionGraph([x], [ZeroFirst(inplace=True)(cummax(x))], clone=False)
-graph.attach_feature(DestroyHandler())
-program, stats = build_program(graph, Options(numba_fallback=False))
-print(stats.inplace)
-np.testing.assert_array_equal(
-    program(values)[0], [0.0, *np.maximum.accumulate(values)[1:]]
-)
+z = pytensor.function([x], ZeroFirst()(x), mode=STRICT, accept_inplace=True)
+np.testing.assert_array_equal(z(values), [0.0, *values[1:]])
+assert z.maker.linker.stats.inplace == []
 ```
 
-```text
-['ZeroFirst{inplace=True}']
+The first function writes into the result of `exp`, which nothing else needs.
+The second copies: the input of the function must stay unchanged.
+
+### Checking declarations
+
+Some mistakes are caught while generating:
+
+* `set_view` of an array whose strides contradict the declared layout fails,
+  where both are known while generating. For example, a `Reverse` emitter that
+  forgets to negate the stride fails for a C-contiguous input.
+* `set_view` of an output the `view_map` doesn't list fails.
+* Storing into an input through the array helpers fails.
+
+These checks cover the array helpers. Code that writes through raw pointers is
+trusted.
+
+A wrong layout for a view whose strides are only known when the code runs can't
+be caught while generating. The linker option `check_layouts=True`, or
+`PYTENSOR_LLVM_CHECK_LAYOUTS=1`, makes every step check when it runs that its
+arguments and the views it makes have the layouts it was generated for. It costs
+a few comparisons per step, so it is off by default. Use it in the tests of
+every op that declares the layout of a view:
+
+```python
+CHECKED = STRICT.clone(link_kwargs={"input_layout": "c", "check_layouts": True})
+r = pytensor.function([x], cummax(reverse(x)), mode=CHECKED)
+np.testing.assert_array_equal(r(values), [4.0, 5.0, 5.0, 5.0, 5.0])
 ```
-
-(`stats.inplace` lists the nodes whose code wrote an output into an input.) An output
-may overwrite an input only where that input's layout implies the one `llvm_layout`
-declares, so that it is the same whether the input is overwritten or not
-(`overwritten_layout` declares the input's). When writing over an
-input, the result must be correct when the output and that input are the same memory.
-Reading other inputs is always safe: an input that might overlap them isn't writable.
-
-### New memory in another order
-
-`llvm_layout` can also ask for new memory in another order than C: `Elemwise` declares
-the memory order of its inputs, so that an operation on transposed matrices gives a
-transposed result instead of a strided loop. For new memory the layout must be packed.
-
-### Guards against wrong declarations
-
-* `set_view` trusts the declared layout, but not blindly: if the array it gets has strides
-  that contradict it, that is an error while generating. Here the emitter forgets to
-  reverse, so its view has stride 8 where -8 is declared:
-
-  ```python
-  class Unreversed(Reverse):
-      pass
-
-
-  @llvm_emit.register(Unreversed)
-  def _(op, node, cg, inputs, outputs):
-      outputs[0].set_view(inputs[0])  # forgot to reverse
-
-
-  with pytest.raises(ValueError, match="is declared"):
-      pytensor.function([x], Unreversed()(x), mode=CHECKED)
-  ```
-
-* The linker option `check_layouts=True` (or `PYTENSOR_LLVM_CHECK_LAYOUTS=1`) makes
-  every generated step verify, when it runs, that its arguments have the layouts it
-  was generated for, and that every view whose layout was taken from the declaration
-  has it. It costs a few comparisons per step, so it is off by default: without it, no
-  check is generated and a wrong declaration gives wrong results. Use it in the tests
-  of any op that declares a view's layout: it catches a layout that doesn't match the
-  view the emitter builds.
 
 ## 6. Temporary memory
 
