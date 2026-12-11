@@ -36,7 +36,6 @@ from tests.link.llvm.test_aliasing import (
     check_memory_plan,
     created,
     layout_ctx,
-    planner,
     step,
 )
 
@@ -275,7 +274,7 @@ def test_only_the_inputs_the_node_may_overwrite_are_writable():
 
     with pytest.raises(ValueError, match="storing into an input"):
         build_node_function(
-            KernelModule.new("m", planner()), Two()(x, y).owner, "f", writable={0}
+            KernelModule.new("m"), Two()(x, y).owner, "f", writable={0}
         )
     assert seen == [[True, False]]
 

@@ -88,20 +88,18 @@ def export(
         # The runtime has no thread pool there (its feature `parallel` is off).
         opts.parallel = opts.linalg_parallel = False
     fgraph = fn.maker.fgraph
-    planner = Planner(opts, Stats())
-    planned = planner.program(fgraph)
+    planned = Planner(opts.codegen, opts.input_layout).program(fgraph)
     contiguous = [
         opts.input_layout == "c" and hasattr(v.type, "ndim")
         for v in fgraph.inputs
         if not is_absent(v.type)
     ]
-    generated = generate(planner, planned)
+    generated = generate(planned, opts, Stats())
     # The cache is off: every module is generated.
     units = cast(list[KernelModule], [*generated.own_modules, generated.unit])
     for unit in units:
         unit.links.finish(unit)
     signature = function_signature(
-        planner.values.types,
         planned,
         contiguous,
         generated.modes,

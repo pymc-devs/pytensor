@@ -25,7 +25,6 @@ from pytensor.link.llvm.codegen.types import ir
 if TYPE_CHECKING:
     from pytensor.link.llvm.cache import CachedModule
     from pytensor.link.llvm.planning.plan import Step
-    from pytensor.link.llvm.planning.planner import Planner
     from pytensor.link.llvm.planning.signature import Signature
     from pytensor.link.llvm.program import Stats
 
@@ -65,8 +64,6 @@ class KernelModule:
 
     module: ir.Module
     options: CodegenOptions
-    #: how the inner graphs its code runs are planned
-    planner: Planner
     #: the module's link table: the kernels its code calls (call.py)
     links: LinkTable = field(default_factory=LinkTable)
     #: what it runs, for stats and perf maps
@@ -139,13 +136,12 @@ class KernelModule:
     def new(
         cls,
         name: str,
-        planner: Planner,
         options: CodegenOptions | None = None,
         exceptions: ExceptionClasses | None = None,
         stats: Stats | None = None,
         symbol_prefix: str | None = None,
     ) -> KernelModule:
-        """A new, empty module named `name`, whose inner graphs `planner` plans; the
+        """A new, empty module named `name`, its code generated with `options`; the
         exception classes of its error sites in `exceptions` (default: a table of its
         own), what its code generation counts in `stats`. `symbol_prefix`: what its
         symbols are named from (`ir.Module`), the hash of its key for a module the
@@ -161,7 +157,6 @@ class KernelModule:
         return cls(
             module,
             options,
-            planner,
             description=name,
             exceptions=ExceptionClasses() if exceptions is None else exceptions,
             stats=stats,

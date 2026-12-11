@@ -1,6 +1,6 @@
 """The fallback emitter: the code of a node no emitter supports is a call of an
 implementation that exists already. The registry runs it for those nodes
-(`registry.node_layouts`, `emit_node`), and it is the emitter of a
+(`registry.node_plan`, `node_emit`), and it is the emitter of a
 `FinalizedOpFromGraph` (whose graph is how it is implemented, not code to run).
 
 That implementation is the node's Rust kernel (kernels/rust.py), made for its inputs'

@@ -2,9 +2,9 @@
 between processes.
 
 Equal keys mean equal code (`module_key`). Within a program, the steps with the same key
-share one module (`program._build`): each module is generated for its key alone, with a
-planner, statistics and exception classes of its own, so it is right for every step
-with that key. Each program is linked as a package of its own
+share one module (`program._build`): each module is generated for its key alone, from
+the step and the plans of its inner graphs, with statistics and exception classes of
+its own, so it is right for every step with that key. Each program is linked as a package of its own
 (`pytensor_llvm.ir.compile_many`).
 
 Across processes, a module with a key is stored on disk once compiled (`store`), and

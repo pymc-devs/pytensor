@@ -21,7 +21,7 @@ from pytensor.link.llvm.codegen.kernel_module import (  # noqa: E402
 from pytensor.link.llvm.codegen.node import build_node_function  # noqa: E402
 from pytensor.link.llvm.layout import DYNAMIC, PACKED, Layout  # noqa: E402
 from pytensor.link.llvm.planning.signature import node_outputs  # noqa: E402
-from tests.link.llvm.test_aliasing import layout_ctx, planner  # noqa: E402
+from tests.link.llvm.test_aliasing import layout_ctx  # noqa: E402
 
 
 LLVM = get_mode("LLVM")
@@ -193,7 +193,7 @@ def test_layout_check_catches_a_wrong_claim():
     x = pt.dmatrix("x")
     node = pt.exp(x).owner
     unit = KernelModule.new(
-        "wrong_claim", planner(), CodegenOptions(check_layouts=True)
+        "wrong_claim", CodegenOptions(check_layouts=True)
     )
     nf = build_node_function(unit, node, "node", input_layouts=[C(2)])
     build_kernel_wrapper(unit, nf)
@@ -240,7 +240,7 @@ def test_compiled_graph_has_the_layouts_of_its_values():
 
 
 def _blocks(node, lays):
-    unit = KernelModule.new("t", planner())
+    unit = KernelModule.new("t")
     build_node_function(unit, node, "node", input_layouts=lays)
     labels = [
         ln.split(":")[0]
@@ -385,7 +385,7 @@ def test_view_layout_is_checked_at_run_time():
     node = BadTranspose()(x).owner
     v = rng.normal(size=(3, 4))
     for check in (False, True):
-        unit = KernelModule.new("bad", planner(), CodegenOptions(check_layouts=check))
+        unit = KernelModule.new("bad", CodegenOptions(check_layouts=check))
         nf = build_node_function(unit, node, "node", input_layouts=[C(2)])
         build_kernel_wrapper(unit, nf)
         c = unit.module.compile()

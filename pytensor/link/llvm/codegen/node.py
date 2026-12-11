@@ -28,7 +28,6 @@ from pytensor.link.llvm.planning.signature import (
     Passing,
     Signature,
     destroyed_inputs,
-    node_signature,
     view_inputs,
 )
 from pytensor.link.llvm.registry import node_emit
@@ -46,7 +45,7 @@ if TYPE_CHECKING:
     from pytensor.graph.type import Type
     from pytensor.link.llvm.cache import CachedModule
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
-    from pytensor.link.llvm.planning.plan import ValueId
+    from pytensor.link.llvm.planning.plan import Step, ValueId
 
 
 @dataclass
@@ -95,15 +94,15 @@ def _debug_name(unit: KernelModule, node: Apply) -> str | None:
 def node_function(
     unit: KernelModule,
     name: str,
-    node: Apply,
-    signature: Signature,
+    step: Step,
     parallel: bool | None = None,
     exported: bool = False,
     module: KernelModule | CachedModule | None = None,
 ) -> NodeFunction:
-    """Build the LLVM function of `node` in `unit`, always inlined unless `exported`:
-    its parameters from `signature` (`node_signature`), its body the node's code (its
-    emitter's, or a call of an existing implementation: `emit_node`).
+    """Build the LLVM function of the node of `step` in `unit`, always inlined unless
+    `exported`: its parameters from the step's signature, its body the node's code (its
+    emitter's, or a call of an existing implementation: `emit_node`), generated as
+    the step says.
 
     * `parallel`: may its loops run in parallel? (None: as `unit`'s options say; the
       code around it passes False inside a parallel loop);
@@ -113,6 +112,7 @@ def node_function(
       the function calls that module's exported node function with its own
       parameters.
     """
+    node, signature = step.node, step.signature
     if module is not None:
         function = _declare(
             unit, name, signature, exported, _debug_name(unit, node) or name
@@ -129,7 +129,7 @@ def node_function(
         inputs: list[EmitterInput],
         destinations: list[OutputDestination | None],
     ) -> None:
-        emit_node(cg, node, signature, inputs, destinations)
+        emit_node(cg, step, inputs, destinations)
 
     return function_of(
         unit,
@@ -141,6 +141,7 @@ def node_function(
         exported=exported,
         debug_name=_debug_name(unit, node),
         origin=str(node.op),
+        step=step,
     )
 
 
@@ -156,16 +157,20 @@ def function_of(
     inline: bool = True,
     debug_name: str | None = None,
     origin: str = "",
+    step: Step | None = None,
 ) -> NodeFunction:
     """Build an LLVM function with `signature` in `unit` (a node's, or a whole graph's:
     graph.build_graph_function), for inputs of `input_types`, whose code `body(cg,
     inputs, destinations)` generates, given the inputs as emitters get them and where
     each output goes. The arguments are as for `node_function`; `inline`: always
-    inlined unless exported; `origin`: the node its error sites name."""
+    inlined unless exported; `origin`: the node its error sites name; `step`: the step
+    whose node's code `body` generates (`Codegen.step`)."""
     function = _declare(unit, name, signature, exported, debug_name or name, inline)
     b = function.builder()
     params = iter(function.params)
-    cg = Codegen(b, next(params), unit, name=name, parallel=parallel, origin=origin)
+    cg = Codegen(
+        b, next(params), unit, name=name, parallel=parallel, origin=origin, step=step
+    )
     folded, writable = signature.folded_values, signature.writable
     scopes = _AliasScopes(b, name, input_types, signature, folded, writable)
     inputs = _inputs(cg, input_types, signature, folded, writable, params, scopes)
@@ -200,14 +205,16 @@ def _declare(
 
 def emit_node(
     cg: Codegen,
-    node: Apply,
-    signature: Signature,
+    step: Step,
     inputs: list[EmitterInput],
     outputs: list[OutputDestination | None],
 ) -> None:
-    """Generate `node`'s code, given output handles (interface.py): its emitter's, if
-    it supports the node, else the fallback emitter's (dispatch/fallback.py)."""
+    """Generate the code of the node of `step`, given output handles (interface.py):
+    its emitter's, or the fallback emitter's (dispatch/fallback.py), as the step says
+    (`Step.generated`)."""
     from pytensor.link.llvm.codegen.interface import ScalarOutput, TensorOutput
+
+    node, signature = step.node, step.signature
 
     handles: list[TensorOutput | ScalarOutput | None] = []
     for k, (destination, output) in enumerate(
@@ -227,7 +234,7 @@ def emit_node(
                     destination, output.tensor.layout, view_inputs(node, k), destroyed
                 )
             )
-    node_emit(node, cg, inputs, handles)
+    node_emit(step, cg, inputs, handles)
     stats = cg.unit.stats
     if (
         stats is not None
@@ -277,20 +284,24 @@ def build_node_function(
     writable: Collection[int] = frozenset(),
     provided: Sequence[Layout | None] | None = None,
 ) -> NodeFunction:
-    """Build the function of `node` in `unit`, with the signature `node_signature`
-    gives for these arguments (see there), its inner graphs planned by `unit`'s
-    planner."""
-    from pytensor.link.llvm.registry import LayoutContext
+    """Build the function of `node` in `unit`, outside a graph: for tests, and for
+    compiling one node (`kernel.compile_node`). A planner of its own makes its step
+    for `unit`'s options (`Planner.step`, see `node_signature` for the arguments),
+    and plans its inner graphs."""
+    from pytensor.link.llvm.planning.planner import Planner
 
-    signature = node_signature(
+    planner = Planner(unit.options)
+    values = planner.values
+    step = planner.step(
         node,
-        input_layouts,
-        ctx=LayoutContext(unit.planner, unit.options),
+        [values.new(var.type) for var in node.inputs],
+        [values.new(var.type) for var in node.outputs],
+        input_layouts or [None] * len(node.inputs),
         folded=folded,
         writable=writable,
         provided=provided,
     )
-    return node_function(unit, name, node, signature)
+    return node_function(unit, name, step)
 
 
 class _AliasScopes:

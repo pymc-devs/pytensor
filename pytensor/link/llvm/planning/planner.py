@@ -7,11 +7,15 @@ OpFromGraph's graph). For each node, in order, it decides
 * the inputs it may overwrite: those its op destroys (`destroy_map`). PyTensor's
   DestroyHandler validated that (nothing reads them after the node, in the graph's
   order, and they aren't the caller's arrays), so the planner doesn't check it again;
+* whether it runs its emitter's code or the fallback's (`Step.generated`);
 * the signature of its function, and with it the layouts of its outputs: what the code
-  running it says for its inputs' layouts (`registry.node_layouts`: its emitter's
-  `llvm_layout`, or the fallback's). An OpFromGraph's says them by planning its inner
-  graph (`LayoutContext.planner`, `graph`). They are recorded as the nodes are
-  planned in order; nothing decides them before;
+  running it says for its inputs' layouts (`registry.node_plan`: its emitter's
+  `llvm_plan`, or the fallback's). They are recorded as the nodes are planned in
+  order; nothing decides them before;
+* the plans of the inner graphs its code runs (`Step.inner`): a Scan's body, an
+  OpFromGraph's graph, the core of a Blockwise or a random variable. Its `llvm_plan`
+  plans them (`LayoutContext.planner`, `graph`, `core_op`) for the layouts its code
+  will run them with, and code generation runs these plans;
 * whether its code is compiled in a module of its own (`Step.own_module`). That is a
   property of the graph: the program compiles each node in a module of its own, so the
   modules compile in parallel; every other graph compiles all its nodes in its module.
@@ -21,6 +25,7 @@ The last part of planning a graph is where its values live (`plan_memory`).
 
 from __future__ import annotations
 
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -31,8 +36,8 @@ from pytensor.graph.traversal import io_toposort
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.planning.memory import plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, Step, ValueId
-from pytensor.link.llvm.planning.signature import node_signature
-from pytensor.link.llvm.registry import LayoutContext, can_generate
+from pytensor.link.llvm.planning.signature import known_layouts, node_signature
+from pytensor.link.llvm.registry import LayoutContext, can_generate, node_plan
 from pytensor.link.llvm.types import TensorRepr, is_absent
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import TensorFromScalar
@@ -41,8 +46,9 @@ from pytensor.tensor.type import TensorType
 
 
 if TYPE_CHECKING:
+    from pytensor.graph.fg import FunctionGraph
     from pytensor.graph.type import Type
-    from pytensor.link.llvm.program import Options, Stats
+    from pytensor.link.llvm.codegen.kernel_module import CodegenOptions
 
 
 # ------------------------------------------------------------------ values
@@ -102,33 +108,24 @@ class Planner:
     program: its graph (`program`), and the inner graphs its code runs (`graph`,
     `core_op`)."""
 
-    opts: Options
-    stats: Stats
+    #: what the program's inputs are planned for: "any" strides, or "c"
+    #: (`program.Options.input_layout`)
+    input_layout: str
     #: the values of the graphs planned, by value id
     values: Values
-    #: what an inner graph was planned for -> PlannedGraph (`graph`, `core_op`)
-    _graphs: dict[tuple, PlannedGraph]
-    #: per node, does it run its emitter's code? (`generates`)
-    _generates: dict[Apply, bool]
+    #: the inner graphs planned (`graph`, `core_op`), by what defines the graph (an
+    #: inner `FunctionGraph`, or the node whose core graph it is) and the layouts of
+    #: its inputs
+    _graphs: dict[tuple[FunctionGraph | Apply, tuple[Layout | None, ...]], PlannedGraph]
 
-    def __init__(self, options: Options, stats: Stats) -> None:
-        self.opts = options
-        self.stats = stats
+    def __init__(self, options: CodegenOptions, input_layout: str = "any") -> None:
+        """A planner for code generated with `options`; `input_layout`: as the field
+        says."""
+        self.input_layout = input_layout
         self.values = Values()
         self._graphs = {}
-        self._generates = {}
-        # (what an op's `llvm_layout` gets: inner graphs planned here)
-        self.ctx = LayoutContext(self, options.codegen)
-
-    def generates(self, node: Apply) -> bool:
-        """Does `node` run its emitter's code, not the fallback's? Decided once per node
-        (`registry.can_generate`): planning asks for its layouts and its views, and
-        code generation for its code, each the same choice. An OpFromGraph asks about
-        its inner nodes for its own views, again at every level it is nested in."""
-        known = self._generates.get(node)
-        if known is None:
-            known = self._generates[node] = can_generate(node)
-        return known
+        # What an op's `llvm_layout` and `llvm_plan` get: they plan inner graphs here.
+        self.ctx = LayoutContext(self, options)
 
     def program(self, fgraph) -> PlannedGraph:
         """Plan the program's graph `fgraph`, compiling each node in a module of its own.
@@ -170,7 +167,7 @@ class Planner:
             else:
                 nodes.append(node)
         layouts: dict = {k: Layout.c(0) for k in boxed.values()}
-        c = self.opts.input_layout == "c"
+        c = self.input_layout == "c"
         for v, k in zip(fgraph.inputs, in_ids, strict=True):
             if v not in boxed and hasattr(v.type, "ndim") and not is_absent(v.type):
                 layouts[k] = Layout.c(v.type.ndim) if c else Layout.dynamic(v.type.ndim)
@@ -203,10 +200,17 @@ class Planner:
             )
         return self._graphs[key]
 
-    def core_op(self, inputs, outputs, in_layouts) -> PlannedGraph:
-        """Plan the graph of an op applied by its `make_node` to the variables
-        `inputs` (a Blockwise's core op, a random variable's core draw) to run inside
-        generated code, all in that code's module.
+    def core_op(
+        self,
+        node: Apply,
+        in_layouts: Sequence[Layout | None],
+        build: Callable[[], tuple[list[Variable], list[Variable]]],
+    ) -> PlannedGraph:
+        """Plan the core graph of `node` (a Blockwise's core op, a random variable's
+        core draw) to run inside generated code, all in that code's module.
+        `build()` returns that graph as (inputs, outputs): the variables an op's
+        `make_node` was applied to, and its outputs. It is called only if the graph
+        isn't planned for `in_layouts` yet.
 
         `make_node` may add nodes that convert the inputs for the op (e.g. a
         `ScalarFromTensor`); they all feed the op, so the order of the data is the
@@ -222,18 +226,19 @@ class Planner:
         gets that memory when its function starts, which is in every iteration once
         the function is inlined into the loop.
 
-        The result is cached like `graph`'s."""
-        key = (tuple(inputs), tuple(outputs), tuple(in_layouts))
+        The result is cached like `graph`'s, by `node`."""
+        key = (node, tuple(in_layouts))
         if key not in self._graphs:
+            inputs, outputs = build()
             nodes = io_toposort(inputs, outputs)
             # A FinalizedOpFromGraph's implementation must be kept, so it isn't inlined.
             match nodes:
-                case [node] if (
-                    isinstance(node.op, OpFromGraph)
-                    and not isinstance(node.op, FinalizedOpFromGraph)
-                    and node.inputs == list(inputs)
+                case [inner] if (
+                    isinstance(inner.op, OpFromGraph)
+                    and not isinstance(inner.op, FinalizedOpFromGraph)
+                    and inner.inputs == list(inputs)
                 ):
-                    fgraph = node.op.fgraph
+                    fgraph = inner.op.fgraph
                     planned = self._plan_inner(
                         inputs,
                         fgraph.outputs,
@@ -294,7 +299,15 @@ class Planner:
             _record(step, layouts)
         constants = values.constants_of(steps, out_ids)
         memory = plan_memory(steps, in_ids, out_ids, constants.keys())
-        return PlannedGraph(in_ids, out_ids, steps, constants, layouts, memory)
+        types = {
+            k: values.types[k]
+            for k in (
+                *in_ids,
+                *out_ids,
+                *(k for step in steps for k in (*step.inputs, *step.outputs)),
+            )
+        }
+        return PlannedGraph(in_ids, out_ids, steps, types, constants, layouts, memory)
 
     def layout(self, k, layouts):
         """The layout of value `k` (None for values that aren't tensors): a constant's
@@ -310,9 +323,9 @@ class Planner:
 
     def _step(self, node, ins, outs, layouts, writable, own_module) -> Step:
         """How `node`, reading the values `ins` and making `outs`, runs in a graph
-        whose nodes are each compiled in a module of their own if `own_module`.
-        `writable`: the inputs it may overwrite. Its outputs' layouts are what the code
-        running it says (`registry.node_layouts`)."""
+        whose nodes are each compiled in a module of their own if `own_module`
+        (`step`). `layouts`: the layouts of the graph's values so far. `writable`: the
+        inputs it may overwrite."""
         in_layouts = [self.layout(k, layouts) for k in ins]
         folded: dict = {}
         if own_module:
@@ -322,8 +335,46 @@ class Planner:
                 for pos, (k, var) in enumerate(zip(ins, node.inputs, strict=True))
                 if k in self.values.consts and isinstance(var.type, ScalarType)
             }
+        return self.step(
+            node,
+            ins,
+            outs,
+            in_layouts,
+            folded=folded,
+            writable=writable,
+            own_module=own_module,
+        )
+
+    def step(
+        self,
+        node: Apply,
+        ins: list[ValueId],
+        outs: list[ValueId],
+        in_layouts: Sequence[Layout | None],
+        *,
+        folded: Mapping[int, float] | None = None,
+        writable: Collection[int] = frozenset(),
+        own_module: bool = False,
+        provided: Sequence[Layout | None] | None = None,
+    ) -> Step:
+        """How `node`, reading the values `ins` with the layouts `in_layouts` and
+        making `outs`, runs: whether its emitter generates it, its plan (its outputs'
+        layouts and the plans of its inner graphs, `registry.node_plan`), and its
+        signature. `folded`, `writable`, `provided`: see `node_signature`.
+
+        Graphs make their steps with it as they are planned. Code that builds one node's
+        function outside a graph (`codegen.node.build_node_function`) makes the step
+        with it too, from values of its own."""
+        generated = can_generate(node)
+        plan = node_plan(node, known_layouts(node, in_layouts), self.ctx, generated)
         signature = node_signature(
-            node, in_layouts, ctx=self.ctx, folded=folded, writable=writable
+            node,
+            in_layouts,
+            ctx=self.ctx,
+            folded=folded,
+            writable=writable,
+            provided=provided,
+            plan=plan,
         )
         description = str(node.op)
         if own_module:
@@ -335,7 +386,17 @@ class Planner:
                     and representation.ndim > 0
                 ]
             )
-        return Step(node, ins, outs, in_layouts, signature, description, own_module)
+        return Step(
+            node,
+            ins,
+            outs,
+            list(in_layouts),
+            signature,
+            description,
+            plan.inner,
+            generated,
+            own_module,
+        )
 
 
 # ------------------------------------------------------------------ helpers

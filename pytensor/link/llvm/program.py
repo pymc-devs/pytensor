@@ -373,17 +373,15 @@ class Program:
 
     def __init__(
         self,
-        types,
         unit,
         node_function,
         planned,
-        layout_of,
         contiguous,
         modes,
         uses_pool,
         check_memory=False,
     ):
-        steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
+        steps = planned.steps
         self.planned = planned
         self.descriptions = [step.description for step in steps]
         self.frame_bytes = sum(planned.memory.frame_bytes.values())
@@ -396,7 +394,7 @@ class Program:
         self.uses_pool = uses_pool
 
         self.function_signature = function_signature(
-            types, planned, contiguous, modes, uses_pool
+            planned, contiguous, modes, uses_pool
         )
         self.function = _runtime().Function.from_function_signature(
             self.address,
@@ -411,16 +409,7 @@ class Program:
             unit.exceptions.classes,
         )
         self.function.set_check_memory(check_memory)
-        self._dump = _dump(
-            types,
-            node_function,
-            planned.memory,
-            layout_of,
-            steps,
-            in_ids,
-            out_ids,
-            modes,
-        )
+        self._dump = _dump(planned, node_function, modes)
 
     def __call__(self, *args):
         return self.function(*args)
@@ -520,11 +509,11 @@ class Program:
         return "\n".join(lines) + "\n"
 
 
-def _dump(
-    types, node_function, memory, layout_of, steps, in_ids, out_ids, modes
-) -> str:
-    """`Program.dump`'s text. `layout_of(value id)` is the layout of a value, None if it
-    isn't known."""
+def _dump(planned: PlannedGraph, node_function, modes) -> str:
+    """`Program.dump`'s text: of the program's planned graph `planned`, run by
+    `node_function`, whose outputs are passed as `modes` says."""
+    types, memory = planned.types, planned.memory
+    steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
     ids: dict[ValueId, int] = {}  # value id -> its number in the dump
     for k in [*in_ids, *node_function.constants]:
         ids.setdefault(k, len(ids))
@@ -600,7 +589,7 @@ def _dump(
                     f"%{ids[step.arguments[a]]}"
                     for a in step.signature.alias_arguments(output)
                 )
-        layout = layout_of(k)
+        layout = planned.layout(k)
         shown = "?" if layout is None else str(layout)
         rows.append([f"%{ids[k]}", ty(k), where, shown, may_view])
     lines += _columns(rows)
@@ -763,8 +752,7 @@ def compile_program(fgraph, options: Options | None = None):
     t0 = time.perf_counter()
     opts = options or Options()
     stats = Stats()
-    planner = Planner(opts, stats)
-    planned = planner.program(fgraph)
+    planned = Planner(opts.codegen, opts.input_layout).program(fgraph)
     stats.ir_gen_s = time.perf_counter() - t0
     # values without data (random generators) aren't inputs or outputs of the function
     ins = [pos for pos, v in enumerate(fgraph.inputs) if not is_absent(v.type)]
@@ -773,7 +761,7 @@ def compile_program(fgraph, options: Options | None = None):
         opts.input_layout == "c" and hasattr(fgraph.inputs[pos].type, "ndim")
         for pos in ins
     ]
-    prog = _build(planner, planned, contiguous)
+    prog = _build(planned, opts, stats, contiguous)
     prog.input_positions = tuple(ins)
     prog.output_positions = tuple(outs)
     fn = prog.function
@@ -837,24 +825,24 @@ class Generated:
         return any(m.uses_pool for m in (*self.own_modules, self.unit))
 
 
-def generate(planner: Planner, planned: PlannedGraph) -> Generated:
+def generate(planned: PlannedGraph, opts: Options, stats: Stats) -> Generated:
     """Generate the modules of the steps compiled on their own and the program's
-    function around the planned graph `planned`, without compiling them.
+    function around the planned graph `planned`, without compiling them, with the
+    options `opts`, counting into `stats`.
 
     A step's module with a key is loaded from the disk cache if it is there, else
     generated and named from its key's hash, to be stored once linked (cache.py). With
     `cache_verify`, modules found in the cache are generated anyway, to compare their
     IR with the stored one."""
-    opts, stats = planner.opts, planner.stats
-    types = planner.values.types
+    types = planned.types
     steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
     modes = _output_modes(steps, out_ids, types)
     t0 = time.perf_counter()
     exceptions = ExceptionClasses()
     # The modules of the steps compiled on their own, one per distinct key: steps with
-    # the same key share one. Each is generated for its key alone (with a planner,
-    # statistics and exception classes of its own), so that it is right for every step
-    # with that key.
+    # the same key share one. Each is generated for its key alone, from the step and
+    # the plans of its inner graphs, with statistics and exception classes of its own,
+    # so that it is right for every step with that key.
     modules: dict = {}
     by_key: dict = {}
     to_store: dict[KernelModule, str] = {}
@@ -879,7 +867,6 @@ def generate(planner: Planner, planned: PlannedGraph) -> Generated:
                 module_stats = Stats()
                 module = build_own_module(
                     step,
-                    Planner(opts, module_stats),
                     opts.codegen,
                     ExceptionClasses(),
                     module_stats,
@@ -893,7 +880,7 @@ def generate(planner: Planner, planned: PlannedGraph) -> Generated:
                 by_key[key] = module
         modules[step] = module
     distinct = list({id(m): m for m in modules.values()}.values())
-    unit = KernelModule.new("program", planner, opts.codegen, exceptions, stats)
+    unit = KernelModule.new("program", opts.codegen, exceptions, stats)
     unit.own_modules = modules
     # Returned outputs are handed over in any layout.
     outputs = []
@@ -911,7 +898,7 @@ def generate(planner: Planner, planned: PlannedGraph) -> Generated:
         "program",
         planned,
         [types[k] for k in in_ids],
-        [planner.layout(k, planned.layouts) for k in in_ids],
+        [planned.layout(k) for k in in_ids],
         outputs,
         profile=True,
     )
@@ -924,13 +911,15 @@ def generate(planner: Planner, planned: PlannedGraph) -> Generated:
 
 
 def function_signature(
-    types, planned: PlannedGraph, contiguous, modes, uses_pool: bool
+    planned: PlannedGraph, contiguous, modes, uses_pool: bool
 ) -> bytes:
     """The program's `FunctionSignature`, saved: the dtype and static shape of each
     input and output of its function, which inputs are C-contiguous (`contiguous`),
     which outputs go into memory the caller provides (`modes`), and whether it uses the
     thread pool. Its function is made from it, in Python (`Program`) and in an
     exported package (export.py)."""
+    # The function's inputs and outputs are tensors: scalars cross it as 0-d arrays.
+    types = cast("dict[ValueId, TensorType]", planned.types)
 
     def shape(k):
         return [None if n is None else int(n) for n in types[k].shape]
@@ -949,13 +938,12 @@ def function_signature(
     return saved
 
 
-def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
-    """Generate the modules of the planned graph `planned` (`generate`), compile and
-    link them into this process, and wrap them in a `Program`. Modules generated with a
-    key are stored in the disk cache.
+def _build(planned: PlannedGraph, opts: Options, stats: Stats, contiguous) -> Program:
+    """Generate the modules of the planned graph `planned` (`generate`, with `opts`
+    and `stats`), compile and link them into this process, and wrap them in a
+    `Program`. Modules generated with a key are stored in the disk cache.
     `contiguous`: per input of the function, is it guaranteed C-contiguous?"""
-    opts, stats = planner.opts, planner.stats
-    generated = generate(planner, planned)
+    generated = generate(planned, opts, stats)
     unit, distinct = generated.unit, generated.own_modules
     to_store, to_verify = generated.to_store, generated.to_verify
     t1 = time.perf_counter()
@@ -983,11 +971,9 @@ def _build(planner: Planner, planned: PlannedGraph, contiguous) -> Program:
     stats.llvm_wall_s = time.perf_counter() - t1
     stats.llvm_cpu_s = sum(m.compiled.compile_s for m in stats.modules)
     return Program(
-        planner.values.types,
         unit,
         generated.node_function,
         planned,
-        lambda k: planner.layout(k, planned.layouts),
         contiguous,
         generated.modes,
         generated.uses_pool,

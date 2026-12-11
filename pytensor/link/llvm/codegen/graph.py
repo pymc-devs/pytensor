@@ -4,10 +4,12 @@ Some nodes contain a graph of their own: a Scan has its loop body, a Blockwise h
 core, a compiled unit (an OpFromGraph) has its inner graph. The program itself is also
 just a graph of steps. All of them are run the same way:
 
-1. `cg.graph_function(fgraph, in_layouts)` decides how every node of the graph runs
-   (generated code, or a call of a kernel), in the order of `fgraph.toposort()`, and
-   returns a `GraphFunction`. `cg.core_op_function(inputs, outputs, in_layouts)` does
-   the same for the graph of an op applied by its `make_node` (a Blockwise's core).
+1. The planner decides how every node of the graph runs (generated code, or a call of
+   a kernel), in the order of `fgraph.toposort()`. It plans an inner graph with the
+   step of the node that runs it (`Step.inner`), for the layouts that node's code will
+   pass it.
+   `cg.graph_function("body")` prepares the plan to be run and returns a
+   `GraphFunction`.
 2. `GraphFunction.emit_call(cg, inputs, outputs)` emits the code that runs the graph.
    It gets the values of the inputs and one `OutputDestination` per output, which
    decides where the output's memory comes from (see destination.py).
@@ -263,7 +265,7 @@ def build_graph_function(
 ) -> NodeFunction:
     """Build an LLVM function in `unit` that runs the graph `planned` (the program's
     top level). The kernels it calls and its array constants go into `unit`'s link
-    table, and inner graphs are planned with its `planner`.
+    table.
 
     The function has the same kind of signature as a node's function, but is not
     inlined: the program's kernel wrapper calls it.
@@ -527,8 +529,7 @@ def _emit_steps(
         function = node_function(
             cg.unit,
             f"{name}_n{n}",
-            step.node,
-            signature,
+            step,
             parallel=cg.parallel,
             module=cg.unit.own_modules[step] if step.own_module else None,
         )

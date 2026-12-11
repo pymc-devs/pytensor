@@ -20,6 +20,7 @@ ir = pytest.importorskip("pytensor_llvm.ir")
 
 import pytensor.scalar as ps  # noqa: E402
 from pytensor.link.llvm.codegen.array import Array  # noqa: E402
+from pytensor.link.llvm.codegen.kernel_module import CodegenOptions  # noqa: E402
 from pytensor.link.llvm.codegen.num import load  # noqa: E402
 from pytensor.link.llvm.layout import Layout  # noqa: E402
 from pytensor.link.llvm.planning.memory import (  # noqa: E402
@@ -34,7 +35,7 @@ from pytensor.link.llvm.planning.signature import (  # noqa: E402
     Signature,
     node_outputs,
 )
-from pytensor.link.llvm.program import Options, Stats, compile_program  # noqa: E402
+from pytensor.link.llvm.program import Options, compile_program  # noqa: E402
 from pytensor.link.llvm.registry import llvm_emit, llvm_layout  # noqa: E402
 from pytensor.link.llvm.types import TensorRepr  # noqa: E402
 
@@ -44,14 +45,9 @@ P, R, V = Passing.CALLER_BUFFER, Passing.CALLEE_SLOT, Passing.VIEW
 S = Frame.STACK
 
 
-def planner() -> Planner:
-    """A planner for a module or a signature built outside a program."""
-    return Planner(Options(), Stats())
-
-
 def layout_ctx():
     """What an op's `llvm_layout` gets outside a program."""
-    return planner().ctx
+    return Planner(CodegenOptions()).ctx
 
 
 # ------------------------------------------------------------------ what the op says

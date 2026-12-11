@@ -13,8 +13,10 @@ not for while-loops); else a new one, into which only the initial rows are copie
 
 Every iteration runs the inner graph, the loop body (`Codegen.graph_function`). Nodes
 we generate are inlined, the others are calls of their Rust or numba kernels. The body
-is specialized for the layouts of what the loop passes it: rows of the sequences, rows
-of the buffers, and the non-sequences.
+is planned with the Scan's step (`llvm_plan`), for the layouts of what the loop passes
+it: rows of the sequences, rows of the buffers, the untraced states and the
+non-sequences. Planning knows these from the Scan's inputs and the layouts it declares
+for its outputs, which the buffers have.
 
 Each output of the body has an `OutputDestination` that says where it goes: `_StateRow` (a row
 of a state's buffer), `_NitSotRow` (a row of a nit-sot buffer) or `_UntracedState`; a while-loop's
@@ -51,11 +53,12 @@ from pytensor.link.llvm.codegen.interface import (
 from pytensor.link.llvm.codegen.num import cast, constant, load, store
 from pytensor.link.llvm.codegen.types import ir
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.signature import overwritten_layout
+from pytensor.link.llvm.planning.signature import known_layouts, overwritten_layout
 from pytensor.link.llvm.registry import (
+    NodePlan,
     llvm_cache_key,
     llvm_emit,
-    llvm_layout,
+    llvm_plan,
     llvm_supports,
     op_cache_key,
     supported_types,
@@ -71,17 +74,76 @@ if TYPE_CHECKING:
 def register():
     from pytensor.scan.op import Scan
 
-    @llvm_layout.register(Scan)
-    def _(op, node, input_layouts, ctx):
-        # buffers allocated by the loop, C-contiguous (as the Rust kernel's), or the
-        # initial values they can be written into
-        return [
+    @llvm_plan.register(Scan)
+    def _(op, node, input_layouts, ctx) -> NodePlan:
+        """The outputs are buffers allocated by the loop, C-contiguous (as the Rust
+        kernel's), or the initial values they can be written into. The body is planned
+        for the layouts of what the loop passes it:
+
+        * a sequence's row: its layout without the first axis;
+        * a traced state's row: the declared layout of its output, which its buffer
+          has, without the first axis. A buffer that is its initial value may know
+          more (when the declared layout is that of no new memory), which the body
+          isn't specialized for;
+        * an untraced state: the memory allocated for its output;
+        * a non-sequence: its layout."""
+        input_layouts = known_layouts(node, input_layouts)
+        layouts = [
             None
             if is_absent(output.type)
             else overwritten_layout(node, k, input_layouts)
             or Layout.c(output.type.ndim)
             for k, output in enumerate(node.outputs)
         ]
+
+        def row(layout, var):
+            return layout.remove_axis(
+                0, list(var.type.shape), var.type.numpy_dtype.itemsize
+            )
+
+        ins = list(range(len(op.fgraph.inputs)))
+        outer_ins = list(range(len(node.inputs)))
+        outer_outs = list(range(len(node.outputs)))
+        body: list[Layout | None] = [None] * len(ins)
+        for k, j in zip(op.inner_seqs(ins), op.outer_seqs(outer_ins), strict=True):
+            body[k] = row(input_layouts[j], node.inputs[j])
+        state_outs = [
+            *op.outer_mitmot_outs(outer_outs),
+            *op.outer_mitsot_outs(outer_outs),
+            *op.outer_sitsot_outs(outer_outs),
+        ]
+        read_taps = [
+            *op.info.mit_mot_in_slices,
+            *op.info.mit_sot_in_slices,
+            *op.info.sit_sot_in_slices,
+        ]
+        state_reads_at = [
+            *op.inner_mitmot(ins),
+            *op.inner_mitsot(ins),
+            *op.inner_sitsot(ins),
+        ]
+        rows = [
+            row(layouts[j], node.outputs[j])
+            for j, taps in zip(state_outs, read_taps, strict=True)
+            for _ in taps
+        ]
+        for k, layout in zip(state_reads_at, rows, strict=True):
+            body[k] = layout
+        for k, j in zip(
+            op.inner_untraced_sit_sot(ins),
+            op.outer_untraced_sit_sot_outs(outer_outs),
+            strict=True,
+        ):
+            var, layout = node.outputs[j], layouts[j]
+            if layout is not None:
+                shape, itemsize = list(var.type.shape), var.type.numpy_dtype.itemsize
+                body[k] = layout.allocation(shape, itemsize) or layout
+        for k, j in zip(
+            op.inner_non_seqs(ins), op.outer_non_seqs(outer_ins), strict=True
+        ):
+            body[k] = input_layouts[j]
+        planned = ctx.planner.graph(op.fgraph, body)
+        return NodePlan(layouts, [None] * len(node.outputs), {"body": planned})
 
     @llvm_supports.register(Scan)
     def _(op, node) -> bool:
@@ -481,11 +543,6 @@ def _rotate_and_trim(cg, out, buffer: Array, trace_len, is_while: bool):
 # ------------------------------------------------------------------ the scan
 
 
-def _row_layout(a: Array) -> Layout:
-    """The layout of one row of `a` (what `a.at(b, i)` has)."""
-    return a.layout.remove_axis(0, a.static_shape(), a.itemsize)
-
-
 def emit_scan(
     op: Scan,
     node: Apply,
@@ -528,19 +585,8 @@ def emit_scan(
     untraced_out_at = op.inner_untraced_sit_sot_outs(outs)
     nit_sot_at = op.inner_nitsot_outs(outs)
 
-    # the body, for the layouts of what the loop passes it
-    body_layouts: list = [None] * len(ins)
-    for k, seq in zip(op.inner_seqs(ins), sequences, strict=True):
-        body_layouts[k] = _row_layout(seq)
-    for k, (s, _) in zip(state_reads_at, state_reads, strict=True):
-        body_layouts[k] = _row_layout(s.buffer)
-    for k, out in zip(untraced_in_at, untraced, strict=True):
-        if out is not None:
-            body_layouts[k] = out.destination.allocated_layout
-    for k, a in zip(op.inner_non_seqs(ins), non_sequences, strict=True):
-        if isinstance(a, Array):
-            body_layouts[k] = a.layout
-    body = cg.graph_function(fgraph, body_layouts, name="body")
+    # the body, as planned for the layouts of what the loop passes it
+    body = cg.graph_function("body")
 
     # whether the body may produce each write tap straight into its row, decided once.
     # If only the run time decides, it writes into `aside` when it may not.

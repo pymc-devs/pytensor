@@ -17,7 +17,6 @@ from pytensor.link.llvm.codegen.kernel_module import (  # noqa: E402
     KernelModule,
 )
 from pytensor.link.llvm.codegen.node import build_node_function  # noqa: E402
-from tests.link.llvm.test_aliasing import planner  # noqa: E402
 
 
 f64 = np.dtype("float64")
@@ -73,7 +72,7 @@ def test_rust_kernels_reject_other_arguments(inputs, outputs, message):
 def test_generated_kernels_check_their_arguments_when_asked():
     x = pt.dmatrix("x")
     unit = KernelModule.new(
-        "argument_check", planner(), CodegenOptions(check_layouts=True)
+        "argument_check", CodegenOptions(check_layouts=True)
     )
     nf = build_node_function(unit, pt.exp(x).owner, "node")
     build_kernel_wrapper(unit, nf)
