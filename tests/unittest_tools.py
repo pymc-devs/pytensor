@@ -7,7 +7,6 @@ from numbers import Number
 from typing import TYPE_CHECKING
 
 import numpy as np
-import pytest
 
 import pytensor
 from pytensor.compile import optdb
@@ -398,21 +397,6 @@ class AttemptManyTimes:
                         current_seed = str(int(current_seed) + 1)
 
         return attempt_multiple_times
-
-
-def assertFailure_fast(f):
-    """A Decorator to handle the test cases that are failing when
-    PYTENSOR_FLAGS =cycle_detection='fast'.
-    """
-    if pytensor.config.cycle_detection == "fast":
-
-        def test_with_assert(*args, **kwargs):
-            with pytest.raises(Exception):
-                f(*args, **kwargs)
-
-        return test_with_assert
-    else:
-        return f
 
 
 class RewriteTester:

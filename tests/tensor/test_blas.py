@@ -607,7 +607,7 @@ def just_gemm(i, o, ishapes=None, max_graphlen=0, expected_nb_gemm=1):
     assert max_abs_err <= eps, "GEMM is computing the wrong output. max_rel_err ="
 
 
-@unittest_tools.assertFailure_fast
+@config.change_flags(cycle_detection="regular")
 def test_gemm_opt0():
     # Many subgraphs whose dots can be eliminated
     X, Y, Z, a, b = XYZab()
@@ -639,7 +639,7 @@ def test_gemm_opt0():
     just_gemm([X, Y, Z, a, b], [Z - a * b * a * dot(X, Y)])
 
 
-@unittest_tools.assertFailure_fast
+@config.change_flags(cycle_detection="regular")
 def test_gemm_opt_double_gemm():
     # This is the pattern that shows up in the autoencoder
     X, Y, Z, a, b = matrix(), matrix(), matrix(), scalar(), scalar()

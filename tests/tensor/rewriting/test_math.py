@@ -1086,7 +1086,6 @@ def test_cast_in_mul_canonizer():
     f([1], [1])
 
 
-@utt.assertFailure_fast
 def test_log1p():
     m = config.mode
     if m == "FAST_COMPILE":
