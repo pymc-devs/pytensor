@@ -26,14 +26,13 @@ answers never depends on what else happens to be imported.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import singledispatch
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pytensor.link.llvm.codegen.kernel_module import CodegenOptions
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.types import is_absent, repr_of
 
@@ -45,6 +44,7 @@ if TYPE_CHECKING:
     from pytensor.graph.type import Type
     from pytensor.link.llvm.codegen.context import Codegen
     from pytensor.link.llvm.codegen.interface import EmitterInput, EmitterOutput
+    from pytensor.link.llvm.codegen.kernel_module import CodegenOptions
     from pytensor.link.llvm.planning.planner import Planner
 
 
@@ -56,7 +56,7 @@ class LayoutContext:
     #: (`Planner`)
     planner: Planner
     #: the options of code generation
-    options: CodegenOptions = field(default_factory=CodegenOptions)
+    options: CodegenOptions
 
 
 @singledispatch
