@@ -4893,6 +4893,18 @@ class TestSoftplusRewrites:
             )
         self.m = m
 
+    def test_softplus_log_odds(self):
+        x = pt.dvector("x")
+        p = sigmoid(x)
+        outputs = [softplus(x) - softplus(-x), log(p) - log(1 - p), log(1 - p) - log(p)]
+
+        result = RewriteTester([x], outputs, include=("canonicalize", "stabilize"))
+        result.assert_graph(x, x, -x, strict_dtype=True)
+        values = np.array(
+            [-np.inf, -1000.0, -1e-20, -0.0, 1e-20, 1000.0, np.inf, np.nan]
+        )
+        result.assert_close([values], [values, values, -values], rtol=0)
+
     def test_logsigm_to_softplus(self):
         x = vector()
 

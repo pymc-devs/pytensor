@@ -3648,6 +3648,51 @@ register_stabilize(log1p_mul_neg_sigmoid, name="log1p_mul_neg_sigmoid")
 register_specialize(log1p_mul_neg_sigmoid, name="log1p_mul_neg_sigmoid")
 
 
+@register_stabilize
+@node_rewriter([softplus])
+def local_softplus_log_odds(fgraph, node):
+    """Cancel complementary softpluses, including those from sigmoid log odds.
+
+    softplus(x) - softplus(-x) -> x
+    -softplus(-x) - (-softplus(x)) -> x
+    -softplus(x) - (-softplus(-x)) -> -x
+    """
+    clients = itertools.chain(
+        get_clients_at_depth1(fgraph, node), get_clients_at_depth2(fgraph, node)
+    )
+    for client in clients:
+        if client.op != sub:
+            continue
+
+        left, right = client.inputs
+        match left.owner_op_and_inputs, right.owner_op_and_inputs:
+            case (Elemwise(ps_math.Softplus()), x), (Elemwise(ps_math.Softplus()), y):
+                pass
+            case (Elemwise(ps.Neg()), left_arg), (Elemwise(ps.Neg()), right_arg):
+                # Subtracting two negations reverses the order of the softpluses.
+                if left_arg.owner_op != softplus or right_arg.owner_op != softplus:
+                    continue
+                [x] = right_arg.owner.inputs
+                [y] = left_arg.owner.inputs
+            case _:
+                continue
+
+        for value, opposite in ((y, x), (x, y)):
+            match value.owner_op_and_inputs:
+                case (
+                    (Elemwise(ps.Neg()), arg)
+                    | (Elemwise(ps.Mul()), TensorConstant(unique_value=-1), arg)
+                    | (Elemwise(ps.Mul()), arg, TensorConstant(unique_value=-1))
+                ) if arg is opposite:
+                    result = broadcast_like_elemwise(
+                        x, client, fgraph=fgraph, stack_trace=True
+                    )
+                    if client.out.type.is_super(result.type):
+                        return {client.out: result}
+                    break
+    return None
+
+
 def is_1pexp(t, only_process_constants=True):
     """
 
