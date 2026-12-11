@@ -18,6 +18,7 @@ from pytensor.graph.rewriting.basic import (
     in2out,
     node_rewriter,
 )
+from pytensor.graph.rewriting.db import PrioritizedDB
 from pytensor.graph.rewriting.utils import get_clients_at_depth
 from pytensor.tensor.basic import (
     Alloc,
@@ -74,7 +75,6 @@ from pytensor.tensor.math import (
     int_div,
     isnan,
     ive,
-    kve,
     le,
     log,
     log1mexp,
@@ -113,6 +113,11 @@ from pytensor.tensor.rewriting.basic import (
 )
 from pytensor.tensor.rewriting.blockwise import blockwise_of
 from pytensor.tensor.rewriting.elemwise import apply_local_dimshuffle_merge
+from pytensor.tensor.rewriting.special import (
+    local_log_add_exp,
+    local_log_sum_exp,
+    local_softmax_stabilize,
+)
 from pytensor.tensor.shape import Shape, Shape_i, specify_shape
 from pytensor.tensor.subtensor import (
     Subtensor,
@@ -3206,6 +3211,7 @@ def local_abs_merge(fgraph, node):
         ]
 
 
+@register_canonicalize
 @register_stabilize
 @register_specialize
 @node_rewriter([log])
@@ -3778,6 +3784,7 @@ log1p_neg_sigmoid = PatternNodeRewriter(
     allow_multiple_clients=True,
     tracks=[sigmoid],
     get_nodes=get_clients_at_depth2,
+    name="log1p_neg_sigmoid",
 )
 # Canonicalize can write the negation as multiplication by -1.
 log1p_mul_neg_sigmoid = PatternNodeRewriter(
@@ -3787,13 +3794,12 @@ log1p_mul_neg_sigmoid = PatternNodeRewriter(
     allow_multiple_clients=True,
     tracks=[sigmoid],
     get_nodes=get_clients_at_depth2,
+    name="log1p_mul_neg_sigmoid",
 )
 
 register_stabilize(logsigm_to_softplus, name="logsigm_to_softplus")
-register_stabilize(log1p_neg_sigmoid, name="log1p_neg_sigmoid")
-register_specialize(log1p_neg_sigmoid, name="log1p_neg_sigmoid")
-register_stabilize(log1p_mul_neg_sigmoid, name="log1p_mul_neg_sigmoid")
-register_specialize(log1p_mul_neg_sigmoid, name="log1p_mul_neg_sigmoid")
+register_specialize(log1p_neg_sigmoid)
+register_specialize(log1p_mul_neg_sigmoid)
 
 
 @register_stabilize
@@ -4385,7 +4391,6 @@ register_stabilize(local_1msigmoid)
 register_specialize(local_1msigmoid)
 
 
-@register_stabilize
 @node_rewriter([log1p])
 def local_log1p_plusminus_exp(fgraph, node):
     """Transforms log1p of ±exp(x) into log1pexp (aka softplus) / log1mexp
@@ -4403,7 +4408,6 @@ def local_log1p_plusminus_exp(fgraph, node):
             return [log1pexp(exp_arg)]  # aka softplus
 
 
-@register_stabilize
 @node_rewriter([expm1])
 def logmexpm1_to_log1mexp(fgraph, node):
     """``log(-expm1(x)) -> log1mexp(x)``
@@ -4428,7 +4432,63 @@ logdiffexp_to_log1mexpdiff = PatternNodeRewriter(
     allow_multiple_clients=True,
     name="logdiffexp_to_log1mexpdiff",
 )
-register_stabilize(logdiffexp_to_log1mexpdiff)
+
+
+def register_stabilize_exp_log():
+    """Order exp/log rewrites around guarded cancellation.
+
+    A domain switch can preserve the operands while hiding their original
+    pattern. Running tier 1 first keeps these matchers simple:
+
+    - ``local_exp_log`` cancels inverse pairs before a switch separates them.
+    - ``local_log1p_plusminus_exp`` needs the exponential in complements such as
+      ``log1p(-exp(log1p(x)))``.
+    - The sigmoid complement rewrites run first because the current sigmoid
+      pullback is numerically unstable. See `draft PR #2041
+      <https://github.com/pymc-devs/pytensor/pull/2041>`_.
+    - ``logmexpm1_to_log1mexp`` recognizes the complement before
+      ``expm1(log(x))`` becomes a guarded subtraction.
+    - ``logdiffexp_to_log1mexpdiff`` needs both exponents for the stable difference.
+    - ``local_log_add_exp`` and ``local_log_sum_exp`` need the exponential
+      arguments to form stable sums.
+    - ``local_softmax_stabilize`` matches the exponential shared by the
+      numerator and the denominator's sum.
+
+    Tier 2 performs guarded inverses. The ordinary sweep folds provable
+    comparisons and removes constant switches. A switch may need another
+    sweep if its comparison folds after the switch was visited.
+
+    Every successful tier 2 rewrite triggers another pass over tier 1
+    candidates. Prefer specific Op tracks, especially in tier 1.
+    """
+    db = PrioritizedDB()
+    register_stabilize(db, "fast_compile", name="stabilize_exp_log")
+    symbolic_recognition_tags = ("fast_compile", "symbolic_op_recognition")
+    for rewrite, *tags in (
+        (local_exp_log,),
+        (local_log1p_plusminus_exp,),
+        (log1p_neg_sigmoid,),
+        (log1p_mul_neg_sigmoid,),
+        (logmexpm1_to_log1mexp,),
+        (logdiffexp_to_log1mexpdiff,),
+        (local_log_add_exp, *symbolic_recognition_tags),
+        (local_log_sum_exp, *symbolic_recognition_tags),
+        (local_softmax_stabilize, *symbolic_recognition_tags),
+    ):
+        db.register(
+            rewrite.__name__, rewrite, "stabilize", "fast_run", *tags, priority=0
+        )
+
+    db.register(
+        "local_exp_log_nan_switch",
+        local_exp_log_nan_switch,
+        "stabilize",
+        "fast_run",
+        priority=1,
+    )
+
+
+register_stabilize_exp_log()
 
 # sigmoid(log(x / (1-x)) -> x
 # i.e., sigmoid(logit(x)) -> x
@@ -4500,21 +4560,6 @@ local_polygamma_to_tri_gamma = PatternNodeRewriter(
 )
 
 register_specialize(local_polygamma_to_tri_gamma)
-
-local_log_kv = PatternNodeRewriter(
-    # Rewrite log(kv(v, x)) = log(kve(v, x) * exp(-x)) -> log(kve(v, x)) - x
-    # During stabilize -x is converted to -1.0 * x
-    (log, (mul, (kve, "v", "x"), (exp, (mul, -1.0, "x")))),
-    (sub, (log, (kve, "v", "x")), "x"),
-    allow_multiple_clients=True,
-    name="local_log_kv",
-    # Start the rewrite from the less likely kve node
-    tracks=[kve],
-    get_nodes=get_clients_at_depth2,
-)
-
-register_stabilize(local_log_kv)
-
 
 local_log_iv = PatternNodeRewriter(
     # Rewrite log(iv(v, x)) = log(ive(v, x) * exp(abs(x))) -> log(ive(v, x)) + abs(x)

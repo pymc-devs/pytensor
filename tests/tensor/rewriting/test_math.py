@@ -2068,7 +2068,7 @@ class TestExpLog:
         x = fvector("x")
         outputs = [exp(log1mexp(x)), expm1(log1mexp(x))]
 
-        result = RewriteTester([x], outputs, include="specialize")
+        result = RewriteTester([x], outputs, include="stabilize")
         valid = x <= np.array([0.0], dtype=np.float32)
         nan = np.array([np.nan], dtype=np.float32)
         result.assert_graph(
@@ -2188,7 +2188,7 @@ class TestExpLog:
         log_cdf = log1p(-p)
         outputs = [log1mexp(log_cdf), log1mexp(switch(in_support, log_cdf, -np.inf))]
         result = RewriteTester(
-            [p, in_support], outputs, include=("canonicalize", "specialize")
+            [p, in_support], outputs, include=("canonicalize", "stabilize")
         )
         expected = switch(p <= np.array([1.0]), log(p), np.array([np.nan]))
         result.assert_graph(
@@ -2225,25 +2225,154 @@ class TestExpLog:
         np.testing.assert_almost_equal(f(data_valid), expected)
         assert np.all(np.isnan(f(data_invalid)))
 
-    @pytest.mark.parametrize(
-        ["nested_expression", "expected_switches"],
-        [
-            (lambda x: exp(log(exp(log(exp(x))))), 0),
-            (lambda x: exp(log(exp(log(x)))), 1),
-        ],
-    )
-    def test_exp_log_nested(self, nested_expression, expected_switches):
-        # Make sure nested exp-log graphs have as little `nan` switches as necessary
-        x = fvector()
-        f = function([x], nested_expression(x), mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.Switch)
+    def test_exp_log_nested_stabilize(self):
+        x = pt.dscalar("x")
+        outputs = [exp(log(exp(log(exp(x))))), exp(log(exp(log(x))))]
+
+        result = RewriteTester([x], outputs, include="stabilize")
+        result.assert_graph(exp(x), switch(x >= 0, x, np.nan))
+        result.assert_eval(0.5)
+        with np.errstate(invalid="ignore"):
+            result.assert_eval(-0.5)
+
+    def test_log_exp_complement_stabilization(self):
+        p = pt.dscalar("p")
+        outputs = [log(1 - exp(log(p))), log(-expm1(log(p)))]
+
+        result = RewriteTester([p], outputs, include=("canonicalize", "stabilize"))
+        expected = switch(p >= 0, log1p(-p), np.nan)
+        result.assert_graph(expected, expected)
+        result.assert_close([1e-20], [-1e-20, -1e-20])
+
+    def test_exp_log_preserves_stable_consumers(self):
+        p, y = pt.dscalars("p", "y")
+        v = pt.dvector("v")
+        exp_log_p = exp(log(p))
+        exp_log_v = exp(log(v))
+        outputs = [
+            log(exp_log_p - exp(y)),
+            log(exp_log_p + exp(y)),
+            log(exp_log_v.sum()),
+            exp_log_v / exp_log_v.sum(),
         ]
-        assert len(ops_graph) == expected_switches
+
+        result = RewriteTester(
+            [p, y, v], outputs, include=("canonicalize", "stabilize")
+        )
+        result.assert_graph(
+            switch(pt.eq(y, -np.inf), log(p), log(p) + log1mexp(y - log(p))),
+            pt.logaddexp(log(p), y),
+            pt.logsumexp(log(v)),
+            pt.special.softmax(log(v)),
+        )
+        result.assert_close(
+            [1.0, -1e-20, np.array([1e308, 1e308])],
+            [np.log(1e-20), np.log(2.0), np.log(1e308) + np.log(2.0), [0.5, 0.5]],
+        )
+
+    def test_exp_log_folds_provable_range_guards(self):
+        x = pt.dscalar("x")
+        positive = softplus(x)
+        outputs = [exp(log(positive))]
+
+        result = RewriteTester([x], outputs, include=("canonicalize", "stabilize"))
+        result.assert_graph(positive)
+        result.assert_eval(2.0)
+
+        guarded = RewriteTester(
+            [x], outputs, include=("canonicalize", "stabilize"), exclude=("nan_unsafe",)
+        )
+        guarded.assert_graph(switch(positive >= 0, positive, np.nan))
+        guarded.assert_eval(2.0)
+
+    def test_exp_log1p_sigmoid_complement_gradient(self):
+        x = pt.dvector("x")
+        out = exp(log1p(-sigmoid(x)))
+
+        # Before autodiff, use softplus so the sigmoid pullback cannot lose the
+        # gradient in the tail where sigmoid(-x) rounds to 1.
+        result = RewriteTester(
+            [x], [out], include=("canonicalize", "stabilize"), exclude=("nan_unsafe",)
+        )
+        result.assert_graph(exp(-softplus(x)), strict_dtype=True)
+
+        # Evaluate the symbolic gradient without further rewrites.
+        [rewritten_x] = result.rewr_fg.inputs
+        [rewritten_out] = result.rewr_fg.outputs
+        grad = pytensor.grad(rewritten_out.sum(), rewritten_x)
+        fn = function(
+            [rewritten_x], [rewritten_out, grad], mode=Mode(linker="py", optimizer=None)
+        )
+        # Check both tails and NaN propagation in the value and gradient.
+        tail = np.exp(-40.0)
+        np.testing.assert_allclose(
+            fn([-40.0, 40.0, np.nan]),
+            [[1.0, tail, np.nan], [-tail, -tail, np.nan]],
+            atol=0,
+        )
+
+    def test_log1p_sigmoid_complement_through_support_switch(self):
+        # Give all three consumers a log-probability with a -inf support mask.
+        x = pt.dvector("x")
+        in_support = pt.vector("in_support", dtype="bool")
+        log_prob = switch(in_support, log1p(-sigmoid(x)), -np.inf)
+        outputs = [exp(log_prob), expm1(log_prob), log1mexp(log_prob)]
+
+        # Keep softplus under exp and expm1 before autodiff. Simplify the active
+        # log1mexp arm now so it retains its far-tail value and gradient.
+        result = RewriteTester(
+            [x, in_support], outputs, include=("canonicalize", "stabilize")
+        )
+        masked_softplus = switch(in_support, -softplus(x), np.array([-np.inf]))
+        masked_log_complement = switch(in_support, -softplus(-x), np.array([-0.0]))
+        result.assert_graph(
+            exp(masked_softplus),
+            expm1(masked_softplus),
+            masked_log_complement,
+            strict_dtype=True,
+        )
+
+        # Differentiate the pre-gradient graph and check both tails, a masked
+        # entry, and NaN propagation.
+        rewritten_x, _ = result.rewr_fg.inputs
+        grads = [
+            pytensor.grad(out.sum(), rewritten_x) for out in result.rewr_fg.outputs
+        ]
+        fn = function(
+            result.rewr_fg.inputs, grads, mode=Mode(linker="py", optimizer=None)
+        )
+        logits = np.array([-1000.0, -40.0, 40.0, 40.0, np.nan])
+        support = np.array([True, True, True, False, True])
+        tail = np.exp(-40.0)
+        probability_grad = [0.0, -tail, -tail, 0.0, np.nan]
+        np.testing.assert_allclose(
+            fn(logits, support),
+            [probability_grad, probability_grad, [1.0, 1.0, tail, 0.0, np.nan]],
+            atol=0,
+        )
+
+        # Specialization lifts exp and expm1 through the switch, using a sigmoid
+        # on the active arm and folding the constant -inf on the masked arm.
+        result = RewriteTester(
+            [x, in_support],
+            outputs,
+            include=("canonicalize", "stabilize", "specialize"),
+        )
+        result.assert_graph(
+            switch(in_support, sigmoid(-x), np.array([0.0])),
+            switch(in_support, -sigmoid(x), np.array([-1.0])),
+            masked_log_complement,
+            strict_dtype=True,
+        )
+        # Check the specialized forward values on the same inputs.
+        result.assert_close(
+            [logits, support],
+            [
+                [1.0, 1.0, tail, 0.0, np.nan],
+                [0.0, -tail, -1.0, -1.0, np.nan],
+                [-1000.0, -40.0, -tail, -0.0, np.nan],
+            ],
+        )
 
     @pytest.mark.parametrize("constant_first", [False, True])
     @pytest.mark.parametrize("scalar_condition", [False, True])
@@ -2283,6 +2412,32 @@ class TestExpLog:
         )
         for value in conditions:
             result.assert_eval(value, np.array([0.0, 0.5, 2.0]))
+
+    def test_log1mexp_log1mexp_switch_gradient(self):
+        condition = pt.vector("condition", dtype="bool")
+        x = pt.dvector("x")
+        out = log1mexp(switch(condition, log1mexp(x), -np.inf))
+        result = RewriteTester(
+            [condition, x], [out], include=("canonicalize", "stabilize")
+        )
+        expected = switch(
+            condition,
+            switch(x <= np.array([0.0]), x, np.array([np.nan])),
+            np.array([-0.0]),
+        )
+        result.assert_graph(expected, strict_dtype=True)
+
+        condition, x = result.rewr_fg.inputs
+        [out] = result.rewr_fg.outputs
+        gradient = function(
+            [condition, x], pytensor.grad(out.sum(), x), mode=Mode(linker="py")
+        )
+        np.testing.assert_array_equal(
+            gradient([True, False], [-1000.0, -1.0]), [1.0, 0.0]
+        )
+        np.testing.assert_array_equal(
+            gradient([False, True], [-1000.0, -1.0]), [0.0, 1.0]
+        )
 
 
 def test_log_sqrt():
