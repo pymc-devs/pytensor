@@ -179,4 +179,5 @@ class LLVMLinker(JITLinker):
         return self.stats.ir(optimized, opt_level, remarks, locations)
 
     def create_thunk_inputs(self, storage_map):
+        assert self.fgraph is not None
         return [storage_map[n] for n in self.fgraph.inputs]

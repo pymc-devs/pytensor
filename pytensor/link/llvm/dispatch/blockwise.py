@@ -246,7 +246,7 @@ class _BatchRow(OutputDestination):
     row: Array | None = None
 
     @property
-    def scalar_type(self) -> ScalarType:  # type: ignore[override]
+    def scalar_type(self) -> ScalarType:
         return self.out.scalar_type
 
     def allocate(self, shape: list) -> Array:
@@ -294,7 +294,9 @@ def batch_loop(
                 for x in operands
             ]
             rows = [
-                None if whole is None else _BatchRow(cg, k, out, whole, index, what)
+                None
+                if out is None or whole is None
+                else _BatchRow(cg, k, out, whole, index, what)
                 for k, (out, whole) in enumerate(zip(outputs, wholes, strict=True))
             ]
             core.emit_call(cg, args, rows, iteration=i)

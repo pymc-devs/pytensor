@@ -86,7 +86,9 @@ def emit(
         kernel = Kernel.rust(rust, overwritten)
         if overwritten:
             for k in into_inputs:
-                outputs[k].overwrote = True  # type: ignore[union-attr]
+                output = outputs[k]
+                assert isinstance(output, TensorOutput)
+                output.overwrote = True
         if stats is not None and stats.first(node, "kernel"):
             stats.n_rust_kernels += 1
     else:
