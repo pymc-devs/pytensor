@@ -322,6 +322,15 @@ class TestBinCount(utt.InferShapeTester):
 
 
 class TestDiff(utt.InferShapeTester):
+    @pytest.mark.parametrize("axis, n", [(0, 1), (-1, 2), (-1, 0)])
+    def test_boolean(self, axis, n):
+        a = np.array([[True, True, False, True], [False, True, True, False]])
+        x = matrix("x", dtype="bool")
+
+        f = pytensor.function([x], diff(x, n=n, axis=axis))
+
+        np.testing.assert_array_equal(f(a), np.diff(a, n=n, axis=axis), strict=True)
+
     def test_basic(self):
         rng = np.random.default_rng(4282)
 
