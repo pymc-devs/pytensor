@@ -122,8 +122,10 @@ def test_nit_sot_rows_of_dynamic_shape():
     m = pt.matrix("m")
     k = pt.lscalar("k")
     ys = scan(lambda row, k: pt.sort(row)[:k], sequences=[m], non_sequences=[k])
-    compare([m, k], ys, [rng.normal(size=(5, 6)), np.int64(3)])
-    compare([m, k], ys, [rng.normal(size=(0, 6)), np.int64(3)])
+    (f,) = compare([m, k], ys, [rng.normal(size=(5, 6)), np.int64(3)])
+    # without a step, the row shape is unknown
+    with pytest.raises(ValueError, match="needs at least one step"):
+        f(rng.normal(size=(0, 6)), np.int64(3))
 
 
 def test_multiple_outputs_mixed_kinds():

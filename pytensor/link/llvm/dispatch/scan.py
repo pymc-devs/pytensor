@@ -6,7 +6,7 @@ at row `(i + lookback + t) % len` and writes its output taps the same way. nit-s
 buffers shorter than the trace are rotated (in place) so the last value is at the end,
 while-loops are truncated to the iterations run, and unused rows of regular loops are
 zeroed. nit-sot buffers whose rows have no static shape are allocated by the first
-iteration.
+iteration. Without any iteration their shape is unknown, and the Scan fails.
 
 A state's buffer is the outer buffer itself when the Scan may destroy it (`inplace`,
 not for while-loops); else a new one, into which only the initial rows are copied.
@@ -176,7 +176,6 @@ class _NitSotBuffer:
     stored_rows: ir.Value
     #: None: the rows have no static shape, the first iteration allocates it
     buffer: Array | None
-    row_ndim: int
 
     def row_key(self):
         """The key of its row in the loop's `_RowCounters`."""
@@ -320,7 +319,6 @@ def _allocate_nit_sot_buffers(cg, op, node, inputs, outputs) -> list[_NitSotBuff
             n_rows=n_rows,
             stored_rows=b.smax(n_rows, 1),
             buffer=None,
-            row_ndim=inner.type.ndim,
         )
         if all(s is not None for s in inner.type.shape):
             row_shape = [b.i64(s) for s in inner.type.shape]
@@ -621,10 +619,13 @@ def emit_scan(
     for nit in nit_sots:
         buffer = nit.buffer
         if buffer is None:
-            # allocated by the first iteration; if none ran: an empty array
-            buffer = nit.output.destination.allocate_once(
-                [nit.n_rows, *(b.i64(0),) * nit.row_ndim]
+            # The first iteration allocated it. If none ran, the row shape is unknown.
+            cg.check(
+                b.ne(steps_run, 0),
+                "Scan: a nit-sot output whose rows have no static shape needs at "
+                "least one step to know its shape",
             )
+            buffer = nit.output.destination.current()
         _rotate_and_trim(cg, nit.output, buffer, steps_run, info.as_while)
         with b.if_(b.eq(nit.n_rows, 0)):
             nit.output.destination.truncate(nit.n_rows)
