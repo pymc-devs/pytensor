@@ -1006,7 +1006,7 @@ class FromFunctionNodeRewriter(NodeRewriter):
                     )
         self.requirements = requirements
 
-    def transform(self, fgraph, node, enforce_tracks: bool = True, *args, **kwargs):
+    def transform(self, fgraph, node, enforce_tracks: bool = True):
         if enforce_tracks and self._tracks:
             node_op = node.op
             if not (
@@ -1263,7 +1263,7 @@ class SequentialNodeRewriter(NodeRewriter):
                 t.extend(at)
         return t
 
-    def transform(self, fgraph, node, enforce_tracks=False, *args, **kwargs):
+    def transform(self, fgraph, node, enforce_tracks=False):
         if len(self.rewrites) == 0:
             return
 
@@ -1418,7 +1418,7 @@ class SubstitutionNodeRewriter(NodeRewriter):
     def tracks(self):
         return [self.op1]
 
-    def transform(self, fgraph, node, enforce_tracks=True, *args, **kwargs):
+    def transform(self, fgraph, node, enforce_tracks=True):
         if enforce_tracks and (node.op != self.op1):
             return False
         repl = self.op2.make_node(*node.inputs)

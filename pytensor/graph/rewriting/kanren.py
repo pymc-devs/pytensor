@@ -304,7 +304,7 @@ class KanrenRelationSub(NodeRewriter):
         self.node_filter = node_filter
         super().__init__()
 
-    def transform(self, fgraph, node, enforce_tracks: bool = True, *args, **kwargs):
+    def transform(self, fgraph, node, enforce_tracks: bool = True):
         if self.node_filter(node) is False:
             return False
 
