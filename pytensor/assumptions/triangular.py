@@ -3,6 +3,7 @@ from pytensor.assumptions.alloc import (
     alloc_diag_rule,
     alloc_has_zero_off_diagonal,
     eye_band_is_empty,
+    eye_is_square,
 )
 from pytensor.assumptions.core import (
     LOWER_TRIANGULAR,
@@ -78,16 +79,44 @@ def _alloc_diag_upper(key, op, feature, fgraph, node, input_states):
     return [alloc_diag_band_is_zero(node)]
 
 
+def _is_square_matrix(var) -> bool:
+    """Return True when *var*'s trailing two axes are provably equal."""
+    shape = var.type.shape
+    if len(shape) >= 2:
+        m, n = shape[-2], shape[-1]
+        if m is not None and n is not None:
+            return m == n
+    owner = getattr(var, "owner", None)
+    if owner is not None and isinstance(owner.op, Eye):
+        return eye_is_square(owner.inputs[0], owner.inputs[1]) is FactState.TRUE
+    return False
+
+
+def _square_inputs_have_key(key, op, feature, fgraph, node, input_states):
+    """Output inherits triangularity iff every input has it and is provably square.
+
+    Rectangular blocks in ``block_diag`` shift later blocks off the main diagonal,
+    and rectangular factors in ``kron`` shift repeated sub-blocks off the main
+    diagonal, so triangularity is only preserved when inputs are square.
+    """
+    return true_if(
+        all(
+            state is FactState.TRUE and _is_square_matrix(inp)
+            for inp, state in zip(node.inputs, input_states, strict=True)
+        )
+    )
+
+
 register_assumption(LOWER_TRIANGULAR, Alloc)(alloc_has_zero_off_diagonal)
 register_assumption(UPPER_TRIANGULAR, Alloc)(alloc_has_zero_off_diagonal)
-register_assumption(LOWER_TRIANGULAR, BlockDiagonal)(all_inputs_have_key)
-register_assumption(UPPER_TRIANGULAR, BlockDiagonal)(all_inputs_have_key)
+register_assumption(LOWER_TRIANGULAR, BlockDiagonal)(_square_inputs_have_key)
+register_assumption(UPPER_TRIANGULAR, BlockDiagonal)(_square_inputs_have_key)
 register_assumption(LOWER_TRIANGULAR, MatrixInverse)(propagate_first)
 register_assumption(UPPER_TRIANGULAR, MatrixInverse)(propagate_first)
 register_assumption(LOWER_TRIANGULAR, Dot)(all_inputs_have_key)
 register_assumption(UPPER_TRIANGULAR, Dot)(all_inputs_have_key)
-register_assumption(LOWER_TRIANGULAR, KroneckerProduct)(all_inputs_have_key)
-register_assumption(UPPER_TRIANGULAR, KroneckerProduct)(all_inputs_have_key)
+register_assumption(LOWER_TRIANGULAR, KroneckerProduct)(_square_inputs_have_key)
+register_assumption(UPPER_TRIANGULAR, KroneckerProduct)(_square_inputs_have_key)
 register_assumption(LOWER_TRIANGULAR, Sqrtm)(propagate_first)
 register_assumption(UPPER_TRIANGULAR, Sqrtm)(propagate_first)
 register_assumption(LOWER_TRIANGULAR, Subtensor)(subtensor_propagates_matrix_property)
