@@ -235,6 +235,7 @@ class OpFromGraph(HasInnerFunction, Op):
         name: str | None = None,
         destroy_map: dict[int, tuple[int, ...]] | None = None,
         fgraph: FunctionGraph | FrozenFunctionGraph | None = None,
+        view_map: dict[int, tuple[int, ...]] | None = None,
         **kwargs,
     ):
         """
@@ -394,9 +395,14 @@ class OpFromGraph(HasInnerFunction, Op):
             assert isinstance(name, str), "name must be None or string object"
         self.name = name
         self.destroy_map = destroy_map if destroy_map is not None else {}
+        self.view_map = view_map if view_map is not None else {}
 
         self._frozen_lop = None
         self._frozen_rop = None
+        # The shapes of the inner outputs, built by `infer_shape` on first use: per
+        # output, its shape graph (None: no shape), and those graphs frozen
+        self._inner_shape_template: list | None = None
+        self._inner_shape_frozen: FrozenFunctionGraph | None = None
 
     # Thread-safe guard against infinite recursion when freezing overrides.
     # When True, __eq__ skips override comparison entirely.
@@ -489,6 +495,7 @@ class OpFromGraph(HasInnerFunction, Op):
             self.fgraph != other.fgraph
             or self.is_inline != other.is_inline
             or self.destroy_map != other.destroy_map
+            or self.view_map != other.view_map
         ):
             return False
         # Identical override objects (e.g. a clone from ``clone_with_inner_graph``)
@@ -817,10 +824,7 @@ class OpFromGraph(HasInnerFunction, Op):
         return ret
 
     def infer_shape(self, node, shapes):
-        try:
-            template = self._inner_shape_template
-            frozen = self._inner_shape_frozen
-        except AttributeError:
+        if self._inner_shape_frozen is None or self._inner_shape_template is None:
             from pytensor.tensor.rewriting.shape import ShapeFeature
 
             sf = ShapeFeature()
@@ -848,6 +852,8 @@ class OpFromGraph(HasInnerFunction, Op):
             )
             self._inner_shape_template = template
             self._inner_shape_frozen = frozen
+        template = self._inner_shape_template
+        frozen = self._inner_shape_frozen
 
         # frozen.inputs is [*inner_inputs, *per-dim sizes]; mirror that layout.
         replacements = list(node.inputs)
@@ -913,6 +919,8 @@ class OpFromGraph(HasInnerFunction, Op):
         new._rop_op_cache = None
         new._frozen_lop = None
         new._frozen_rop = None
+        new._inner_shape_template = None
+        new._inner_shape_frozen = None
         return new
 
     def perform(self, node, inputs, outputs):
