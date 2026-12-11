@@ -12,6 +12,7 @@ you probably want to use pytensor.tensor.[c,z,f,d,b,w,i,l,]scalar!
 
 import builtins
 import math
+from collections.abc import Buffer
 from functools import reduce
 from itertools import chain
 from textwrap import dedent
@@ -206,6 +207,89 @@ class autocast_float_as:
         autocast_float.dtypes = self.old_dtypes
 
 
+def _has_array_protocol(obj: Any) -> builtins.bool:
+    """Return True if NumPy converts ``obj`` via an array or buffer protocol."""
+    if type(obj) is list or type(obj) is tuple:
+        return False
+    if isinstance(obj, np.ndarray | np.generic):
+        return True
+    if isinstance(obj, Buffer):
+        try:
+            with memoryview(obj):
+                return True
+        except Exception:
+            pass
+    for attr in ("__array_struct__", "__array_interface__", "__array__"):
+        try:
+            getattr(obj, attr)
+        except Exception:
+            continue
+        return True
+    return False
+
+
+def _infer_sequence_float_dtype(x: list | tuple, default_dtype: str) -> str:
+    """Infer the dtype of a nested list/tuple under ``numpy+floatX``.
+
+    Plain Python floats take ``config.floatX``; explicitly typed leaves
+    keep their own dtype and participate in ``upcast``.
+    """
+    dtypes: dict[str, None] = {}
+    floatX = config.floatX
+    seen: dict[int, Any] = {id(x): x}
+    stack: list[Any] = list(x)
+    stack.reverse()
+    while stack:
+        elem = stack.pop()
+        elem_type = type(elem)
+        if elem_type is builtins.float:
+            dtypes[floatX] = None
+        elif elem_type is builtins.int:
+            dtypes["int64" if -(1 << 63) <= elem < (1 << 63) else "uint64"] = None
+        elif elem_type is builtins.bool:
+            dtypes["bool"] = None
+        elif elem_type is builtins.complex:
+            if default_dtype == "complex128":
+                return "complex128"
+            dtypes["complex128"] = None
+        elif elem_type is list or elem_type is tuple:
+            elem_id = id(elem)
+            if elem_id not in seen:
+                seen[elem_id] = elem
+                stack.extend(reversed(elem))
+        elif elem_type is np.ndarray:
+            dt = elem.dtype.name
+            if dt == default_dtype:
+                return default_dtype
+            dtypes[dt] = None
+        elif isinstance(elem, np.ndarray | np.generic):
+            dt = str(np.asarray(elem).dtype.name)
+            if dt == default_dtype:
+                return default_dtype
+            dtypes[dt] = None
+        elif isinstance(elem, list | tuple) and not _has_array_protocol(elem):
+            elem_id = id(elem)
+            if elem_id not in seen:
+                seen[elem_id] = elem
+                sub = list(elem)
+                sub.reverse()
+                stack.extend(sub)
+        elif isinstance(elem, builtins.float):
+            dtypes[floatX] = None
+        elif isinstance(elem, builtins.int):
+            dtypes["int64" if -(1 << 63) <= elem < (1 << 63) else "uint64"] = None
+        elif isinstance(elem, builtins.complex):
+            if default_dtype == "complex128":
+                return "complex128"
+            dtypes["complex128"] = None
+        else:
+            dt = str(np.asarray(elem).dtype.name)
+            if dt == default_dtype:
+                return default_dtype
+            dtypes[dt] = None
+    return upcast(*dtypes) if dtypes else default_dtype
+
+
 def convert(x, dtype=None):
     """Convert the input to a properly typed NumPy value according to the current casting policy.
 
@@ -245,8 +329,22 @@ def convert(x, dtype=None):
             # long, we will behave like the current NumPy version: it
             # will work if the long fits in int64 or uint64.
             x_ = np.asarray(x)
-            if x_.size == 0 and not hasattr(x, "dtype"):
-                x_ = np.asarray(x, dtype=config.floatX)
+            if x_.size == 0:
+                if not _has_array_protocol(x):
+                    x_ = np.asarray(x, dtype=config.floatX)
+            elif (
+                config.cast_policy == "numpy+floatX"
+                and isinstance(x, list | tuple)
+                and config.floatX != "float64"
+                and (
+                    x_.dtype in ("float64", "complex128")
+                    or (config.floatX == "float16" and x_.dtype == "float32")
+                )
+                and not _has_array_protocol(x)
+            ):
+                inferred_dtype = _infer_sequence_float_dtype(x, x_.dtype.name)
+                if inferred_dtype != x_.dtype.name:
+                    x_ = x_.astype(inferred_dtype)
     assert issubclass(type(x_), np.ndarray | np.memmap)
     return x_
 

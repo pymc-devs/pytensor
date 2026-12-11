@@ -1,5 +1,7 @@
+import array
 import itertools
 import pickle
+import warnings
 from functools import partial
 from tempfile import mkstemp
 
@@ -3288,6 +3290,354 @@ def test_autocast_numpy_floatX():
                 ok(-x + 1, floatX)
                 ok(np.asarray(x), floatX)
                 ok(np.float64(x), floatX)
+
+
+@pytest.mark.parametrize(
+    ("floatX", "value", "expected"),
+    [
+        # Plain Python float sequences (including empty) respect floatX
+        ("float32", [], "float32"),
+        ("float32", [[]], "float32"),
+        ("float32", [1.0, 2.0], "float32"),
+        ("float32", (1.0, 2.0), "float32"),
+        ("float32", [[1.0, 2.0], (3.0, 4.0)], "float32"),
+        ("float16", [1.0, 2.0], "float16"),
+        ("float64", [1.0, 2.0], "float64"),
+        # Mixed untyped Python scalars promote via upcast under numpy+floatX
+        ("float32", [1, 2.0], "float32"),
+        ("float32", [True, 2.0], "float32"),
+        ("float32", [2**63, 1.0], "float32"),
+        ("float16", [1, 2.0], "float16"),
+        # Explicitly typed float64 leaves are preserved
+        ("float32", [np.float64(1.0), 2.0], "float64"),
+        ("float32", [(1.0, np.float64(2.0))], "float64"),
+        ("float32", [np.array([1.0], dtype="float64"), [2.0]], "float64"),
+        ("float16", [np.float64(1.0), 2.0], "float64"),
+        # Explicitly typed float32 / float16 / integer leaves follow upcast
+        ("float32", [np.float32(1.0), 2.0], "float32"),
+        ("float32", [np.array([1.0], dtype="float32"), [2.0]], "float32"),
+        ("float32", [np.int64(1), 2.0], "float32"),
+        ("float32", [np.int64(1), np.float32(2.0)], "float32"),
+        ("float16", [np.float32(1.0), 2.0], "float32"),
+        ("float16", [np.int64(1), np.float32(2.0)], "float64"),
+        ("float16", [np.int16(1), np.float16(2.0)], "float16"),
+        # Non-float and complex sequences keep their dtype or promote complex64 + float via floatX
+        ("float32", [1, 2], "int64"),
+        ("float32", [True, False], "bool"),
+        ("float32", [1 + 2j, 2.0], "complex128"),
+        ("float32", [1 + 2j, np.complex64(1 + 2j)], "complex128"),
+        ("float32", [np.complex64(1 + 2j), 2.0], "complex64"),
+        ("float32", [2.0, np.complex64(1 + 2j)], "complex64"),
+        ("float16", [np.complex64(1 + 2j), 2.0], "complex64"),
+        ("float16", [2.0, np.complex64(1 + 2j)], "complex64"),
+        ("float64", [np.complex64(1 + 2j), 2.0], "complex128"),
+        ("float32", [np.float64(2.0), np.complex64(1 + 2j)], "complex128"),
+        ("float32", [np.complex64(1 + 2j), np.float64(2.0)], "complex128"),
+        ("float16", [np.int8(1), np.uint16(1), np.float32(1.0)], "float64"),
+        ("float32", [np.int8(1), np.uint16(1), np.complex64(1 + 2j)], "complex128"),
+        # Typed buffers and ndarrays are not downcast
+        ("float32", np.array([1.0, 2.0]), "float64"),
+        ("float32", [array.array("d", [1.0]), [2.0]], "float64"),
+        ("float32", [array.array("f", [1.0]), [2.0]], "float32"),
+        ("float16", [array.array("f", [1.0]), [2.0]], "float32"),
+        # Non-native byte-order leaves preserve precision and native byte order
+        ("float32", [np.array([1.0], dtype=">f8"), [2.0]], "float64"),
+        ("float32", [np.array([1.0], dtype="<f8"), [2.0]], "float64"),
+        (
+            "float32",
+            [np.array([1.0], dtype=">f8"), np.array([2.0], dtype=">f8")],
+            "float64",
+        ),
+        ("float16", [np.array([1.0], dtype=">f8"), [2.0]], "float64"),
+        ("float16", [np.array([1.0], dtype=">f4"), [2.0]], "float32"),
+        ("float16", [np.array([1.0], dtype="<f4"), [2.0]], "float32"),
+        (
+            "float16",
+            [np.array([1.0], dtype=">f4"), np.array([2.0], dtype=">f4")],
+            "float32",
+        ),
+        (
+            "float16",
+            [np.array([1], dtype=">i8"), np.array([2.0], dtype=">f4")],
+            "float64",
+        ),
+        ("float32", [np.array([1 + 2j], dtype=">c8"), [2.0]], "complex64"),
+        ("float16", [np.array([1 + 2j], dtype=">c8"), [2.0]], "complex64"),
+        ("float32", [np.array([1 + 2j], dtype=">c16"), [2.0]], "complex128"),
+    ],
+)
+@config.change_flags(cast_policy="numpy+floatX")
+def test_autocast_sequence_numpy_floatX(floatX, value, expected):
+    with config.change_flags(floatX=floatX):
+        assert constant(value).dtype == expected
+        assert as_tensor_variable(value).dtype == expected
+
+
+@config.change_flags(cast_policy="numpy+floatX", floatX="float32")
+def test_autocast_sequence_edge_cases():
+    class FloatSubclass(float):
+        pass
+
+    class FloatSubclassWithArray(float):
+        def __array__(self, dtype=None, copy=None):
+            return np.array(1.0, dtype="float64")
+
+    class FloatSubclassLyingDtype(float):
+        dtype = "float16"
+
+    class FloatSubclassRaisingProps(float):
+        @property
+        def dtype(self):
+            raise RuntimeError("boom dtype")
+
+        @property
+        def __array__(self):
+            raise RuntimeError("boom __array__")
+
+    assert as_tensor_variable([FloatSubclass(1.0), 2.0]).dtype == "float32"
+    assert as_tensor_variable([FloatSubclassWithArray(1.0), 2.0]).dtype == "float32"
+    assert (
+        as_tensor_variable([FloatSubclassWithArray(1.0), 2.0]).dtype
+        == as_tensor_variable(FloatSubclassWithArray(1.0)).dtype
+    )
+    assert as_tensor_variable([FloatSubclassLyingDtype(1.0), 2.0]).dtype == "float32"
+    assert as_tensor_variable([FloatSubclassRaisingProps(1.0), 2.0]).dtype == "float32"
+    assert as_tensor_variable([constant(1.0, dtype="float64"), 2.0]).dtype == "float64"
+    assert as_tensor_variable([constant(1.0, dtype="float32"), 2.0]).dtype == "float32"
+    assert as_tensor_variable([1.0, 2.0], dtype="float64").dtype == "float64"
+    assert constant(array.array("d", [1.0, 2.0])).dtype == "float64"
+    assert constant(array.array("d", [])).dtype == "float64"
+    assert constant(memoryview(np.array([1.0, 2.0]))).dtype == "float64"
+    assert constant(memoryview(np.array([], dtype="float64"))).dtype == "float64"
+    assert ptm.add(fvector("x"), [1.0, 2.0]).dtype == "float32"
+
+    # Converting a sequence matches stacking individually converted elements across all numeric types
+    elems = [
+        1.0,
+        1,
+        1 + 2j,
+        np.bool_(True),
+        np.int8(1),
+        np.int16(1),
+        np.int32(1),
+        np.int64(1),
+        np.uint8(1),
+        np.uint16(1),
+        np.uint32(1),
+        np.uint64(1),
+        np.float16(1.0),
+        np.float32(1.0),
+        np.float64(1.0),
+        np.complex64(1 + 2j),
+        np.complex128(1 + 2j),
+        2**63,
+        -1,
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for floatX in ("float16", "float32", "float64"):
+            with config.change_flags(floatX=floatX):
+                for a, b in itertools.product(elems, repeat=2):
+                    assert (
+                        as_tensor_variable([a, b]).dtype
+                        == stack([as_tensor_variable(a), as_tensor_variable(b)]).dtype
+                    )
+
+    # Legacy custom cast_policy behavior is preserved
+    with config.change_flags(cast_policy="custom", floatX="float32"):
+        assert as_tensor_variable([1.0, 2.0]).dtype == "float64"
+
+    # Array-like list subclasses (empty, cyclic, or non-empty) are treated as typed leaves
+    class ArrayList(list):
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0, 2.0], dtype=dtype or "float64")
+
+    class ArrayInterfaceList(list):
+        @property
+        def __array_interface__(self):
+            return np.array([1.0, 2.0], dtype="float64").__array_interface__
+
+    empty_array_list = ArrayList()
+    cyclic_array_list = ArrayList()
+    cyclic_array_list.append(cyclic_array_list)
+    nonempty_array_list = ArrayList([1.0, 2.0])
+    iface_list = ArrayInterfaceList()
+    iface_list.append(iface_list)
+
+    for arr_like in (
+        empty_array_list,
+        cyclic_array_list,
+        nonempty_array_list,
+        iface_list,
+    ):
+        assert constant(arr_like).dtype == "float64"
+        assert constant([arr_like, [3.0, 4.0]]).dtype == "float64"
+        assert as_tensor_variable([arr_like, [3.0, 4.0]]).dtype == "float64"
+
+    # Raising .dtype / lower-priority array-protocol properties do not crash when np.asarray succeeds
+    class ListDtypeRaises(list):
+        @property
+        def dtype(self):
+            raise RuntimeError("boom dtype")
+
+    class TupleDtypeRaises(tuple):
+        @property
+        def dtype(self):
+            raise RuntimeError("boom dtype")
+
+    class ListRaisingArrayWithInterface(list):
+        @property
+        def __array__(self):
+            raise RuntimeError("boom __array__")
+
+        @property
+        def __array_interface__(self):
+            return np.array([1.0], dtype="float64").__array_interface__
+
+    class ListRaisingInterfaceWithStruct(list):
+        @property
+        def __array_interface__(self):
+            raise RuntimeError("boom __array_interface__")
+
+        @property
+        def __array_struct__(self):
+            return np.array([1.0], dtype="float64").__array_struct__
+
+    class ListRaisingProtocolsWithBuffer(list):
+        def __buffer__(self, flags):
+            return memoryview(np.array([1.0], dtype="float64"))
+
+        @property
+        def __array_struct__(self):
+            raise RuntimeError("boom __array_struct__")
+
+        @property
+        def __array_interface__(self):
+            raise RuntimeError("boom __array_interface__")
+
+        @property
+        def __array__(self):
+            raise RuntimeError("boom __array__")
+
+        @property
+        def dtype(self):
+            raise RuntimeError("boom dtype")
+
+    class ListBufferErrorFallback(list):
+        def __buffer__(self, flags):
+            raise BufferError("no buffer")
+
+    class ListAttrErrProtocols(list):
+        @property
+        def __array_struct__(self):
+            raise AttributeError("no struct")
+
+        @property
+        def __array_interface__(self):
+            raise AttributeError("no interface")
+
+        @property
+        def __array__(self):
+            raise AttributeError("no array")
+
+    class ObjRaisingDtype:
+        @property
+        def dtype(self):
+            raise RuntimeError("boom dtype")
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0], dtype=dtype or "float32")
+
+    class SubArrayRaisingDtype(np.ndarray):
+        @property
+        def dtype(self):
+            raise RuntimeError("boom ndarray dtype")
+
+    assert constant(ListDtypeRaises([1.0])).dtype == "float32"
+    assert constant(ListDtypeRaises([])).dtype == "float32"
+    assert constant([ListDtypeRaises([1.0]), [2.0]]).dtype == "float32"
+    assert constant(TupleDtypeRaises((1.0,))).dtype == "float32"
+    assert constant(TupleDtypeRaises(())).dtype == "float32"
+    assert constant(ListBufferErrorFallback([1.0])).dtype == "float32"
+    assert constant(ListAttrErrProtocols([1.0])).dtype == "float32"
+    assert constant([ObjRaisingDtype(), [2.0]]).dtype == "float32"
+    assert (
+        constant(
+            [np.array([1.0], dtype="float64").view(SubArrayRaisingDtype), [2.0]]
+        ).dtype
+        == "float64"
+    )
+    for cls in (
+        ListRaisingArrayWithInterface,
+        ListRaisingInterfaceWithStruct,
+        ListRaisingProtocolsWithBuffer,
+    ):
+        obj = cls([1.0])
+        assert constant(obj).dtype == "float64"
+        assert constant([obj, [2.0]]).dtype == "float64"
+
+    # Untrusted / lying / non-dtype .dtype attributes do not override NumPy's actual coercion dtype
+    class NoneDtypeArray:
+        dtype = None
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0], dtype=dtype or "float32")
+
+    class InvalidDtypeArray:
+        dtype = "not_a_dtype"
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0], dtype=dtype or "float32")
+
+    class LyingNarrowDtypeArray:
+        dtype = "float16"
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0], dtype=dtype or "float64")
+
+    class LyingWideDtypeArray:
+        dtype = float
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0], dtype=dtype or "float32")
+
+    class ListBareLyingDtype(list):
+        dtype = "float16"
+
+    class SubArrayLyingDtype(np.ndarray):
+        dtype = np.dtype("float16")
+
+    for floatX in ("float32", "float16"):
+        with config.change_flags(floatX=floatX):
+            assert constant([NoneDtypeArray(), [2.0]]).dtype == "float32"
+            assert constant([InvalidDtypeArray(), [2.0]]).dtype == "float32"
+            assert as_tensor_variable([NoneDtypeArray(), [2.0]]).dtype == "float32"
+            assert as_tensor_variable([InvalidDtypeArray(), [2.0]]).dtype == "float32"
+            assert constant([LyingNarrowDtypeArray(), [2.0]]).dtype == "float64"
+            assert (
+                as_tensor_variable([LyingNarrowDtypeArray(), [2.0]]).dtype == "float64"
+            )
+            assert constant([LyingWideDtypeArray(), [2.0]]).dtype == "float32"
+            assert as_tensor_variable([LyingWideDtypeArray(), [2.0]]).dtype == "float32"
+            assert (
+                constant(ListBareLyingDtype([np.float64(1.0), 2.0])).dtype == "float64"
+            )
+            assert constant(ListBareLyingDtype([1.0, 2.0])).dtype == floatX
+            assert (
+                constant(
+                    [np.array([1.0], dtype="float64").view(SubArrayLyingDtype), [2.0]]
+                ).dtype
+                == "float64"
+            )
+
+    # Shared-reference DAGs are memoized and preserve exact dtype inference
+    shared_row = [1.0, 2.0]
+    assert constant([shared_row, shared_row]).dtype == "float32"
+    assert as_tensor_variable([shared_row, shared_row]).dtype == "float32"
+    assert (
+        as_tensor_variable([shared_row, shared_row, [np.float64(3.0), 4.0]]).dtype
+        == "float64"
+    )
 
 
 class TestLongTensor:
