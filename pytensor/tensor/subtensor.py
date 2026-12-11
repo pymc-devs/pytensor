@@ -1442,7 +1442,7 @@ def vectorize_subtensor(op: Subtensor, node, batch_x, *batch_idxs):
     old_x, *_ = node.inputs
     batch_ndims = batch_x.type.ndim - old_x.type.ndim
     new_idx_list = (slice(None),) * batch_ndims + op.idx_list
-    return Subtensor(new_idx_list).make_node(batch_x, *batch_idxs)
+    return Subtensor(new_idx_list).make_node(batch_x, *batch_idxs).outputs
 
 
 class SubtensorPrinter(Printer):
@@ -2321,7 +2321,7 @@ def vectorize_advanced_subtensor(op: AdvancedSubtensor, node, *batch_inputs):
     # Otherwise we just need to add None slices for every new batch dim
     x_batch_ndim = batch_x.type.ndim - x.type.ndim
     new_idx_list = (slice(None),) * x_batch_ndim + op.idx_list
-    return type(op)(new_idx_list).make_node(batch_x, *batch_idxs)
+    return type(op)(new_idx_list).make_node(batch_x, *batch_idxs).outputs
 
 
 class AdvancedIncSubtensor(BaseSubtensor, COp):

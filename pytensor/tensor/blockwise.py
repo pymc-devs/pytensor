@@ -581,7 +581,7 @@ class Blockwise(COp):
 
 
 @_vectorize_node.register(Op)
-def vectorize_node_fallback(op: Op, node: Apply, *bached_inputs) -> Apply:
+def vectorize_node_fallback(op: Op, node: Apply, *bached_inputs) -> Sequence[Variable]:
     for inp in node.inputs:
         if not isinstance(inp.type, TensorType | ScalarType):
             raise NotImplementedError(
@@ -597,7 +597,8 @@ def vectorize_node_fallback(op: Op, node: Apply, *bached_inputs) -> Apply:
             [inp.type.ndim for inp in node.inputs],
             [out.type.ndim for out in node.outputs],
         )
-    return cast(Apply, Blockwise(op, signature=signature).make_node(*bached_inputs))
+    vect_node: Apply = Blockwise(op, signature=signature).make_node(*bached_inputs)
+    return vect_node.outputs
 
 
 _vectorize_node.register(Blockwise, _vectorize_not_needed)

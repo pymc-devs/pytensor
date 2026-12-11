@@ -315,10 +315,10 @@ def vectorize_argmax_node(op, node, batch_x):
     batch_ndim = batch_x.type.ndim - core_ndim
 
     if not batch_ndim:
-        return node.op.make_node(batch_x)
+        return node.op.make_node(batch_x).outputs
 
     batch_axes = get_normalized_batch_axes(op.axis, core_ndim, batch_ndim)
-    return type(op)(axis=batch_axes).make_node(batch_x)
+    return type(op)(axis=batch_axes).make_node(batch_x).outputs
 
 
 def makeKeepDims(x, y, axis):
@@ -4174,7 +4174,7 @@ def vecmat(
 
 @_vectorize_node.register(Dot)
 def vectorize_node_dot(op, node, batched_x, batched_y):
-    return matmul(batched_x, batched_y).owner
+    return [matmul(batched_x, batched_y)]
 
 
 def nan_to_num(x, nan=0.0, posinf=None, neginf=None):

@@ -407,12 +407,16 @@ def _vectorize_single_dim(outputs, replace, new_dim: str | None):
             )
         else:
             node_vect_outs_or_apply = _vectorize_node(node.op, node, *vect_inputs)
-            # Old API compatibility
-            node_vect_outs = (
-                node_vect_outs_or_apply.outputs
-                if isinstance(node_vect_outs_or_apply, Apply)
-                else node_vect_outs_or_apply
-            )
+            if isinstance(node_vect_outs_or_apply, Apply):
+                # Compatibility with the old API
+                warnings.warn(
+                    f"Returning an Apply node from the _vectorize_node implementation "
+                    f"for {node.op} is deprecated, return a list of output variables instead.",
+                    FutureWarning,
+                )
+                node_vect_outs = node_vect_outs_or_apply.outputs
+            else:
+                node_vect_outs = node_vect_outs_or_apply
 
         for output, vect_output in zip(node.outputs, node_vect_outs, strict=True):
             if output in vect_vars:

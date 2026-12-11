@@ -94,7 +94,7 @@ class JoinDims(Op):
 def _vectorize_joindims(op, node, x):
     [old_x] = node.inputs
     batched_ndims = x.type.ndim - old_x.type.ndim
-    return JoinDims(op.start_axis + batched_ndims, op.n_axes).make_node(x)
+    return JoinDims(op.start_axis + batched_ndims, op.n_axes).make_node(x).outputs
 
 
 def join_dims(
@@ -225,7 +225,7 @@ def _vectorize_splitdims(op, node, x, shape):
     if as_tensor_variable(shape).type.ndim != 1:
         return vectorize_node_fallback(op, node, x, shape)
 
-    return SplitDims(axis=op.axis + batched_ndims).make_node(x, shape)
+    return SplitDims(axis=op.axis + batched_ndims).make_node(x, shape).outputs
 
 
 def split_dims(

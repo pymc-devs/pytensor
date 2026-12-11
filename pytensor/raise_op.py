@@ -198,6 +198,6 @@ def vectorize_check_and_raise(op, node, batch_x, batch_cond):
         # We broadcast after the Check Op, so it can be removed more easily if not needed
         x_core_ndim = node.inputs[0].type.ndim
         batch_out, _ = broadcast_arrays(out, shape_padright(batch_cond, x_core_ndim))
-        return batch_out.owner
+        return [batch_out]
     else:
-        return op.make_node(batch_x, batch_cond)
+        return op.make_node(batch_x, batch_cond).outputs

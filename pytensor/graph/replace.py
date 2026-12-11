@@ -215,7 +215,7 @@ def graph_replace(
 
 
 @singledispatch
-def _vectorize_node(op: Op, node: Apply, *batched_inputs) -> Apply | Sequence[Variable]:
+def _vectorize_node(op: Op, node: Apply, *batched_inputs) -> Sequence[Variable]:
     # Default implementation is provided in pytensor.tensor.blockwise
     raise NotImplementedError
 
@@ -316,12 +316,17 @@ def vectorize_graph(
         vect_inputs = [vect_vars.get(inp, inp) for inp in node.inputs]
 
         vect_node_or_outputs = _vectorize_node(node.op, node, *vect_inputs)
-        # Compatibility with the old API
-        vect_outputs = (
-            vect_node_or_outputs.outputs
-            if isinstance(vect_node_or_outputs, Apply)
-            else vect_node_or_outputs
-        )
+        vect_outputs: Sequence[Variable]
+        if isinstance(vect_node_or_outputs, Apply):
+            # Compatibility with the old API
+            warnings.warn(
+                f"Returning an Apply node from the _vectorize_node implementation "
+                f"for {node.op} is deprecated, return a list of output variables instead.",
+                FutureWarning,
+            )
+            vect_outputs = vect_node_or_outputs.outputs
+        else:
+            vect_outputs = vect_node_or_outputs
 
         for output, vect_output in zip(node.outputs, vect_outputs, strict=True):
             if output in vect_vars:
