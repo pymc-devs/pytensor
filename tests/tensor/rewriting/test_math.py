@@ -4919,7 +4919,7 @@ class TestSoftplusRewrites:
         assert isinstance(topo[2].op.scalar_op, pytensor.scalar.Neg)
         f(np.random.random(54).astype(config.floatX))
 
-    def test_log1msigm_to_softplus(self):
+    def test_log_sigmoid_complement_to_softplus(self):
         x = matrix()
 
         out = log(1 - sigmoid(x))
@@ -4939,6 +4939,14 @@ class TestSoftplusRewrites:
         np.testing.assert_allclose(
             f(np.full((1, 1), 1000, dtype=x.dtype)), np.log(offset - x_dtype(1))
         )
+
+        xf = fmatrix()
+        result = RewriteTester(
+            [xf],
+            [log(np.float64(1) - sigmoid(xf))],
+            include=("canonicalize", "stabilize"),
+        )
+        result.assert_graph(cast(-softplus(xf), "float64"), strict_dtype=True)
 
         # Same test with a flatten
         out = log(1 - pt.flatten(sigmoid(x)))

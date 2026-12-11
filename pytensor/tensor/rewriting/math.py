@@ -3614,14 +3614,6 @@ logsigm_to_softplus = PatternNodeRewriter(
     tracks=[sigmoid],
     get_nodes=get_clients_at_depth1,
 )
-log1msigm_to_softplus = PatternNodeRewriter(
-    (log, (sub, dict(pattern="y", constraint=_is_1), (sigmoid, "x"))),
-    (neg, (softplus, "x")),
-    allow_multiple_clients=True,
-    values_eq_approx=values_eq_approx_remove_inf,
-    tracks=[sigmoid],
-    get_nodes=get_clients_at_depth2,
-)
 log1p_neg_sigmoid = PatternNodeRewriter(
     (log1p, (neg, (sigmoid, "x"))),
     (neg, (softplus, "x")),
@@ -3630,11 +3622,21 @@ log1p_neg_sigmoid = PatternNodeRewriter(
     tracks=[sigmoid],
     get_nodes=get_clients_at_depth2,
 )
+# Canonicalize can write the negation as multiplication by -1.
+log1p_mul_neg_sigmoid = PatternNodeRewriter(
+    (log1p, (mul, -1, (sigmoid, "x"))),
+    (neg, (softplus, "x")),
+    values_eq_approx=values_eq_approx_remove_inf,
+    allow_multiple_clients=True,
+    tracks=[sigmoid],
+    get_nodes=get_clients_at_depth2,
+)
 
 register_stabilize(logsigm_to_softplus, name="logsigm_to_softplus")
-register_stabilize(log1msigm_to_softplus, name="log1msigm_to_softplus")
 register_stabilize(log1p_neg_sigmoid, name="log1p_neg_sigmoid")
 register_specialize(log1p_neg_sigmoid, name="log1p_neg_sigmoid")
+register_stabilize(log1p_mul_neg_sigmoid, name="log1p_mul_neg_sigmoid")
+register_specialize(log1p_mul_neg_sigmoid, name="log1p_mul_neg_sigmoid")
 
 
 def is_1pexp(t, only_process_constants=True):
