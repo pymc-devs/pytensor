@@ -1,3 +1,4 @@
+import array
 import itertools
 import pickle
 from functools import partial
@@ -3288,6 +3289,81 @@ def test_autocast_numpy_floatX():
                 ok(-x + 1, floatX)
                 ok(np.asarray(x), floatX)
                 ok(np.float64(x), floatX)
+
+
+@pytest.mark.parametrize(
+    ("floatX", "value", "expected"),
+    [
+        # Plain Python float sequences (including empty) respect floatX
+        ("float32", [], "float32"),
+        ("float32", [[]], "float32"),
+        ("float32", [1.0, 2.0], "float32"),
+        ("float32", (1.0, 2.0), "float32"),
+        ("float32", [[1.0, 2.0], (3.0, 4.0)], "float32"),
+        ("float16", [1.0, 2.0], "float16"),
+        ("float64", [1.0, 2.0], "float64"),
+        # Mixed untyped Python scalars promote via upcast under numpy+floatX
+        ("float32", [1, 2.0], "float32"),
+        ("float32", [True, 2.0], "float32"),
+        ("float32", [2**63, 1.0], "float32"),
+        ("float16", [1, 2.0], "float16"),
+        # Explicitly typed float64 leaves are preserved
+        ("float32", [np.float64(1.0), 2.0], "float64"),
+        ("float32", [(1.0, np.float64(2.0))], "float64"),
+        ("float32", [np.array([1.0], dtype="float64"), [2.0]], "float64"),
+        ("float16", [np.float64(1.0), 2.0], "float64"),
+        # Explicitly typed float32 / float16 / integer leaves follow upcast
+        ("float32", [np.float32(1.0), 2.0], "float32"),
+        ("float32", [np.array([1.0], dtype="float32"), [2.0]], "float32"),
+        ("float32", [np.int64(1), 2.0], "float32"),
+        ("float32", [np.int64(1), np.float32(2.0)], "float32"),
+        ("float16", [np.float32(1.0), 2.0], "float32"),
+        ("float16", [np.int64(1), np.float32(2.0)], "float64"),
+        ("float16", [np.int16(1), np.float16(2.0)], "float16"),
+        # Non-float and complex sequences keep their dtype
+        ("float32", [1, 2], "int64"),
+        ("float32", [True, False], "bool"),
+        ("float32", [1 + 2j, 2.0], "complex128"),
+        # Typed buffers and ndarrays are not downcast
+        ("float32", np.array([1.0, 2.0]), "float64"),
+        ("float32", [array.array("d", [1.0]), [2.0]], "float64"),
+        ("float32", [array.array("f", [1.0]), [2.0]], "float32"),
+        ("float16", [array.array("f", [1.0]), [2.0]], "float32"),
+    ],
+)
+@config.change_flags(cast_policy="numpy+floatX")
+def test_autocast_sequence_numpy_floatX(floatX, value, expected):
+    with config.change_flags(floatX=floatX):
+        assert constant(value).dtype == expected
+        assert as_tensor_variable(value).dtype == expected
+
+
+@config.change_flags(cast_policy="numpy+floatX", floatX="float32")
+def test_autocast_sequence_edge_cases():
+    class FloatSubclass(float):
+        pass
+
+    assert as_tensor_variable([FloatSubclass(1.0), 2.0]).dtype == "float32"
+    assert as_tensor_variable([constant(1.0, dtype="float64"), 2.0]).dtype == "float64"
+    assert as_tensor_variable([constant(1.0, dtype="float32"), 2.0]).dtype == "float32"
+    assert as_tensor_variable([1.0, 2.0], dtype="float64").dtype == "float64"
+    assert constant(array.array("d", [1.0, 2.0])).dtype == "float64"
+    assert constant(memoryview(np.array([1.0, 2.0]))).dtype == "float64"
+    assert ptm.add(fvector("x"), [1.0, 2.0]).dtype == "float32"
+
+    # Converting a sequence matches stacking individually converted elements
+    elems = [1.0, 1, np.float64(1.0), np.float32(1.0), np.float16(1.0), np.int64(1)]
+    for floatX in ("float16", "float32", "float64"):
+        with config.change_flags(floatX=floatX):
+            for a, b in itertools.product(elems, repeat=2):
+                assert (
+                    as_tensor_variable([a, b]).dtype
+                    == stack([as_tensor_variable(a), as_tensor_variable(b)]).dtype
+                )
+
+    # Legacy custom cast_policy behavior is preserved
+    with config.change_flags(cast_policy="custom", floatX="float32"):
+        assert as_tensor_variable([1.0, 2.0]).dtype == "float64"
 
 
 class TestLongTensor:

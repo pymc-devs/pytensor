@@ -206,6 +206,41 @@ class autocast_float_as:
         autocast_float.dtypes = self.old_dtypes
 
 
+def _infer_sequence_float_dtype(x: list | tuple) -> str:
+    """Infer the dtype of a nested list/tuple under ``numpy+floatX``.
+
+    Plain Python floats take ``config.floatX``; explicitly typed leaves
+    keep their own dtype and participate in ``upcast``.
+    """
+    dtypes: set[str] = set()
+    floatX = config.floatX
+    stack: list[Any] = list(x)
+    while stack:
+        elem = stack.pop()
+        elem_type = type(elem)
+        if elem_type is builtins.float:
+            dtypes.add(floatX)
+        elif elem_type is builtins.int:
+            dtypes.add("int64" if -(1 << 63) <= elem < (1 << 63) else "uint64")
+        elif elem_type is builtins.bool:
+            dtypes.add("bool")
+        elif isinstance(elem, list | tuple) and not hasattr(elem, "dtype"):
+            stack.extend(elem)
+        elif hasattr(elem, "dtype"):
+            dt = str(np.dtype(elem.dtype))
+            if dt == "float64":
+                return "float64"
+            dtypes.add(dt)
+        elif isinstance(elem, builtins.float):
+            dtypes.add(floatX)
+        else:
+            dt = str(np.asarray(elem).dtype)
+            if dt == "float64":
+                return "float64"
+            dtypes.add(dt)
+    return upcast(*dtypes)
+
+
 def convert(x, dtype=None):
     """Convert the input to a properly typed NumPy value according to the current casting policy.
 
@@ -245,8 +280,18 @@ def convert(x, dtype=None):
             # long, we will behave like the current NumPy version: it
             # will work if the long fits in int64 or uint64.
             x_ = np.asarray(x)
-            if x_.size == 0 and not hasattr(x, "dtype"):
-                x_ = np.asarray(x, dtype=config.floatX)
+            if not hasattr(x, "dtype"):
+                if x_.size == 0:
+                    x_ = np.asarray(x, dtype=config.floatX)
+                elif (
+                    config.cast_policy == "numpy+floatX"
+                    and isinstance(x, list | tuple)
+                    and x_.dtype in ("float64", "float32")
+                    and x_.dtype.itemsize > np.dtype(config.floatX).itemsize
+                ):
+                    inferred_dtype = _infer_sequence_float_dtype(x)
+                    if inferred_dtype != str(x_.dtype):
+                        x_ = x_.astype(inferred_dtype)
     assert issubclass(type(x_), np.ndarray | np.memmap)
     return x_
 
