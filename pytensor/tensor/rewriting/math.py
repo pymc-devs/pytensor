@@ -670,6 +670,30 @@ def negated_float_argument(value):
     return None
 
 
+def neg_softplus_replacement(outer_op, value, dtype):
+    positive = negated_float_argument(value)
+    if positive is None or positive.owner_op != softplus:
+        return None
+
+    [x] = positive.owner.inputs
+    x = cast(x, dtype)
+    match outer_op:
+        case ps_math.Log1mexp():
+            return -softplus(-x)
+
+
+@register_stabilize
+@node_rewriter([log1mexp])
+def local_log1mexp_neg_softplus(fgraph, node):
+    """``log1mexp(-softplus(x)) -> -softplus(-x)``."""
+    replacements = rewrite_unary_inverse_through_switch(
+        fgraph, node, neg_softplus_replacement
+    )
+    if replacements is not None:
+        replacements[0].tag.values_eq_approx = values_eq_approx_remove_inf
+    return replacements
+
+
 @register_canonicalize
 @register_specialize
 @node_rewriter([sqrt, sqr])

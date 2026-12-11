@@ -5028,6 +5028,23 @@ class TestSoftplusRewrites:
         assert isinstance(topo[2].op.scalar_op, pytensor.scalar.Neg)
         f(np.random.random(54).astype(config.floatX))
 
+    def test_log1mexp_neg_softplus(self):
+        x = pt.dvector("x")
+        positive = softplus(x)
+        negative = np.array([-1.0])
+        outputs = [
+            log1mexp(-positive),
+            log1mexp(negative * positive),
+            log1mexp(positive * negative),
+        ]
+        result = RewriteTester([x], outputs, include="stabilize")
+        expected = -softplus(-x)
+        result.assert_graph(expected, expected, expected, strict_dtype=True)
+
+        values = np.array([-np.inf, -1000.0, 0.0, 40.0, np.inf, np.nan])
+        expected = [-np.inf, -1000.0, -np.log(2.0), -np.exp(-40.0), -0.0, np.nan]
+        result.assert_close([values], [expected, expected, expected])
+
     def test_log_sigmoid_complement_to_softplus(self):
         x = matrix()
 
