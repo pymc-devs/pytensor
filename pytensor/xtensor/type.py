@@ -334,7 +334,7 @@ class XTensorVariable(Variable[_XTensorTypeType, OptionalApplyType]):
         return px.math.mod(self, other)
 
     def __divmod__(self, other):
-        return px.math.divmod(self, other)
+        return px.math.floor_div(self, other), px.math.mod(self, other)
 
     def __truediv__(self, other):
         return px.math.true_div(self, other)
@@ -361,7 +361,7 @@ class XTensorVariable(Variable[_XTensorTypeType, OptionalApplyType]):
         return px.math.mod(other, self)
 
     def __rdivmod__(self, other):
-        return px.math.divmod(other, self)
+        return px.math.floor_div(other, self), px.math.mod(other, self)
 
     def __rpow__(self, other):
         return px.math.pow(other, self)

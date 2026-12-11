@@ -141,6 +141,21 @@ def test_multiple_constant():
     np.testing.assert_allclose(res, expected_res)
 
 
+def test_divmod():
+    x = xtensor("x", dims=("a",), shape=(3,), dtype="int64")
+    y = xtensor("y", dims=("b",), shape=(2,), dtype="int64")
+
+    fn = xr_function([x, y], [*divmod(x, y), *divmod(7, y)])
+
+    x_test = DataArray(np.array([7, -7, 9]), dims="a")
+    y_test = DataArray(np.array([2, -4]), dims="b")
+    quotient, remainder, rquotient, rremainder = fn(x_test, y_test)
+    xr_assert_allclose(quotient, x_test // y_test)
+    xr_assert_allclose(remainder, x_test % y_test)
+    xr_assert_allclose(rquotient, 7 // y_test)
+    xr_assert_allclose(rremainder, 7 % y_test)
+
+
 def test_cast():
     x = xtensor("x", shape=(2, 3), dims=("a", "b"), dtype="float32")
     yf64 = x.astype("float64")
