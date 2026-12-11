@@ -179,6 +179,30 @@ def test_erfcx():
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_sigmoid_softplus_accuracy(dtype):
+    """Within a few ULP over |x| up to 1e3, including the lower tail where sigmoid
+    is subnormal, and the special values."""
+    from scipy.special import expit
+
+    x = pt.vector("x", dtype=dtype)
+    grid = np.geomspace(1e-300 if dtype == "float64" else 1e-37, 1e3, 2001)
+    grid = np.concatenate([grid, np.linspace(0, 750, 1501)])
+    special = [0.0, -0.0, np.inf, -np.inf, np.nan]
+    values = np.concatenate([grid, -grid, special]).astype(dtype)
+    tiny = np.finfo(dtype).smallest_subnormal
+    rtol = 4 * np.finfo(dtype).eps
+    v = values.astype("float64")
+    with np.errstate(invalid="ignore", over="ignore"):
+        softplus_ref = np.logaddexp(0.0, v)
+        # expit flushes to zero where exp(-x) overflows
+        sigmoid_ref = np.where(v < 0, np.exp(v) / (1 + np.exp(v)), expit(v))
+    for out, ref in [(pt.sigmoid(x), sigmoid_ref), (pt.softplus(x), softplus_ref)]:
+        (res,) = run_node(out.owner, values)
+        # the subnormal results have fewer digits: an absolute error of a few of them
+        np.testing.assert_allclose(res, ref.astype(dtype), rtol=rtol, atol=4 * tiny)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_gammaln_psi(dtype):
     """Every branch of the table kernels: below 1, each octave of [1, 64), Stirling,
     the zeros at 1, 2 and x0, and the fallback for x <= 0 and NaN."""

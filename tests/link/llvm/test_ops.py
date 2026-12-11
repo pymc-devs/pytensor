@@ -604,6 +604,21 @@ def test_fused_elemwise_patterns():
     assert any(s.startswith("FusedElemwise") for s in steps(f))
 
 
+def test_sigmoid_and_softplus_share_exp():
+    """Fused, sigmoid(x), softplus(x) and softplus(-x) compute one exp(-|x|), and one
+    log1p of it."""
+    x = pt.vector("x")
+    f = compare(
+        [x],
+        pt.sigmoid(x) * pt.softplus(x) + pt.softplus(-x),
+        [np.linspace(-50, 50, 101)],
+    )
+    text = f.maker.linker.ir(optimized=True)
+    n_exp = len(re.findall(r"call [^@\n]*@(?:_ZGV\w+_)?exp\(", text))
+    n_log1p = len(re.findall(r"call [^@\n]*@(?:_ZGV\w+_)?log1p\(", text))
+    assert n_exp == n_log1p > 0
+
+
 def test_fused_elemwise_in_memory_order():
     # transposes of C inputs: the loop nest follows their order, with reductions and
     # increments along the innermost axis in memory (axis 0) carried in registers

@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 #: Bump for a change of the generated code that isn't committed yet: of an emitter, of
 #: the code around it, of the runtime or of the kernels' saved format. A commit changes
 #: PyTensor's version, which invalidates the cache by itself (`code_version`).
-EMITTER_VERSION = 1
+EMITTER_VERSION = 3
 
 #: The version of the entries' layout (`store`).
 FORMAT = 1
