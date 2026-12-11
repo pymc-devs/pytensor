@@ -1,5 +1,5 @@
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import IntFlag, auto
 from typing import Any
@@ -124,6 +124,9 @@ class AssumptionKey:
 
     def __repr__(self) -> str:
         return self.name
+
+    def __hash__(self) -> int:
+        return hash(self.name)
 
     def assume(self, x: TensorLike, *, state: bool = True):
         """Return a view of *x* declaring this assumption.
@@ -561,33 +564,50 @@ class AssumptionFeature(Feature):
         rules produce ``FactState.CONFLICT``.
         """
 
-        def deps(v: Any) -> tuple:
-            # Stop descending at cached variables — their facts (and their ancestors')
-            # are already settled for this key.
-            if (v, key) in self.cache:
-                return ()
-            owner = getattr(v, "owner", None)
-            return tuple(owner.inputs) if owner is not None else ()
+        cache = self.cache
+        owner = var.owner
+        pending: Iterable[Any]
+        # Skip the topological walk when all direct inputs already have a
+        # cached state for this key, including when there are no inputs.
+        if owner is None or all((inp, key) in cache for inp in owner.inputs):
+            pending = (var,)
+        else:
 
-        for v in walk_toposort([var], deps):
-            if (v, key) in self.cache:
+            def deps(v: Any):
+                # Stop descending at cached variables — their facts (and their ancestors')
+                # are already settled for this key.
+                if (v, key) in cache:
+                    return ()
+                owner = v.owner
+                return owner.inputs if owner is not None else ()
+
+            pending = walk_toposort([var], deps)
+
+        for v in pending:
+            cache_key = (v, key)
+            if cache_key in cache:
                 continue
 
             # Cache UNKNOWN up front so any recursive ``self.get(v, other_key)`` triggered
             # by the IMPLIES checks sees a placeholder instead of recursing back here.
-            self.cache[(v, key)] = FactState.UNKNOWN
+            cache[cache_key] = FactState.UNKNOWN
             self._var_to_keys.setdefault(v, set()).add(key)
 
             type_rule = TYPE_INFER_REGISTRY.get(key)
             state = FactState.UNKNOWN if type_rule is None else type_rule(v)
 
-            owner = getattr(v, "owner", None)
+            owner = v.owner
             if owner is not None:
                 input_states = [self.get(inp, key) for inp in owner.inputs]
                 output_states = infer_assumption_for_node(
                     key, owner.op, self, self.fgraph, owner, input_states
                 )
-                state = FactState.join(state, output_states[owner.outputs.index(v)])
+                inferred = output_states[v.index]
+                state = (
+                    inferred
+                    if state is FactState.UNKNOWN
+                    else FactState.join(state, inferred)
+                )
             elif isinstance(v, TensorConstant) and key in CONSTANT_INFER_REGISTRY:
                 state = FactState.join(state, CONSTANT_INFER_REGISTRY[key](v))
 
@@ -623,9 +643,9 @@ class AssumptionFeature(Feature):
                     f"Conflicting evidence for {key} on {v!r} from inference rules."
                 )
 
-            self.cache[(v, key)] = state
+            cache[cache_key] = state
 
-        return self.cache[(var, key)]
+        return cache[(var, key)]
 
     def _drop_unknown_downstream(self, start_vars) -> None:
         """Drop UNKNOWN entries for *start_vars* and downstream so they re-probe."""
