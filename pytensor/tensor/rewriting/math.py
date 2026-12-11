@@ -680,6 +680,10 @@ def neg_softplus_replacement(outer_op, value, dtype):
     match outer_op:
         case ps_math.Log1mexp():
             return -softplus(-x)
+        case ps.Exp():
+            return sigmoid(-x)
+        case ps.Expm1():
+            return -sigmoid(x)
 
 
 @register_stabilize
@@ -692,6 +696,17 @@ def local_log1mexp_neg_softplus(fgraph, node):
     if replacements is not None:
         replacements[0].tag.values_eq_approx = values_eq_approx_remove_inf
     return replacements
+
+
+@register_specialize
+@node_rewriter([exp, expm1])
+def local_exp_neg_softplus(fgraph, node):
+    """exp(-softplus(x)) -> sigmoid(-x); expm1(-softplus(x)) -> -sigmoid(x).
+
+    Run after stabilization. The sigmoid pullback can round to zero while the
+    derivative of the original expression is still representable.
+    """
+    return rewrite_unary_inverse_through_switch(fgraph, node, neg_softplus_replacement)
 
 
 @register_canonicalize

@@ -2115,6 +2115,25 @@ class TestExpLog:
             decimal=6,
         )
 
+    @pytest.mark.parametrize("dtype, tail", [("float32", 100), ("float64", 720)])
+    def test_exp_neg_softplus_specializes(self, dtype, tail):
+        x = pt.vector("x", dtype=dtype)
+        positive = softplus(x)
+        outputs = [exp(-positive), expm1(-positive)]
+
+        result = RewriteTester([x], outputs, include=("canonicalize", "stabilize"))
+        negative = mul(np.array([-1], dtype=dtype), positive)
+        result.assert_graph(exp(negative), expm1(negative), strict_dtype=True)
+
+        # SciPy's expit in the Python linker rounds these subnormal tails to zero.
+        result = RewriteTester(
+            [x], outputs, include=("canonicalize", "specialize"), linker="numba"
+        )
+        result.assert_graph(sigmoid(-x), -sigmoid(x), strict_dtype=True)
+        result.assert_eval(
+            np.array([-np.inf, -tail, -40, 0, 40, tail, np.inf, np.nan], dtype=dtype)
+        )
+
     def test_log1pexp_log(self):
         # log1pexp(log(x)) -> log1p(x)
         data_valid = np.random.random((4, 3)).astype("float32") * 2
