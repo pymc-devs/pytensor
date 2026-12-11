@@ -34,6 +34,7 @@ from pytensor.tensor.basic import (
     cast,
     constant,
     join,
+    switch,
     tile,
 )
 from pytensor.tensor.blas import Gemm, Gemv
@@ -70,6 +71,7 @@ from pytensor.tensor.rewriting.basic import (
     local_merge_alloc,
     local_useless_alloc,
     local_useless_elemwise,
+    local_useless_switch,
     topo_constant_folding,
     topo_unconditional_constant_folding,
     topological_second_sink,
@@ -114,7 +116,7 @@ from pytensor.tensor.type import (
     vector,
 )
 from tests import unittest_tools as utt
-from tests.unittest_tools import assert_equal_computations
+from tests.unittest_tools import RewriteTester, assert_equal_computations
 
 
 rewrite_mode = config.mode
@@ -1052,6 +1054,21 @@ class TestLocalUselessSwitch:
         vy = np.array([[7, 8, 9], [10, 11, 12]], dtype=dtype2)
         np_res = np.where(cond, vx, vy)
         assert np.array_equal(f(vx, vy), np_res)
+
+    def test_alloc_constant(self):
+        size = pt.lscalar("size")
+        left, right = pt.dscalars("left", "right")
+        out = switch(pt.alloc(np.array(True), size), left, right)
+
+        result = RewriteTester(
+            [size, left, right],
+            [out],
+            include=None,
+            custom_rewrite=local_useless_switch,
+        )
+        assert not any(node.op == switch for node in result.rewr_fg.apply_nodes)
+        result.assert_eval(0, 1.0, 2.0)
+        result.assert_eval(3, 1.0, 2.0)
 
     @pytest.mark.parametrize(
         "dtype1",

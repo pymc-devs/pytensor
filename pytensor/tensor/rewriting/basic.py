@@ -1091,21 +1091,19 @@ def equivalent_up_to_constant_casting(a, b) -> bool:
 @register_infer_shape
 @register_useless("shape_unsafe")
 @register_canonicalize("fast_compile", "shape_unsafe")
+@register_stabilize("shape_unsafe")
 @register_specialize("shape_unsafe")
 @node_rewriter([switch])
 def local_useless_switch(fgraph, node):
-    """
-    This rewrite makes the following changes in a graph:
+    """Select the surviving branch of a redundant switch.
 
-        switch(cond, left, right) ->
-            if cond is constant and cond == 0: right
-            if cond is constant and cond != 0: left
-            if left is right -> left
+    switch(cond, left, right) -> right when cond is uniformly zero
+    switch(cond, left, right) -> left when cond is uniformly nonzero
+    switch(cond, left, left) -> left
+    switch(le(shape_i{id}(X), 0), 0, shape_i{id}(X)) -> shape_i{id}(X)
 
-    and
-
-        switch(le(shape_i{id}(X), 0), 0, shape_i{id}(X)) -> shape_i{id}(X)
-
+    The constant-condition cases also apply to an Alloc of a uniform constant.
+    The selected branch is broadcast to the original output shape.
     """
 
     left = node.inputs[1]
@@ -1113,8 +1111,11 @@ def local_useless_switch(fgraph, node):
     cond_var = node.inputs[0]
     out_bcast = node.outputs[0].type.broadcastable
 
-    if isinstance(cond_var, TensorConstant) and cond_var.unique_value is not None:
-        if cond_var.unique_value == 0:
+    cond_fill = (
+        cond_var.owner.inputs[0] if isinstance(cond_var.owner_op, Alloc) else cond_var
+    )
+    if isinstance(cond_fill, TensorConstant) and cond_fill.unique_value is not None:
+        if cond_fill.unique_value == 0:
             correct_out = right
         else:
             correct_out = left
