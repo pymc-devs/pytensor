@@ -3329,6 +3329,27 @@ def test_autocast_numpy_floatX():
         ("float32", [array.array("d", [1.0]), [2.0]], "float64"),
         ("float32", [array.array("f", [1.0]), [2.0]], "float32"),
         ("float16", [array.array("f", [1.0]), [2.0]], "float32"),
+        # Non-native byte-order leaves preserve precision and native byte order
+        ("float32", [np.array([1.0], dtype=">f8"), [2.0]], "float64"),
+        ("float32", [np.array([1.0], dtype="<f8"), [2.0]], "float64"),
+        (
+            "float32",
+            [np.array([1.0], dtype=">f8"), np.array([2.0], dtype=">f8")],
+            "float64",
+        ),
+        ("float16", [np.array([1.0], dtype=">f8"), [2.0]], "float64"),
+        ("float16", [np.array([1.0], dtype=">f4"), [2.0]], "float32"),
+        ("float16", [np.array([1.0], dtype="<f4"), [2.0]], "float32"),
+        (
+            "float16",
+            [np.array([1.0], dtype=">f4"), np.array([2.0], dtype=">f4")],
+            "float32",
+        ),
+        (
+            "float16",
+            [np.array([1], dtype=">i8"), np.array([2.0], dtype=">f4")],
+            "float64",
+        ),
     ],
 )
 @config.change_flags(cast_policy="numpy+floatX")
@@ -3364,6 +3385,62 @@ def test_autocast_sequence_edge_cases():
     # Legacy custom cast_policy behavior is preserved
     with config.change_flags(cast_policy="custom", floatX="float32"):
         assert as_tensor_variable([1.0, 2.0]).dtype == "float64"
+
+    # Array-like list subclasses (empty, cyclic, or non-empty) are treated as typed leaves
+    class ArrayList(list):
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0, 2.0], dtype=dtype or "float64")
+
+    class ArrayInterfaceList(list):
+        @property
+        def __array_interface__(self):
+            return np.array([1.0, 2.0], dtype="float64").__array_interface__
+
+    empty_array_list = ArrayList()
+    cyclic_array_list = ArrayList()
+    cyclic_array_list.append(cyclic_array_list)
+    nonempty_array_list = ArrayList([1.0, 2.0])
+    iface_list = ArrayInterfaceList()
+    iface_list.append(iface_list)
+
+    for arr_like in (
+        empty_array_list,
+        cyclic_array_list,
+        nonempty_array_list,
+        iface_list,
+    ):
+        assert constant(arr_like).dtype == "float64"
+        assert constant([arr_like, [3.0, 4.0]]).dtype == "float64"
+        assert as_tensor_variable([arr_like, [3.0, 4.0]]).dtype == "float64"
+
+    # Objects with dtype=None or invalid .dtype fall back safely to np.asarray
+    class NoneDtypeArray:
+        dtype = None
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0], dtype=dtype or "float32")
+
+    class InvalidDtypeArray:
+        dtype = "not_a_dtype"
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1.0], dtype=dtype or "float32")
+
+    for floatX in ("float32", "float16"):
+        with config.change_flags(floatX=floatX):
+            assert constant([NoneDtypeArray(), [2.0]]).dtype == "float32"
+            assert constant([InvalidDtypeArray(), [2.0]]).dtype == "float32"
+            assert as_tensor_variable([NoneDtypeArray(), [2.0]]).dtype == "float32"
+            assert as_tensor_variable([InvalidDtypeArray(), [2.0]]).dtype == "float32"
+
+    # Shared-reference DAGs are memoized and preserve exact dtype inference
+    shared_row = [1.0, 2.0]
+    assert constant([shared_row, shared_row]).dtype == "float32"
+    assert as_tensor_variable([shared_row, shared_row]).dtype == "float32"
+    assert (
+        as_tensor_variable([shared_row, shared_row, [np.float64(3.0), 4.0]]).dtype
+        == "float64"
+    )
 
 
 class TestLongTensor:
