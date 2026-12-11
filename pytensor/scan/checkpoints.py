@@ -1,5 +1,6 @@
 import pytensor.tensor.basic as ptb
-from pytensor.scan.basic import scan
+from pytensor.scan.basic import get_updates_and_outputs, scan
+from pytensor.scan.utils import until
 from pytensor.tensor.math import ceil, eq, neq
 from pytensor.tensor.subtensor import set_subtensor
 
@@ -127,12 +128,14 @@ def scan_checkpoints(
 
     # Pad the sequences if needed
     if padding:
-        for i, s in enumerate(sequences):
+        padded_sequences = []
+        for s in sequences:
             overshoots_by = s.shape[0] % save_every_N
             overshoots = neq(overshoots_by, 0)
             n = (save_every_N - overshoots_by) * overshoots
             z = ptb.zeros((n, *s.shape[1:]), dtype=s.dtype)
-            sequences[i] = ptb.join(0, s, z)
+            padded_sequences.append(ptb.join(0, s, z))
+        sequences = padded_sequences
 
     # Establish the input variables of the outer scan
     o_sequences = [
@@ -144,29 +147,55 @@ def scan_checkpoints(
         for s in sequences
     ]
     o_sequences.append(i_n_steps)
-    new_nitsots = [i for i in outputs_info if i is None]
     o_nonsequences = non_sequences
 
     def outer_step(*args):
         # Separate the received arguments into their respective (seq, outputs
         # from previous iterations, nonseqs) categories
-        i_sequences = list(args[: len(o_sequences)])
-        i_prev_outputs = list(args[len(o_sequences) : -len(o_nonsequences)])
-        i_non_sequences = list(args[-len(o_nonsequences) :])
-        i_outputs_infos = i_prev_outputs + [
-            None,
-        ] * len(new_nitsots)
+        n_seqs = len(o_sequences)
+        n_prev_outputs = len(args) - n_seqs - len(o_nonsequences)
+        i_sequences = list(args[:n_seqs])
+        i_prev_outputs = iter(args[n_seqs : n_seqs + n_prev_outputs])
+        i_non_sequences = list(args[n_seqs + n_prev_outputs :])
+        # Outputs without an initial state keep their position in outputs_info
+        i_outputs_infos = [
+            None if info is None else next(i_prev_outputs) for info in outputs_info
+        ]
 
-        # Call the user-provided function with the proper arguments
-        results_and_updates = scan(
-            fn=fn,
+        inner_scan_kwargs = dict(
             sequences=i_sequences[:-1],
-            outputs_info=i_outputs_infos,
             non_sequences=i_non_sequences,
             name=name + "_inner",
             n_steps=i_sequences[-1],
             return_updates=return_updates,
         )
+
+        is_while = False
+
+        def inner_step(*inner_args):
+            nonlocal is_while
+            inner_outputs = fn(*inner_args)
+            is_while = get_updates_and_outputs(inner_outputs)[0] is not None
+            return inner_outputs
+
+        # Call the user-provided function with the proper arguments
+        results_and_updates = scan(
+            fn=inner_step, outputs_info=i_outputs_infos, **inner_scan_kwargs
+        )
+
+        if is_while:
+            # The outer scan has to stop at the same step as the inner one, so
+            # build the inner scan again with the condition as an extra output
+            def inner_step_with_condition(*inner_args):
+                condition, outputs, updates = get_updates_and_outputs(fn(*inner_args))
+                return [*outputs, condition], updates, until(condition)
+
+            results_and_updates = scan(
+                fn=inner_step_with_condition,
+                outputs_info=[*i_outputs_infos, None],
+                **inner_scan_kwargs,
+            )
+
         if return_updates:
             results, updates = results_and_updates
         else:
@@ -177,6 +206,9 @@ def scan_checkpoints(
             results = [results]
 
         # Keep only the last timestep of every output but keep all the updates
+        if is_while:
+            *results, condition = results
+            return [r[-1] for r in results], updates, until(condition[-1])
         return [r[-1] for r in results], updates
 
     return scan(
