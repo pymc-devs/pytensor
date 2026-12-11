@@ -170,8 +170,6 @@ class NodeRewriter(Rewriter):
         fgraph: FunctionGraph,
         node: Apply,
         enforce_tracks: bool = True,
-        *args,
-        **kwargs,
     ) -> TransformOutputType:
         r"""Rewrite the sub-graph given by `node`.
 
