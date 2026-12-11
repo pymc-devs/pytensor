@@ -782,8 +782,6 @@ class Constant(AtomicVariable[_TypeType]):
         # Only the ends of the text are kept: numpy needn't format a large array whole.
         with np.printoptions(threshold=20, edgeitems=3):
             data_str = str(self.data).replace("\n", "")
-        if len(data_str) > 20:
-            data_str = data_str[:10].strip() + " ... " + data_str[-10:].strip()
 
         if self.name is None:
             return data_str
@@ -793,8 +791,6 @@ class Constant(AtomicVariable[_TypeType]):
     def __repr__(self):
         with np.printoptions(threshold=20, edgeitems=3):
             data_str = repr(self.data)
-        if len(data_str) > 20:
-            data_str = data_str[:10].strip() + " ... " + data_str[-10:].strip()
         return f"{type(self).__name__}({self.type!r}, data={data_str})"
 
     def clone(self, **kwargs):
