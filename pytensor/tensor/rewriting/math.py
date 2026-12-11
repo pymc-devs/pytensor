@@ -549,6 +549,38 @@ def local_exp_log(fgraph, node):
             new_out = cast(new_out, old_out.dtype)
         return [new_out]
 
+    dtype = node.out.dtype
+    value = x
+    match node_op, prev_op:
+        case ps.Log(), ps.Mul() if (
+            len(value.owner.inputs) == 2 and value.type.numpy_dtype.kind != "c"
+        ):
+            # log(c * exp(x)) -> log(c) + x, retaining c's log domain.
+            left, right = value.owner.inputs
+            for factor, coefficient in ((left, right), (right, left)):
+                match factor.owner_op_and_inputs:
+                    case Elemwise(ps.Exp()), x:
+                        return [add(log(cast(coefficient, dtype)), cast(x, dtype))]
+        case ps.Log(), ps.TrueDiv() if value.type.numpy_dtype.kind != "c":
+            numerator, denominator = value.owner.inputs
+            match numerator.owner_op_and_inputs:
+                case Elemwise(ps.Exp()), x:
+                    # log(exp(x) / c) -> x - log(c)
+                    return [sub(cast(x, dtype), log(cast(denominator, dtype)))]
+                case Elemwise(ps.Mul()), left, right:
+                    # log(c * exp(x) / d) -> x + log(c / d)
+                    # Keep the quotient together since c and d can both be negative.
+                    for factor, coefficient in ((left, right), (right, left)):
+                        match factor.owner_op_and_inputs:
+                            case Elemwise(ps.Exp()), x:
+                                ratio = true_div(
+                                    cast(coefficient, dtype), cast(denominator, dtype)
+                                )
+                                return [add(cast(x, dtype), log(ratio))]
+            match denominator.owner_op_and_inputs:
+                case Elemwise(ps.Exp()), x:
+                    return [sub(log(cast(numerator, dtype)), cast(x, dtype))]
+
     # Case for exp(softplus(x)) aka exp(log1pexp) -> 1 + exp(x)
     if isinstance(prev_op, ps_math.Softplus) and isinstance(node_op, ps.Exp):
         x = x.owner.inputs[0]
