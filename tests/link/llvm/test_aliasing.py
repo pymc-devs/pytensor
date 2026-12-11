@@ -66,7 +66,7 @@ def test_how_an_output_comes_to_be_follows_from_the_op_and_the_type():
     assert o.passing is R and o.aliased_inputs == ()  # new memory: the node allocates
     (o,) = node_outputs(x.T.owner, [Layout.c(2)], ctx=layout_ctx())
     assert (
-        o.passing is V and o.aliased_inputs == (0,) and str(o.layout) == "[P0, P1]"
+        o.passing is V and o.aliased_inputs == (0,) and str(o.layout) == "F"
     )  # always a view (`llvm_views`)
     (o,) = node_outputs(static.T.owner, ctx=layout_ctx())
     assert o.passing is V and o.aliased_inputs == (0,)  # ... also with a static shape

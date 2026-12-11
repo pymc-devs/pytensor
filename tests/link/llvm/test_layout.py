@@ -43,7 +43,7 @@ def view_layout(out, *ins):
 def test_view_rules():
     x = pt.dmatrix("x")
     s = pt.tensor("s", shape=(4, 5, 6))
-    assert str(view_layout(x.T, C(2))) == "[P0, P1]"
+    assert str(view_layout(x.T, C(2))) == "F"
     assert str(view_layout(x[:, :3], C(2))) == "[?, P0]"
     assert view_layout(x[1:], C(2)) == C(2)
     assert view_layout(x[0], C(2)) == C(1)
@@ -119,7 +119,8 @@ def test_views_feed_specialized_code():
         [x, y], outs, values, mode=CHECKED.clone(link_kwargs={"input_layout": "c"})
     )
     dump = f.maker.linker.program.dump()
-    assert "[?, P0]" in dump and "[P0, P1]" in dump, dump
+    assert "[?, P0]" in dump, dump
+    assert re.search(r"^ +%\d+ .* F( +%\d+(, %\d+)*)?$", dump, re.M), dump
 
 
 @pytest.mark.parametrize("input_layout", ["any", "c"])
@@ -227,8 +228,8 @@ def test_compiled_graph_has_the_layouts_of_its_values():
     # static and dynamic lengths: reshapes into provided and allocated memory
     outs = [x.reshape((2, 3)).T.reshape((6,)), x.reshape((2, -1)).T.reshape((-1,))]
     f = pytensor.function([x], outs, mode=LLVM.excluding("llvm_units"))
-    # the transposes are [P0, P1], and the reshapes were generated for that: they copy
-    assert f.maker.linker.program.descriptions.count("Reshape{1} {[P0, P1], C}") == 2
+    # the transposes are F, and the reshapes were generated for that: they copy
+    assert f.maker.linker.program.descriptions.count("Reshape{1} {F, C}") == 2
     expected = np.arange(6.0).reshape(2, 3).T.ravel()
     for r in f(np.arange(6.0)):
         np.testing.assert_array_equal(r, expected)
@@ -322,7 +323,7 @@ def test_declared_outputs():
     assert (
         o.passing is Passing.CALLEE_SLOT
         and o.aliased_inputs == ()
-        and str(o.layout) == "[P0, P1]"
+        and str(o.layout) == "F"
     )
     (o,) = node_outputs((pt.exp(x.T)).owner, [None], ctx=layout_ctx())
     assert o.layout == C(2)
@@ -345,7 +346,7 @@ def test_provided_layouts_are_binding():
     dump = p.dump()
     # a graph output must be C-contiguous: the node writes a temporary in its declared
     # order, which is copied into the output
-    assert re.search(r"%4 .+ stack +\[P0, P1\]$", dump, re.M), dump
+    assert re.search(r"%4 .+ stack +F$", dump, re.M), dump
     sv, tv = rng.normal(size=(4, 6)), rng.normal(size=(4, 6))
     for fn in (f, g):
         r = fn(sv, tv)

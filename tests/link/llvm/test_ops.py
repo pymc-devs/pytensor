@@ -248,7 +248,7 @@ def test_constants_keep_their_memory_order():
     layouts = dict(re.findall(r"(\[\d+, \d+\]) +constant +(.+?)$", dump, re.M))
     # the transpose keeps the matrix's memory order: both are the same bytes, which
     # the link table keeps once
-    assert layouts == {"[6, 5]": "C", "[5, 6]": "[P0, P1]"}
+    assert layouts == {"[6, 5]": "C", "[5, 6]": "F"}
 
 
 @pytest.mark.parametrize("axis", [0, 1, -1])

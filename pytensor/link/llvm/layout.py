@@ -298,6 +298,10 @@ class Layout:
         """Like str(), with static length-1 axes shown as `1`."""
         if self.is_c(shape):
             return "C"
+        if self.fully_packed(shape):
+            real = [a for a in self.order if not _is_one(shape[a])]
+            if real == sorted(real, reverse=True):
+                return "F"
         block = self.packed_block(shape)
         parts = []
         for a in range(self.ndim):
@@ -319,6 +323,10 @@ class Layout:
             self.order
         ):
             return "C"
+        if all(s is PACKED for s in self.strides) and list(self.order) == sorted(
+            self.order, reverse=True
+        ):
+            return "F"
         block = [a for a in reversed(self.order) if self.strides[a] is PACKED]
         parts = []
         for a in range(self.ndim):
