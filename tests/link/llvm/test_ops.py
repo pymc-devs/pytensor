@@ -1,5 +1,6 @@
 """Ops on the LLVM path, against PyTensor's reference implementation."""
 
+import itertools
 import re
 
 import numpy as np
@@ -409,9 +410,11 @@ def test_linalg(dtype):
 
 
 def _layouts(v):
-    """`v` C-contiguous, column-major, and with a step on every axis."""
+    """`v` C-contiguous, column-major, with a step on every axis, and backwards on
+    every axis (a negative stride, as `v[::-1]` makes) in C and column-major order."""
     spread = np.repeat(v, 2, axis=-1)[..., ::2]
-    return [v, np.asfortranarray(v), spread]
+    backwards = [np.flip(np.flip(v).copy(order=order)) for order in "CF"]
+    return [v, np.asfortranarray(v), spread, *backwards]
 
 
 @pytest.mark.parametrize("generic", [False, True], ids=["host", "generic"])
@@ -419,8 +422,9 @@ def _layouts(v):
 def test_dot(dtype, generic):
     """Products of matrices and vectors with lengths only known at run time, so that
     the kernel follows from the strides at run time (row- and column-major vector
-    kernels, dot products along k, the scalar loop for steps) and the lengths (faer
-    from 46 on), with lengths that don't fill the tiles. The tiles are sized for the
+    kernels, dot products along k, each also on operands that are backwards, the scalar
+    loop for steps) and the lengths (faer from 46 on), with lengths that don't fill the
+    tiles. The tiles are sized for the
     target's registers: the host's, and a generic CPU's (128-bit vectors)."""
     x, y = pt.matrix("x", dtype=dtype), pt.matrix("y", dtype=dtype)
     u = pt.vector("u", dtype=dtype)
@@ -439,10 +443,9 @@ def test_dot(dtype, generic):
             rng.normal(size=shape).astype(dtype) for shape in [(m, k), (k, n), k]
         )
         want = [xv @ yv, xv @ uv, uv @ yv, uv @ uv]
-        for xl in _layouts(xv):
-            for yl in _layouts(yv):
-                for got, w in zip(f(xl, yl, uv), want, strict=True):
-                    np.testing.assert_allclose(got, w, rtol=tol, atol=tol * k)
+        for xl, yl, ul in itertools.product(_layouts(xv), _layouts(yv), _layouts(uv)):
+            for got, w in zip(f(xl, yl, ul), want, strict=True):
+                np.testing.assert_allclose(got, w, rtol=tol, atol=tol * k)
     with pytest.raises(ValueError, match="not aligned"):
         f(xv, yv[1:], uv)
 

@@ -423,6 +423,8 @@ class Builder:
     def insert_element(
         self, vector: Value, value: Operand, index: Operand
     ) -> Value: ...
+    def shuffle(self, a: Value, mask: list[int], b: Value | None = None) -> Value:
+        """LLVM's shufflevector: the elements of `a` (then `b`) at `mask`'s indices."""
     def reduce_fadd(self, vector: Value) -> Value:
         """The sum of the elements of a float vector."""
     def fold(

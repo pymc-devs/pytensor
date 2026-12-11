@@ -1609,6 +1609,35 @@ impl Cx<'_> {
         Ok(self.mk(r, vector.ty))
     }
 
+    fn shuffle(&self, a: Value, b: Option<Value>, mask: Vec<u32>) -> PyResult<Value> {
+        self.open()?;
+        let (elem, n) = self.vector_of("shuffle", &a)?;
+        if let Some(b) = &b {
+            if b.ty != a.ty {
+                return err(format!("shuffle of a {} and a {}", a.ty, b.ty));
+            }
+        }
+        let available = if b.is_some() { 2 * n } else { n };
+        if mask.is_empty() || mask.iter().any(|&i| i >= available) {
+            return err(format!("shuffle mask {mask:?} of {available} elements"));
+        }
+        let ty = Ty::Vector(Arc::new(elem), mask.len() as u32);
+        // SAFETY: a shufflevector of two vectors of one type (the second poison if not
+        // given), with a constant i32 mask whose indices are in range.
+        let r = unsafe {
+            let i32t = self.lt(&Ty::Int(32));
+            let mut lanes: Vec<_> =
+                mask.iter().map(|&i| c::LLVMConstInt(i32t, i as u64, 0)).collect();
+            let mask = c::LLVMConstVector(lanes.as_mut_ptr(), lanes.len() as u32);
+            let second = match &b {
+                Some(b) => self.v(b)?,
+                None => c::LLVMGetPoison(self.lt(&a.ty)),
+            };
+            c::LLVMBuildShuffleVector(self.b, self.v(&a)?, second, mask, NONAME)
+        };
+        Ok(self.mk(r, ty))
+    }
+
     fn reduce_fadd(&self, vector: Value) -> PyResult<Value> {
         self.open()?;
         let (elem, _) = self.vector_of("reduce_fadd", &vector)?;
@@ -2615,6 +2644,21 @@ impl Builder {
         index: Operand,
     ) -> PyResult<Value> {
         self.with(py, |cx| cx.insert_element(vector, value, index))
+    }
+
+    /// LLVM's shufflevector: a vector whose elements are those of `a` (followed by
+    /// those of `b`) at the indices in `mask`. For example `b.shuffle(v, [3, 2, 1, 0])`
+    /// reverses a vector of 4, to load elements that are a negative stride apart with
+    /// one vector load.
+    #[pyo3(signature = (a, mask, b=None))]
+    fn shuffle(
+        &self,
+        py: Python<'_>,
+        a: Value,
+        mask: Vec<u32>,
+        b: Option<Value>,
+    ) -> PyResult<Value> {
+        self.with(py, |cx| cx.shuffle(a, b, mask))
     }
 
     /// The sum of the elements of a float vector: a horizontal reduction, as a tree

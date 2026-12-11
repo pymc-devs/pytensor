@@ -41,7 +41,8 @@ no call.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
 import numpy as np
 
@@ -204,32 +205,53 @@ def _(op, node) -> bool:
 
 @dataclass(frozen=True)
 class _Matrix:
-    """A matrix in generated code: its data, lengths and byte strides. A vector is a
-    matrix with a row or a column (of stride 0)."""
+    """A matrix in generated code: its data, and the lengths and byte strides of its
+    two axes. A vector is a matrix with a row or a column (of stride 0).
+
+    Where a stride is the constant minus the itemsize, the elements along that axis are
+    adjacent backwards: `load` and `store` read and write vectors along it with one
+    access and a reversing shuffle. For example the rows of `x[::-1]` for a
+    column-major `x`, as reverse-mode gradients make them."""
 
     scalar_type: ScalarType
     data: ir.Value
-    rows: ir.Value
-    cols: ir.Value
-    row_stride: ir.Value
-    col_stride: ir.Value
+    lengths: tuple[ir.Value, ir.Value]
+    strides: tuple[ir.Value, ir.Value]
+
+    @property
+    def rows(self) -> ir.Value:
+        return self.lengths[0]
+
+    @property
+    def cols(self) -> ir.Value:
+        return self.lengths[1]
+
+    @property
+    def itemsize(self) -> int:
+        return np.dtype(self.scalar_type.dtype).itemsize
 
     @property
     def t(self) -> _Matrix:
         """The transpose (the same memory)."""
         return _Matrix(
-            self.scalar_type,
-            self.data,
-            self.cols,
-            self.rows,
-            self.col_stride,
-            self.row_stride,
+            self.scalar_type, self.data, self.lengths[::-1], self.strides[::-1]
         )
 
     def ptr(self, b: ir.Builder, i: ir.Value | int, j: ir.Value | int) -> ir.Value:
         """The address of element (i, j)."""
-        p = advance(b, self.data, i, self.row_stride, self.scalar_type)
-        return advance(b, p, j, self.col_stride, self.scalar_type)
+        p = advance(b, self.data, i, self.strides[0], self.scalar_type)
+        return advance(b, p, j, self.strides[1], self.scalar_type)
+
+    def _vector_ptr(
+        self, b: ir.Builder, width: int, i: ir.Value | int, j: ir.Value | int, axis: int
+    ) -> tuple[ir.Value, bool]:
+        """The address of the `width` elements from (i, j) on along `axis`, and
+        whether they are backwards in memory: then it is the address of the last."""
+        if width == 1 or self.strides[axis].const_int != -self.itemsize:
+            return self.ptr(b, i, j), False
+        index = [i, j]
+        index[axis] = b.add(index[axis], width - 1)
+        return self.ptr(b, *index), True
 
     def load(
         self,
@@ -238,13 +260,17 @@ class _Matrix:
         width: int,
         i: ir.Value | int,
         j: ir.Value | int,
+        axis: int = 0,
     ) -> ir.Value:
-        """`width` elements adjacent in memory from (i, j) on, as a vector of `T` (a
-        scalar for width 1): how the kernels read operands, converted to the result's
-        dtype. For example `A.load(b, ps.float64, 4, i, p)` reads A[i:i+4, p] where A's
-        rows are adjacent, from an int32 matrix too."""
+        """`width` elements adjacent in memory from (i, j) on along `axis`, as a vector
+        of `T` (a scalar for width 1): how the kernels read operands, converted to the
+        result's dtype. For example `A.load(b, ps.float64, 4, i, p)` reads A[i:i+4, p]
+        where A's rows are adjacent, forwards or backwards, from an int32 matrix too."""
         src = self.scalar_type
-        v = b.load(_vector_type(src, width, memory_type), self.ptr(b, i, j))
+        ptr, backwards = self._vector_ptr(b, width, i, j, axis)
+        v = b.load(_vector_type(src, width, memory_type), ptr)
+        if backwards:
+            v = _reversed(b, v, width)
         if src == T:
             return v
         dt = _vector_type(T, width)
@@ -255,17 +281,94 @@ class _Matrix:
         # bools are bytes of 0 or 1
         return b.sitofp(v, dt) if src in ps.int_types else b.uitofp(v, dt)
 
-    def adjacent(self, b: ir.Builder, axis: int) -> ir.Value:
-        """i1: are the elements along `axis` adjacent? A constant where the strides or
-        the length settle it."""
-        length = self.rows if axis == 0 else self.cols
-        stride = self.row_stride if axis == 0 else self.col_stride
-        itemsize = np.dtype(self.scalar_type.dtype).itemsize
-        if length.const_int == 1 or stride.const_int == itemsize:
-            return b.const_bool(True)
+    def store(
+        self,
+        b: ir.Builder,
+        value: ir.Value,
+        width: int,
+        i: ir.Value | int,
+        j: ir.Value | int,
+        axis: int = 0,
+    ) -> None:
+        """Store `value`, `width` elements (a scalar for width 1), to the elements
+        adjacent in memory from (i, j) on along `axis`: `load` for the result."""
+        ptr, backwards = self._vector_ptr(b, width, i, j, axis)
+        b.store(_reversed(b, value, width) if backwards else value, ptr)
+
+    def adjacent(self, axis: int) -> bool:
+        """Are the elements along `axis` adjacent, forwards or backwards, for every
+        array this matrix can be?"""
+        return self.lengths[axis].const_int == 1 or self.strides[axis].const_int in (
+            self.itemsize,
+            -self.itemsize,
+        )
+
+    def _with_stride(self, axis: int, stride: ir.Value, **changes) -> _Matrix:
+        s0, s1 = self.strides
+        strides = (stride, s1) if axis == 0 else (s0, stride)
+        return replace(self, strides=strides, **changes)
+
+    def forwards(self, b: ir.Builder, axis: int) -> tuple[ir.Value, _Matrix]:
+        """i1: are the elements along `axis` adjacent forwards? With the matrix for
+        when they are, its stride a constant: what a kernel's variant for it reads. A
+        constant condition where the length or the stride settles it."""
+        length, stride = self.lengths[axis], self.strides[axis]
+        if length.const_int == 1 or stride.const_int == self.itemsize:
+            return b.const_bool(True), self
         if stride.const_int is not None:
-            return b.const_bool(False)
-        return b.eq(stride, itemsize)
+            return b.const_bool(False), self
+        return b.eq(stride, self.itemsize), self._with_stride(
+            axis, b.i64(self.itemsize)
+        )
+
+    def backwards(self, b: ir.Builder, axis: int) -> tuple[ir.Value, _Matrix] | None:
+        """`forwards` for elements adjacent backwards; None where the length or the
+        stride rules them out."""
+        length, stride = self.lengths[axis], self.strides[axis]
+        if length.const_int == 1 or stride.const_int not in (None, -self.itemsize):
+            return None
+        if stride.const_int is None:
+            ok = b.eq(stride, -self.itemsize)
+        else:
+            ok = b.const_bool(True)
+        return ok, self._with_stride(axis, b.i64(-self.itemsize))
+
+    def directions(self, b: ir.Builder, axis: int) -> list[tuple[ir.Value, _Matrix]]:
+        """`forwards` and `backwards`: the variants of a kernel that reads vectors
+        along `axis`."""
+        backwards = self.backwards(b, axis)
+        return [self.forwards(b, axis), *([backwards] if backwards else [])]
+
+    def flip(self, b: ir.Builder, axis: int) -> _Matrix:
+        """The matrix indexed from the other end along `axis`: its element i is
+        element length - 1 - i of this one, and elements adjacent backwards are
+        adjacent forwards (`_made_forwards`)."""
+        index: list[ir.Value | int] = [0, 0]
+        index[axis] = b.sub(self.lengths[axis], 1)
+        stride = self.strides[axis]
+        if stride.const_int is None:
+            stride = b.neg(stride)
+        else:
+            stride = b.i64(-stride.const_int)
+        return self._with_stride(axis, stride, data=self.ptr(b, *index))
+
+
+def _made_forwards(
+    b: ir.Builder, M: _Matrix, axis: int, other: _Matrix, other_axis: int
+) -> list[tuple[ir.Value, _Matrix, _Matrix]]:
+    """The variants of a kernel that reads vectors along `axis` of M, with their
+    conditions: where M's elements are adjacent forwards, and where they are adjacent
+    backwards, with `axis` flipped together with `other`'s `other_axis` (A's rows and
+    C's, say). So M is read forwards in both, and the reversal of the vectors falls on
+    `other`: the result, or the operand loaded fewer times a step. For example
+    `x[::-1] @ v` for a column-major `x` writes C backwards, reversing a vector of C a
+    pass over x's rows instead of every vector of x."""
+    ok, forwards = M.forwards(b, axis)
+    out = [(ok, forwards, other)]
+    if (backwards := M.backwards(b, axis)) is not None:
+        ok, M_ = backwards
+        out.append((ok, M_.flip(b, axis), other.flip(b, other_axis)))
+    return out
 
 
 def _matrices(b: ir.Builder, x: Array, y: Array, c: Array):
@@ -275,13 +378,16 @@ def _matrices(b: ir.Builder, x: Array, y: Array, c: Array):
 
     def matrix(arr: Array, vector_is_row: bool) -> _Matrix:
         if arr.ndim == 2:
-            return _Matrix(arr.scalar_type, arr.data, *arr.shape, *arr.strides)
+            (rows, cols), (row_stride, col_stride) = arr.shape, arr.strides
+            return _Matrix(
+                arr.scalar_type, arr.data, (rows, cols), (row_stride, col_stride)
+            )
         if arr.ndim == 0:
-            return _Matrix(arr.scalar_type, arr.data, one, one, zero, zero)
+            return _Matrix(arr.scalar_type, arr.data, (one, one), (zero, zero))
         (n,), (s,) = arr.shape, arr.strides
         if vector_is_row:
-            return _Matrix(arr.scalar_type, arr.data, one, n, zero, s)
-        return _Matrix(arr.scalar_type, arr.data, n, one, s, zero)
+            return _Matrix(arr.scalar_type, arr.data, (one, n), (zero, s))
+        return _Matrix(arr.scalar_type, arr.data, (n, one), (s, zero))
 
     return matrix(x, True), matrix(y, False), matrix(c, x.ndim == 1)
 
@@ -378,20 +484,34 @@ def _product(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
         return length.const_int is None or length.const_int >= lanes
 
     candidates: list[tuple[ir.Value, Callable[[], None]]] = []
+
+    def add(ok: ir.Value, kernel: Callable[..., None], *args: _Matrix) -> None:
+        candidates.append((ok, partial(kernel, cg, *args)))
+
+    # Each vector kernel in a variant for each direction the elements it reads vectors
+    # of are adjacent in, forwards or backwards (`_made_forwards`).
     if n.const_int == 1 and worth(m):
-        ok = b.and_(A.adjacent(b, 0), C.adjacent(b, 0))
-        candidates.append((ok, lambda: _sums_of_columns(cg, A, B, C)))
+        ok_c, C_ = C.forwards(b, 0)
+        for ok, A_, C2 in _made_forwards(b, A, 0, C_, 0):
+            add(b.and_(ok, ok_c), _sums_of_columns, A_, B, C2)
     if m.const_int == 1 and worth(n):
-        ok = b.and_(B.adjacent(b, 1), C.adjacent(b, 1))
-        candidates.append((ok, lambda: _sums_of_columns(cg, B.t, A.t, C.t)))
+        ok_c, C_ = C.forwards(b, 1)
+        for ok, B_, C2 in _made_forwards(b, B, 1, C_, 1):
+            add(b.and_(ok, ok_c), _sums_of_columns, B_.t, A.t, C2.t)
     if worth(n):
-        candidates.append((B.adjacent(b, 1), lambda: _columns(cg, B.t, A.t, C.t)))
+        for ok, B_, C_ in _made_forwards(b, B, 1, C, 1):
+            add(ok, _columns, B_.t, A.t, C_.t)
     if worth(m):
-        candidates.append((A.adjacent(b, 0), lambda: _columns(cg, A, B, C)))
+        for ok, A_, C_ in _made_forwards(b, A, 0, C, 0):
+            add(ok, _columns, A_, B, C_)
     if worth(k):
-        ok = b.and_(A.adjacent(b, 1), B.adjacent(b, 0))
-        candidates.append((ok, lambda: _dots(cg, A, B, C)))
-    candidates.append((b.const_bool(True), lambda: _scalar(cg, A, B, C)))
+        # B's vectors are the ones reversed: the vector's, in a matrix times a vector,
+        # and a vector times a matrix is computed transposed.
+        At, Bt, Ct = (B.t, A.t, C.t) if m.const_int == 1 else (A, B, C)
+        for ok_a, A_, B1 in _made_forwards(b, At, 1, Bt, 0):
+            for ok_b, B_ in B1.directions(b, 0):
+                add(b.and_(ok_a, ok_b), _dots, A_, B_, Ct)
+    add(b.const_bool(True), _scalar, A, B, C)
 
     def first(options: list[tuple[ir.Value, Callable[[], None]]]) -> None:
         options = [(ok, kernel) for ok, kernel in options if ok.const_int != 0]
@@ -439,6 +559,11 @@ def _blocks(
 
 def _fmuladd(b: ir.Builder, x: ir.Value, y: ir.Value, acc: ir.Value) -> ir.Value:
     return b.intrinsic(ir.Intrinsic.FmulAdd, [x, y, acc])
+
+
+def _reversed(b: ir.Builder, v: ir.Value, width: int) -> ir.Value:
+    """The `width` elements of vector `v` in reverse order."""
+    return b.shuffle(v, list(range(width - 1, -1, -1)))
 
 
 def _vector_type(
@@ -515,7 +640,7 @@ def _sums_of_columns(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
                     factor = x[j] if w == 1 else b.splat(x[j], w)
                     a = A.load(b, T, w, i, b.add(p0, j))
                     acc = _fmuladd(b, a, factor, acc)
-                b.store(acc, C.ptr(b, i, 0))
+                C.store(b, acc, w, i, 0)
 
         _row_tiles(b, m, lanes, 2, tile)
 
@@ -553,7 +678,7 @@ def _columns(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
     else:
         vectors = 3 if registers >= 32 else 2
         width = (registers - vectors - 2) // vectors
-    contiguous = C.adjacent(b, 0).const_int == 1
+    contiguous = C.adjacent(0)
 
     def tile(i0: ir.Value, j0: ir.Value, groups: Sequence[int], cols: int) -> None:
         """The tile of C at (i0, j0) of `cols` columns, its rows in groups of these
@@ -582,7 +707,7 @@ def _columns(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
             for j in range(cols):
                 value = acc[g * cols + j]
                 if w == 1 or contiguous:
-                    b.store(value, C.ptr(b, b.add(i0, o), b.add(j0, j)))
+                    C.store(b, value, w, b.add(i0, o), b.add(j0, j))
                     continue
                 for lane in range(w):
                     b.store(
@@ -617,7 +742,7 @@ def _dots(cg: Codegen, A: _Matrix, B: _Matrix, C: _Matrix) -> None:
     def tile(i0: ir.Value, j0: ir.Value, rows: int, cols: int) -> None:
         def step(q: ir.Value, *acc: ir.Value) -> list[ir.Value]:
             p = b.mul(q, lanes, nsw=True)
-            a = [A.load(b, T, lanes, b.add(i0, r), p) for r in range(rows)]
+            a = [A.load(b, T, lanes, b.add(i0, r), p, axis=1) for r in range(rows)]
             c = [B.load(b, T, lanes, p, b.add(j0, j)) for j in range(cols)]
             return [
                 _fmuladd(b, a[r], c[j], acc[r * cols + j])

@@ -79,10 +79,10 @@ float!(f64, f32);
 
 /// Kernels with fewer input elements than this run sequentially: the other threads of
 /// the pool would cost more than they save. (The decompositions do O(n^3) work.)
-const PARALLEL_MIN: i64 = 64 * 64;
+const PARALLEL_MIN: i64 = 128 * 128;
 
 /// The same for Dot, in multiply-adds.
-const PARALLEL_MIN_DOT: i64 = 64 * 64 * 64;
+const PARALLEL_MIN_DOT: i64 = 128 * 128 * 128;
 
 /// A kernel computing with faer, with the parallelism `par`.
 trait FaerKernel: Send + Sync + 'static {
