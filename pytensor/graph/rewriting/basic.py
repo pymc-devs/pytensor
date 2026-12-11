@@ -2224,6 +2224,101 @@ def merge_dict(d1, d2):
     return d
 
 
+class PrioritizedGraphRewriter(NodeProcessingGraphRewriter):
+    """Apply tiers of node rewrites in order from highest to lowest priority.
+
+    Candidate lists are built from each rewrite's ``tracks()`` and updated as
+    nodes enter and leave the graph. Each successful lower-priority rewrite
+    triggers a retry of all higher-priority candidates since a change can
+    affect their inputs, clients, or other parts of the graph. Keep tracks as
+    specific as possible to limit the cost of these retries. The configured
+    rewrites must converge.
+    """
+
+    def __init__(
+        self,
+        tiers: Sequence[Sequence[NodeRewriter]],
+        failure_callback: FailureCallbackType | None = None,
+    ):
+        super().__init__(None, ignore_newtrees=False, failure_callback=failure_callback)
+        self.tiers = tuple(tuple(rewrites) for rewrites in tiers if rewrites)
+
+    def add_requirements(self, fgraph):
+        for rewrite in chain.from_iterable(self.tiers):
+            rewrite.add_requirements(fgraph)
+
+    def print_summary(self, stream=sys.stdout, level=0, depth=-1):
+        GraphRewriter.print_summary(self, stream, level, depth)
+        if depth != 0:
+            for rewrite in chain.from_iterable(self.tiers):
+                rewrite.print_summary(stream, level=level + 2, depth=depth - 1)
+
+    def apply(self, fgraph):
+        if not self.tiers:
+            return None
+
+        tracker = OpToRewriterTracker()
+        priorities = {}
+        for tier, rewrites in enumerate(self.tiers):
+            for rewrite in rewrites:
+                if rewrite not in priorities:
+                    tracker.add_tracker(rewrite)
+                    priorities[rewrite] = tier
+
+        @functools.cache
+        def candidate_rewrites(op):
+            matches = defaultdict(list)
+            for rewrite in tracker.get_trackers(op):
+                matches[priorities[rewrite]].append(rewrite)
+            return tuple(matches.items())
+
+        candidates_by_tier = [{} for _ in self.tiers]
+
+        def add_candidate(node):
+            for tier, rewrites in candidate_rewrites(node.op):
+                candidates_by_tier[tier][node] = rewrites
+
+        def remove_candidate(node):
+            for tier, _ in candidate_rewrites(node.op):
+                candidates_by_tier[tier].pop(node, None)
+
+        for node in toposort(fgraph.outputs):
+            add_candidate(node)
+        if not any(candidates_by_tier):
+            return None
+
+        def apply_candidates(candidates, *, stop_after_first):
+            changed = False
+            for node in reversed(tuple(candidates)):
+                rewrites = candidates.get(node)
+                if rewrites is None:
+                    continue
+                for rewrite in rewrites:
+                    if not self.process_node(
+                        fgraph, node, rewrite, enforce_tracks=False
+                    ):
+                        continue
+                    if stop_after_first:
+                        return True
+                    changed = True
+                    break
+            return changed
+
+        updater = self.attach_updater(fgraph, add_candidate, remove_candidate)
+        first_tier, *lower_tiers = candidates_by_tier
+        try:
+            while True:
+                while apply_candidates(first_tier, stop_after_first=False):
+                    pass
+                if not any(
+                    apply_candidates(candidates, stop_after_first=True)
+                    for candidates in lower_tiers
+                ):
+                    return None
+        finally:
+            self.detach_updater(fgraph, updater)
+
+
 class EquilibriumGraphRewriter(NodeProcessingGraphRewriter):
     """A `Rewriter` that applies its rewrites until a fixed-point/equilibrium is reached."""
 
