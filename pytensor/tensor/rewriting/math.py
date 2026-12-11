@@ -656,6 +656,20 @@ def local_exp_log(fgraph, node):
     return rewrite_unary_inverse_through_switch(fgraph, node, exp_log_replacement)
 
 
+@register_stabilize
+@node_rewriter([log])
+def local_log_expm1(fgraph, node):
+    """``log(expm1(x)) -> x + log1mexp(-x)`` to avoid overflow."""
+    [value] = node.inputs
+    match value.owner_op_and_inputs:
+        case Elemwise(ps.Expm1()), x if value.type.numpy_dtype.kind == "f":
+            x = cast(x, value.dtype)
+            result = x + log1mexp(-x)
+            result.tag.values_eq_approx = values_eq_approx_remove_inf
+            copy_stack_trace(node.out, result)
+            return [result]
+
+
 def negated_float_argument(value):
     """Return the argument of an exact, type-preserving floating-point negation."""
     if value.type.numpy_dtype.kind != "f":
