@@ -30,6 +30,36 @@ def test_debugmode_basic():
     f([1, 2])
 
 
+@pytest.mark.parametrize("declared_alias", [True, False])
+def test_destroyed_input_output_alias(declared_alias):
+    class Write(Op):
+        destroy_map = (0, 1)
+        view_map = {0: [0]} if declared_alias else {}
+
+        def make_node(self, x, y):
+            return Apply(self, [x, y], [x.type()])
+
+        def perform(self, node, inputs, outputs):
+            x, y = inputs
+            x += y
+            y.fill(0)
+            outputs[0][0] = x
+
+    x, y = dvector("x"), dvector("y")
+    f = function(
+        [x, y],
+        Write()(x, y),
+        accept_inplace=True,
+        mode=DebugMode(optimizer=None, check_c_code=False),
+    )
+    inputs = [np.array([1.0, 2.0]), np.array([3.0, 5.0])]
+    if declared_alias:
+        np.testing.assert_array_equal(f(*inputs), [4.0, 7.0])
+    else:
+        with pytest.raises(BadViewMap):
+            f(*inputs)
+
+
 class BROKEN_ON_PURPOSE_Add(COp):
     __props__ = ("py_offset",)
 

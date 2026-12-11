@@ -142,33 +142,19 @@ the addition. That would be a normal, :term:`pure`\ :class:`Op`. Alternatively,
 it could add one to each byte in the buffer ``x``, therefore
 changing it. That would be an inplace :class:`Op`.
 
-PyTensor needs to be notified of this fact. The syntax is similar to
-that of :attr:`Op.view_map`:
+Set :attr:`Op.destroy_map` to a tuple of input positions the operation may
+overwrite. Use :attr:`Op.view_map` to declare which outputs may share storage
+with those inputs.
 
 
 .. testcode::
 
-   myop.destroy_map = {0: [0]}
+   myop.destroy_map = (0, 1)  # Both inputs may be overwritten.
+   myop.view_map = {0: [0], 1: [0]}  # Both outputs may share the first input's buffer.
 
-
-What this means is that the first output (position 0) operates inplace on the
-first input (position 0).
-
-
-.. testcode::
-
-   myop.destroy_map = {0: [0]} # first output operates inplace on first input
-   myop.destroy_map = {0: [1]} # first output operates inplace on second input
-   myop.destroy_map = {1: [0]} # second output operates inplace on first input
-
-   myop.destroy_map = {0: [0], # first output operates inplace on first input
-                       1: [1]} # *AND* second output operates inplace on second input
-
-   myop.destroy_map = {0: [0], # first output operates inplace on first input
-                       1: [0]} # *AND* second output *ALSO* operates inplace on first input
-
-   myop.destroy_map = {0: [0, 1]} # first output operates inplace on both the first and second input
-   # unlike for views, the previous line is legal and supported
+Legacy ``destroy_map`` dictionaries also declare aliases. For example,
+``{0: [1]}`` means the second input may be overwritten and the first output
+may share its storage.
 
 .. note::
    :class:`DestroyHandler` provides a hackish means of specifying that a variable cannot be
@@ -180,10 +166,9 @@ Destructive Operations
 While some operations will operate inplace on their inputs, some might
 simply destroy or corrupt them. For example, an :class:`Op` could do temporary
 calculations right in its inputs. If that is the case, PyTensor also
-needs to be notified. The way to notify PyTensor is to assume that some
-output operated inplace on whatever inputs are changed or corrupted by
-the :class:`Op` (even if the output does not technically reuse any of the
-input(s)'s memory). From there, go to the previous section.
+needs to be notified. Include those inputs in :attr:`Op.destroy_map`. An Op
+that overwrites its first input and allocates its outputs can declare
+``destroy_map = (0,)`` and ``view_map = {}``.
 
 
 .. warning::

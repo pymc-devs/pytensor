@@ -28,8 +28,8 @@ class TestSolves:
     @pytest.mark.parametrize("lower", [True, False], ids=lambda x: f"lower={x}")
     @pytest.mark.parametrize(
         "overwrite_a, overwrite_b",
-        [(False, False), (True, False), (False, True)],
-        ids=["no_overwrite", "overwrite_a", "overwrite_b"],
+        [(False, False), (True, False), (False, True), (True, True)],
+        ids=["no_overwrite", "overwrite_a", "overwrite_b", "overwrite_both"],
     )
     @pytest.mark.parametrize(
         "b_shape",
@@ -108,21 +108,10 @@ class TestSolves:
         op = f.maker.fgraph.outputs[0].owner.op
         assert isinstance(op, Solve)
         assert op.assume_a == assume_a
-        destroy_map = op.destroy_map
-
-        if overwrite_a and assume_a == "tridiagonal":
-            overwrite_a = False
-
-        if overwrite_a and overwrite_b:
-            raise NotImplementedError(
-                "Test not implemented for simultaneous overwrite_a and overwrite_b, as that's not currently supported by PyTensor"
-            )
-        elif overwrite_a:
-            assert destroy_map == {0: [0]}
-        elif overwrite_b:
-            assert destroy_map == {0: [1]}
-        else:
-            assert destroy_map == {}
+        overwrite_a = overwrite_a and assume_a != "tridiagonal"
+        expected = ((0,) if overwrite_a else ()) + ((1,) if overwrite_b else ())
+        assert op.destroy_map == expected
+        assert op.view_map == ({0: [1]} if overwrite_b else {})
 
         A_val_f_contig = np.copy(A_val, order="F")
         b_val_f_contig = np.copy(b_val, order="F")

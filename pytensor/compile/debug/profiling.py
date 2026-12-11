@@ -847,22 +847,18 @@ class ProfileStats:
             for node in order:
                 for var in node.outputs:
                     compute_map[var][0] = 1
-                idx = 0
-                if ignore_dmap:
-                    dmap = None
-                else:
-                    dmap = node.op.destroy_map
-                vmap = node.op.view_map
+                destroyed = node.op.destroyed_inputs
+                aliases = node.op.output_aliases
                 val = nodes_mem[node]
 
-                for v in val:
+                for idx, v in enumerate(val):
+                    inputs = aliases.get(idx, ())
                     # TODO check the op returned a view
-                    if dmap and idx in dmap:
-                        node_memory_saved_by_inplace += v
-                    # TODO check the op returned a view
-                    elif vmap and idx in vmap:
+                    if any(i in destroyed for i in inputs):
+                        if not ignore_dmap:
+                            node_memory_saved_by_inplace += v
+                    elif inputs:
                         node_memory_saved_by_view += v
-                    idx += 1
 
                 # Update the Python emulating dicts and add the memory
                 # allocated by the node
@@ -871,19 +867,10 @@ class ProfileStats:
                     # NOTE: cg=1 was used for GPU
                     cg = 0
                     ins = None
-                    if dmap and idx2 in dmap:
-                        vidx = dmap[idx2]
-                        assert len(vidx) == 1, (
-                            "Here we only support the possibility to destroy one input"
-                        )
-                        ins = node.inputs[vidx[0]]
-                    if vmap and idx2 in vmap:
-                        assert ins is None
-                        vidx = vmap[idx2]
-                        assert len(vidx) == 1, (
-                            "Here we only support the possibility to view one input"
-                        )
-                        ins = node.inputs[vidx[0]]
+                    if inputs := aliases.get(idx2):
+                        (input_idx,) = inputs
+                        if not ignore_dmap or input_idx not in destroyed:
+                            ins = node.inputs[input_idx]
                     if ins is not None:
                         # This is needed for destroy_map in case it
                         # return a partial view that is destroyed.  So
@@ -1008,29 +995,14 @@ class ProfileStats:
                     mem_freed = 0
                     max_storage = max_mem_count
 
-                    dmap = node.op.destroy_map
-                    vmap = node.op.view_map
-
-                    idx = 0
-                    # Update the Python emulating dicts and add the
-                    # memory allocated by the node
-                    for out in node.outputs:
+                    aliases = node.op.output_aliases
+                    # Update the Python emulating dicts and add the memory
+                    # allocated by the node
+                    for idx, out in enumerate(node.outputs):
                         ins = None
-                        if dmap and idx in dmap:
-                            vidx = dmap[idx]
-                            assert len(vidx) == 1, (
-                                "Here we only support "
-                                "the possibility to "
-                                "destroy one input"
-                            )
-                            ins = node.inputs[vidx[0]]
-                        if vmap and idx in vmap:
-                            assert ins is None
-                            vidx = vmap[idx]
-                            assert len(vidx) == 1, (
-                                "Here we only support the possibility to view one input"
-                            )
-                            ins = node.inputs[vidx[0]]
+                        if inputs := aliases.get(idx):
+                            (input_idx,) = inputs
+                            ins = node.inputs[input_idx]
                         if ins is not None:
                             # This is needed for destroy_map in case it
                             # return a partial view that is destroyed. So
@@ -1045,7 +1017,6 @@ class ProfileStats:
                             viewedby_add[origin].append(out)
                         else:
                             mem_created += var_mem[out]
-                        idx += 1
 
                     mem_count += mem_created
                     max_mem_count = max(max_mem_count, mem_count)
@@ -1310,10 +1281,9 @@ class ProfileStats:
         items.sort(key=lambda a: a[1], reverse=True)
         for idx, ((fgraph, node), node_outputs_size) in enumerate(items[:N]):
             code = ["c"] * len(node.outputs)
-            for out in node.op.destroy_map:
-                code[out] = "i"
-            for out in node.op.view_map:
-                code[out] = "v"
+            destroyed = node.op.destroyed_inputs
+            for out, inputs in node.op.output_aliases.items():
+                code[out] = "i" if any(i in destroyed for i in inputs) else "v"
             shapes = str(fct_shapes[fgraph][node])
 
             if all(hasattr(out.type, "get_size") for out in node.outputs):

@@ -60,8 +60,7 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
     destroyed_roots = {
         alias_root(inner_node.inputs[pos])
         for inner_node in op.fgraph.apply_nodes
-        for positions in inner_node.op.destroy_map.values()
-        for pos in positions
+        for pos in inner_node.op.destroyed_inputs
     }
     untraced_inputs_destroyed_by_inner_function = {
         outer_out_idx

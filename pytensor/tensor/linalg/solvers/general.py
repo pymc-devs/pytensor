@@ -60,6 +60,13 @@ class Solve(SolveBase):
         super().__init__(**kwargs)
         self.assume_a = assume_a
 
+    def _set_inplace_metadata(self):
+        self.destroy_map = ((0,) if self.overwrite_a else ()) + (
+            (1,) if self.overwrite_b else ()
+        )
+        if self.overwrite_b:
+            self.view_map = {0: [1]}
+
     def perform(self, node, inputs, outputs):
         a, b = inputs
         try:
@@ -76,18 +83,11 @@ class Solve(SolveBase):
             outputs[0][0] = np.full(b.shape, np.nan, dtype=node.outputs[0].dtype)
 
     def inplace_on_inputs(self, allowed_inplace_inputs: list[int]) -> "Op":
-        if not allowed_inplace_inputs:
-            return self
         new_props = self._props_dict()  # type: ignore
-        # PyTensor doesn't allow an output to destroy two inputs yet
-        # new_props["overwrite_a"] = 0 in allowed_inplace_inputs
-        # new_props["overwrite_b"] = 1 in allowed_inplace_inputs
-        if 1 in allowed_inplace_inputs:
-            # Give preference to overwrite_b
-            new_props["overwrite_b"] = True
-        # We can't overwrite_a if we're assuming tridiagonal
-        elif not self.assume_a == "tridiagonal":  # allowed inputs == [0]
-            new_props["overwrite_a"] = True
+        new_props["overwrite_a"] = (
+            0 in allowed_inplace_inputs and self.assume_a != "tridiagonal"
+        )
+        new_props["overwrite_b"] = 1 in allowed_inplace_inputs
         return type(self)(**new_props)
 
 

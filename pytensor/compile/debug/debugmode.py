@@ -23,7 +23,6 @@ from pytensor.compile.executor import Function
 from pytensor.compile.inner_function import HasInnerFunction
 from pytensor.compile.maker import FunctionMaker
 from pytensor.compile.mode import Mode, register_mode
-from pytensor.compile.ops import ViewOp
 from pytensor.compile.rewriting import (
     destructive_rewrite_ofg_inner_graph,
     rewrite_ofg_inner_graph,
@@ -35,7 +34,7 @@ from pytensor.graph.features import AlreadyThere, BadOptimization, Feature
 from pytensor.graph.fg import Output
 from pytensor.graph.op import Op
 from pytensor.graph.traversal import io_toposort
-from pytensor.graph.utils import InconsistencyError, MethodNotDefined
+from pytensor.graph.utils import MethodNotDefined
 from pytensor.link.basic import Container, LocalLinker
 from pytensor.link.c.op import COp
 from pytensor.link.utils import map_storage, raise_with_op
@@ -53,20 +52,6 @@ from pytensor.utils import NoDuplicateOptWarningFilter, difference, get_unbound_
 __docformat__ = "restructuredtext en"
 _logger: Logger = logging.getLogger("pytensor.compile.debugmode")
 _logger.addFilter(NoDuplicateOptWarningFilter())
-
-
-class OutputGuard(ViewOp):
-    """A ViewOp that pretends to be destructive.
-
-    Used only by DebugMode to prevent the destroy handler from allowing
-    real in-place operations on function outputs.
-    """
-
-    destroy_map = {0: [0]}
-    check_input = False
-
-
-output_guard = OutputGuard()
 
 
 class DebugModeError(Exception):
@@ -452,6 +437,7 @@ def check_eq(var, val1, val2):
 
 
 def _check_inputs(
+    fgraph,
     node,
     storage_map,
     r_vals,
@@ -471,14 +457,12 @@ def _check_inputs(
     been destroyed.
 
     """
-    destroyed_idx_list = []
-    destroy_map = node.op.destroy_map
-    for i_pos_list in destroy_map.values():
-        destroyed_idx_list.extend(i_pos_list)
-    destroyed_res_list = [node.inputs[i] for i in destroyed_idx_list]
+    op = node.op
+    destroyed_res_list = [node.inputs[i] for i in op.destroyed_inputs]
 
     actually_inplace_outputs = []
-    dmap = node.op.destroy_map
+    legacy_map = not isinstance(op.destroy_map, tuple)
+    dmap = op.destroy_map if legacy_map else {}
     for oo, ii in dmap.items():
         var = node.outputs[oo]
         out_var = storage_map[var][0]
@@ -489,10 +473,6 @@ def _check_inputs(
             actually_inplace_outputs.append(node.outputs[oo])
 
         if warn_input_not_reused and destroyed_res_list:
-            if isinstance(node.op, OutputGuard):
-                # The point of OutputGuard is to be declared as destructive
-                # while not destroying anything
-                continue
             if out_var is not in_var:
                 _logger.warning(
                     f"Optimization Warning: input idx {int(ii[0])} marked "
@@ -517,15 +497,16 @@ def _check_inputs(
             # the version of numpy!
             if getattr(out_var, "size", 2) <= 1:
                 continue
-            if isinstance(node.op, OutputGuard):
-                # This class is not in the final graph.
-                continue
             if not may_share:
                 _logger.warning(
                     f"Optimization Warning: input idx {int(ii[0])} marked "
                     "as viewed but new memory allocated by node "
                     f"'{node}'"
                 )
+
+    if not legacy_map:
+        # Check declared aliases before clobbering the overwritten inputs' storage.
+        _check_viewmap(fgraph, node, storage_map)
 
     for r_idx, r in enumerate(node.inputs):
         if not r.type.values_eq(r_vals[r], storage_map[r][0]):
@@ -546,6 +527,8 @@ def _check_inputs(
             else:
                 raise BadDestroyMap(node, r_idx, r_vals[r], storage_map[r][0], perform)
 
+    if legacy_map:
+        _check_viewmap(fgraph, node, storage_map)
     return actually_inplace_outputs
 
 
@@ -560,14 +543,12 @@ def _check_viewmap(fgraph, node, storage_map):
 
     """
 
+    aliases = node.op.output_aliases
     for oi, onode in enumerate(node.outputs):
         good_alias, bad_alias = {}, {}
         outstorage = storage_map[onode][0]
 
         # first find out which input it aliases
-        view_map = node.op.view_map
-        destroy_map = node.op.destroy_map
-
         # In theory, pytensor's view_map only allows for 1 output to
         # alias 1 input. Checking for multiple aliases just in
         # case...
@@ -586,8 +567,7 @@ def _check_viewmap(fgraph, node, storage_map):
                 nodeid = id(inode)
                 bad_alias[nodeid] = ii
 
-                # check that the aliasing was declared in [view|destroy]_map
-                if [ii] == view_map.get(oi, None) or [ii] == destroy_map.get(oi, None):
+                if ii in aliases.get(oi, ()):
                     good_alias[nodeid] = bad_alias.pop(nodeid)
 
         # TODO: make sure this is correct
@@ -992,10 +972,10 @@ def _check_preallocated_output(
 
         # Set of inputs that are marked as destroyed or viewed
         aliased_inputs = set()
-        dmap = node.op.destroy_map
+        mutated = node.op.destroyed_inputs
         vmap = node.op.view_map
         for i, r in enumerate(node.inputs):
-            if any(i in v for v in chain(dmap.values(), vmap.values())):
+            if i in mutated or any(i in v for v in vmap.values()):
                 aliased_inputs.add(r)
 
         _logger.debug("starting preallocated output checking")
@@ -1045,6 +1025,7 @@ def _check_preallocated_output(
                     )
 
             _check_inputs(
+                fgraph,
                 node,
                 storage_map,
                 r_vals,
@@ -1054,8 +1035,6 @@ def _check_preallocated_output(
                 perform=thunk_name,
                 warn_input_not_reused=False,
             )
-
-            _check_viewmap(fgraph, node, storage_map)
 
             for r in node.outputs:
                 if not check_eq(r, r_vals[r], storage_map[r][0]):
@@ -1645,6 +1624,7 @@ class _Linker(LocalLinker):
                                 )
                         warn_inp = config.DebugMode__warn_input_not_reused
                         py_inplace_outs = _check_inputs(
+                            fgraph,
                             node,
                             storage_map,
                             r_vals,
@@ -1654,7 +1634,6 @@ class _Linker(LocalLinker):
                             perform="py",
                             warn_input_not_reused=warn_inp,
                         )
-                        _check_viewmap(fgraph, node, storage_map)
 
                         # Retrieve each output from the storage_map.
                         # The return values of this first run will be
@@ -1691,7 +1670,7 @@ class _Linker(LocalLinker):
                     if thunk_c:
                         clobber = True
                         if thunk_py:
-                            dmap = node.op.destroy_map
+                            mutated = node.op.destroyed_inputs
                             vmap = node.op.view_map
                             for i, r in enumerate(node.inputs):
                                 # if thunk_py ran, and we still got
@@ -1706,9 +1685,7 @@ class _Linker(LocalLinker):
                                 # as viewd are unsafe too, because the
                                 # corresponding output can be
                                 # destroyed.
-                                if any(
-                                    i in v for v in chain(dmap.values(), vmap.values())
-                                ):
+                                if i in mutated or any(i in v for v in vmap.values()):
                                     storage_map[r][0] = _lessbroken_deepcopy(r_vals[r])
 
                             clobber = False
@@ -1762,6 +1739,7 @@ class _Linker(LocalLinker):
 
                         warn_inp = config.DebugMode__warn_input_not_reused
                         c_inplace_outs = _check_inputs(
+                            fgraph,
                             node,
                             storage_map,
                             r_vals,
@@ -1771,8 +1749,6 @@ class _Linker(LocalLinker):
                             perform="c",
                             warn_input_not_reused=warn_inp,
                         )
-
-                        _check_viewmap(fgraph, node, storage_map)
 
                         # Check with Python result
                         for r in node.outputs:
@@ -2101,26 +2077,8 @@ class _Maker(FunctionMaker):  # inheritance buys a few helper functions
                         )
         self.fgraph = fgraph
         if config.cycle_detection == "regular":
-            destroy_handler_added = False
-            for feature in fgraph._features:
-                if isinstance(feature, DestroyHandler):
-                    destroy_handler_added = True
-                    break
-            if not destroy_handler_added:
-                fgraph.attach_feature(DestroyHandler())
-            for o in fgraph.outputs:
-                try:
-                    fgraph.replace_validate(o, output_guard(o), reason="output_guard")
-                    raise Exception(
-                        f"Output variable {o} required output_guard, "
-                        "how was this output left unprotected against "
-                        "destructive operations?"
-                    )
-
-                except InconsistencyError:
-                    # This output is already impossible to destroy.
-                    # No guard necessary
-                    pass
+            fgraph.attach_feature(DestroyHandler())
+            fgraph.validate()
 
         linker = _Linker(self)
 
