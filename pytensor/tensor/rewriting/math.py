@@ -921,24 +921,28 @@ def local_sumsqr2dot(fgraph, node):
 @register_specialize
 @node_rewriter([mul, true_div])
 def local_mul_exp_to_exp_add(fgraph, node):
+    """Combine exponentials when at least one original evaluation disappears.
+
+    exp(x) * exp(y) -> exp(x + y)
+    exp(x) / exp(y) -> exp(x - y)
     """
-    This rewrite detects e^x * e^y and converts it to e^(x+y).
-    Similarly, e^x / e^y becomes e^(x-y).
-    """
-    exps = [
-        n.owner.inputs[0]
+    exp_inputs = [
+        n
         for n in node.inputs
         if n.owner
         and isinstance(n.owner.op, Elemwise)
         and isinstance(n.owner.op.scalar_op, ps.Exp)
     ]
-    # Can only do any rewrite if there are at least two exp-s
-    if len(exps) >= 2:
+    # At least one exponential must be exclusive to this node. Repeated input
+    # edges count as the same consumer.
+    if len(exp_inputs) >= 2 and any(
+        all(client is node for client, _ in fgraph.clients[n]) for n in exp_inputs
+    ):
         # Mul -> add; TrueDiv -> sub
         orig_op, new_op = mul, add
         if isinstance(node.op.scalar_op, ps.TrueDiv):
             orig_op, new_op = true_div, sub
-        new_out = exp(new_op(*exps))
+        new_out = exp(new_op(*(n.owner.inputs[0] for n in exp_inputs)))
         if new_out.dtype != node.outputs[0].dtype:
             new_out = cast(new_out, dtype=node.outputs[0].dtype)
         # The original Mul may have more than two factors, some of which may not be exp nodes.
@@ -958,16 +962,19 @@ def local_mul_exp_to_exp_add(fgraph, node):
             if new_out.dtype != node.outputs[0].dtype:
                 new_out = cast(new_out, dtype=node.outputs[0].dtype)
         return [new_out]
+    return None
 
 
 @register_specialize
 @node_rewriter([true_div])
 def local_div_exp_to_mul_exp(fgraph, node):
-    """Replace ``A / exp(B)`` with ``A * exp(-B)``.
+    """Replace division by an exponential when it is the only consumer.
 
-    Multiplication is generally cheaper than division and the resulting
-    ``exp(-B)`` may fuse with other exponentials via
-    ``local_mul_exp_to_exp_add``.
+    a / exp(x) -> a * exp(-x)
+
+    The client check avoids adding an exponential when the denominator is
+    shared. The new exponential can combine with others if the numerator
+    contains them.
     """
     num, denom = node.inputs
 
@@ -975,6 +982,8 @@ def local_div_exp_to_mul_exp(fgraph, node):
         denom.owner
         and isinstance(denom.owner.op, Elemwise)
         and isinstance(denom.owner.op.scalar_op, ps.Exp)
+        # A shared denominator would leave both exponentials in the graph.
+        and all(client is node for client, _ in fgraph.clients[denom])
     ):
         return None
 

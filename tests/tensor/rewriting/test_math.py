@@ -4447,6 +4447,26 @@ def test_local_div_exp_to_mul_exp():
     rewritten = rewrite_graph(out, include=("specialize",))
     assert_equal_computations([rewritten], [expected])
 
+    # Returning the denominator gives it another client, so keep the division.
+    denominator = exp(x)
+    outputs = [y / denominator, denominator]
+    result = RewriteTester([x, y], outputs, include="specialize")
+    result.assert_graph(*outputs)
+
+
+def test_local_mul_exp_to_exp_add_shared_clients():
+    x, y, z, w = pt.dscalars("x", "y", "z", "w")
+    exp_x, exp_y, exp_z, exp_w = (exp(value) for value in (x, y, z, w))
+    outputs = [
+        exp_x * exp_y,  # Both exponentials are returned and stay live.
+        exp_x * exp_z,  # exp_z is only used by this product and can disappear.
+        exp_w * exp_w,  # Both uses of exp_w belong to one multiplication.
+        exp_x,
+        exp_y,
+    ]
+    result = RewriteTester([x, y, z, w], outputs, include="specialize")
+    result.assert_graph(exp_x * exp_y, exp(x + z), exp(w + w), exp_x, exp_y)
+
 
 def test_local_mul_pow_to_pow_add():
     # Default and FAST_RUN modes put a Composite op into the final graph,
