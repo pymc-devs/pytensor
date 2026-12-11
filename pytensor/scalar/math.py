@@ -1141,6 +1141,33 @@ class I0(UnaryScalarOp):
 i0 = I0()
 
 
+# scipy's ive is nan from x ~ 2e9 on (scipy/scipy#18088), use the expansion here
+IVE_LARGE_X_MIN = 1e9
+IVE_LARGE_X_MAX_V2_OVER_X = 1e-5
+
+
+def ive_large_x(v, x):
+    """Asymptotic expansion of ive for large positive x, DLMF 10.40.1."""
+    mu = 4.0 * v * v
+    term = 1.0
+    total = 1.0
+    for k in range(1, 4):
+        term = term * -(mu - (2 * k - 1) ** 2) / (8.0 * k * x)
+        total = total + term
+    return total / np.sqrt(2.0 * np.pi * x)
+
+
+def ive_with_large_x(v, x):
+    """scipy.special.ive, with ive_large_x where scipy breaks down."""
+    out = np.asarray(special.ive(v, x))
+    v, x = np.broadcast_arrays(v, x)
+    large = (x >= IVE_LARGE_X_MIN) & (v * v <= IVE_LARGE_X_MAX_V2_OVER_X * x)
+    if large.any():
+        out = out.copy()
+        out[large] = ive_large_x(v[large].astype("float64"), x[large].astype("float64"))
+    return out[()] if out.ndim == 0 else out
+
+
 class Ive(BinaryScalarOp):
     """
     Exponentially scaled modified Bessel function of the first kind of order v (real).
@@ -1150,10 +1177,10 @@ class Ive(BinaryScalarOp):
 
     resolve_dtypes = _resolve_float_dtypes
 
-    nfunc_spec = ("scipy.special.ive", 2, 1)
+    nfunc_spec = ("pytensor.scalar.math.ive_with_large_x", 2, 1)
 
     def impl(self, v, x):
-        return special.ive(v, x)
+        return ive_with_large_x(v, x)
 
     def pullback(self, inputs, outputs, grads):
         v, x = inputs
