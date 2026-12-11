@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 from pytensor.configdefaults import config
 from pytensor.graph.basic import Constant
 from pytensor.link.llvm.codegen.errors import ExceptionClasses
+from pytensor.link.llvm.types import is_external
 from pytensor.link.utils import cache_key_for_constant
 
 
@@ -68,8 +69,9 @@ STALE_TEMPORARY_S = 3600
 def module_key(step: Step, options: CodegenOptions, opt_level: int) -> tuple | None:
     """The key of the module of `step`, a step compiled on its own: what its code
     depends on. That is the op's key (`llvm_cache_key`), the types of the node's inputs
-    and outputs, the values of its constant inputs, the step's signature (layouts,
-    folded constants, writable inputs, how outputs are passed), the options of code
+    and outputs, the values of its constant inputs but external constants
+    (`is_external`), the step's signature (layouts, folded constants, writable
+    inputs, how outputs are passed), the options of code
     generation with the target they resolve to (`target_key`), and the optimization
     level. None if the op can't be cached."""
     # Imported here: the registry and codegen import each other, codegen first.
@@ -82,8 +84,13 @@ def module_key(step: Step, options: CodegenOptions, opt_level: int) -> tuple | N
     types = tuple(type_cache_key(var.type) for var in (*node.inputs, *node.outputs))
     if None in types:
         return None
+    # An external constant is an argument of the node's function like any other array:
+    # its type and layout are in the key, its values aren't.
     constants = tuple(
-        cache_key_for_constant(var.data) if isinstance(var, Constant) else None
+        cache_key_for_constant(var.data)
+        if isinstance(var, Constant)
+        and not is_external(var, options.external_constant_bytes)
+        else None
         for var in node.inputs
     )
     return (

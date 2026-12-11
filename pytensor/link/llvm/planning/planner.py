@@ -38,7 +38,7 @@ from pytensor.link.llvm.planning.memory import plan_memory
 from pytensor.link.llvm.planning.plan import PlannedGraph, Step, ValueId
 from pytensor.link.llvm.planning.signature import known_layouts, node_signature
 from pytensor.link.llvm.registry import LayoutContext, can_generate, node_plan
-from pytensor.link.llvm.types import TensorRepr, is_absent
+from pytensor.link.llvm.types import TensorRepr, is_absent, is_external
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import TensorFromScalar
 from pytensor.tensor.rewriting.units import unboxed_output
@@ -61,11 +61,18 @@ class Values:
     types: dict[ValueId, Type]
     #: value id -> numpy data
     consts: dict[ValueId, np.ndarray]
+    #: the size from which tensor constants are external (`is_external`)
+    external_bytes: int
+    #: the external constants; their data is a read-only copy, dense in its own memory
+    #: order, so that the caller changing the array it was made from changes nothing
+    external: set[ValueId]
     _next: int
 
-    def __init__(self):
+    def __init__(self, external_bytes: int):
         self.types = {}
         self.consts = {}
+        self.external_bytes = external_bytes
+        self.external = set()
         self._next = 0
 
     def new(self, t) -> ValueId:
@@ -86,7 +93,12 @@ class Values:
             return k
         if isinstance(var, Constant):
             k = self.new(var.type)
-            self.consts[k] = np.asarray(var.data)
+            data = np.asarray(var.data)
+            if is_external(var, self.external_bytes):
+                data = np.array(data, order="K")
+                data.setflags(write=False)
+                self.external.add(k)
+            self.consts[k] = data
             scope[var] = k
             return k
         raise ValueError(f"variable {var} used before it is defined")
@@ -122,7 +134,7 @@ class Planner:
         """A planner for code generated with `options`; `input_layout`: as the field
         says."""
         self.input_layout = input_layout
-        self.values = Values()
+        self.values = Values(options.external_constant_bytes)
         self._graphs = {}
         # What an op's `llvm_layout` and `llvm_plan` get: they plan inner graphs here.
         self.ctx = LayoutContext(self, options)
@@ -216,7 +228,8 @@ class Planner:
         `ScalarFromTensor`); they all feed the op, so the order of the data is the
         order they run in. Nothing reads a value after the op overwrites it.
         `in_layouts` gives the layout of each input (None for inputs that aren't
-        tensors). Inputs that are constants stay constants of the graph.
+        tensors). Inputs that are constants stay constants of the graph, but external
+        constants (`_plan_inner`).
 
         An op that is a plain OpFromGraph applied directly to `inputs` is planned as
         its graph's nodes, in the graph's order (`graph`), instead of as one node
@@ -256,13 +269,17 @@ class Planner:
     ) -> PlannedGraph:
         """Plan the inner graph from the variables `inputs` to the variables
         `outputs`, whose nodes run in the order of `nodes`. Inputs that are constants
-        stay constants of the graph. `read_as`: the variables the nodes read the
-        inputs as, if not `inputs` themselves (the inputs of an OpFromGraph's graph,
-        for `core_op`)."""
+        stay constants of the graph, but external constants (`is_external`):
+        the code reads those as inputs, from what the code running the graph passes,
+        so that it doesn't depend on their values. `read_as`: the variables the nodes
+        read the inputs as, if not `inputs` themselves (the inputs of an
+        OpFromGraph's graph, for `core_op`)."""
         values = self.values
         ids: dict = {}
         in_ids = [
-            values.of(v, ids) if isinstance(v, Constant) else values.new(v.type)
+            values.of(v, ids)
+            if isinstance(v, Constant) and not is_external(v, values.external_bytes)
+            else values.new(v.type)
             for v in inputs
         ]
         ids.update(zip(read_as or inputs, in_ids, strict=True))
@@ -298,6 +315,11 @@ class Planner:
             steps.append(step)
             _record(step, layouts)
         constants = values.constants_of(steps, out_ids)
+        external = (
+            frozenset(k for k in constants if k in values.external)
+            if own_module
+            else frozenset()
+        )
         memory = plan_memory(steps, in_ids, out_ids, constants.keys())
         types = {
             k: values.types[k]
@@ -307,7 +329,9 @@ class Planner:
                 *(k for step in steps for k in (*step.inputs, *step.outputs)),
             )
         }
-        return PlannedGraph(in_ids, out_ids, steps, types, constants, layouts, memory)
+        return PlannedGraph(
+            in_ids, out_ids, steps, types, constants, layouts, memory, external
+        )
 
     def layout(self, k, layouts):
         """The layout of value `k` (None for values that aren't tensors): a constant's

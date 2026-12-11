@@ -107,9 +107,12 @@ class LinkTable:
       looked up;
     * the config of each Rust kernel it calls, which the module's setup function loads
       from the kernel's saved bytes when it is set up, and its release function frees
-      (`finish`).
+      (`finish`);
+    * the address of the data of each external constant it reads (`external`), also
+      written by Python. In an exported package the data is in the package instead,
+      in a module of its own (`data_module`).
 
-    Array constants are constant globals instead (`array`), and calls into other
+    Other array constants are constant globals instead (`array`), and calls into other
     modules calls by symbol."""
 
     #: (name, value) of the entries Python writes
@@ -120,6 +123,10 @@ class LinkTable:
     #: (itemsize, contents) -> the constant global of the arrays linked
     _arrays: dict[tuple[int, bytes], ir.Value] = field(default_factory=dict)
     _n: int = 0
+    #: the module holding the data of the external constants the module reads, for an
+    #: exported package (`CodegenOptions.embed_external_constants`); linked with the
+    #: package's other modules. None if there are none.
+    data_module: ir.Module | None = None
 
     def _entry(self, cg: Codegen, exported: bool) -> tuple[str, ir.Value]:
         name = f"link{self._n}"
@@ -161,6 +168,35 @@ class LinkTable:
             value = cg.b.const_bytes(key[1], align=max(array.dtype.itemsize, 16))
             self._arrays[key] = value
         return value
+
+    def external(self, cg: Codegen, array: np.ndarray) -> ir.Value:
+        """A pointer to the contents of `array`, the data of an external constant,
+        which code only reads: its address, loaded from an entry Python writes. The
+        array isn't copied; the module keeps it alive (`keepalive`).
+
+        For an exported package (`CodegenOptions.embed_external_constants`), the data
+        is a constant of `data_module` instead, and the code gets its address from a
+        function of that module. The data doesn't go through the code's module, so
+        that module's code stays the same; once the package's modules are linked, the
+        call is just the address."""
+        if not cg.unit.options.embed_external_constants:
+            self._keep.append(array)
+            return cg.b.load(ir.ptr, self._written_entry(cg, array.ctypes.data))
+        if self.data_module is None:
+            self.data_module = ir.Module("data", target=cg.module.target)
+        name = f"data{self._n}"
+        self._n += 1
+        function = self.data_module.function(name, [], ir.ptr, exported=True)
+        b = function.builder()
+        # its memory as it is: the array is dense in its own order, which the code
+        # reads it in
+        order = sorted(range(array.ndim), key=lambda a: -array.strides[a])
+        memory = array.transpose(order).tobytes()
+        b.ret(b.const_bytes(memory, align=max(array.dtype.itemsize, 16)))
+        address = cg.module.external(self.data_module.symbol(name), [], ir.ptr)
+        result = cg.b.call(address, [])
+        assert result is not None
+        return result
 
     def finish(self, unit: KernelModule) -> None:
         """Before the module is compiled: its setup and release functions (`SETUP`,
@@ -212,8 +248,8 @@ class LinkTable:
     @property
     def written_by_python(self) -> bool:
         """Does Python write entries of the table once the module is linked, for the
-        numba kernels it calls? Such a module can't be stored in the disk cache:
-        another process would have to write them again."""
+        numba kernels it calls or the external constants it reads? Such a module can't
+        be stored in the disk cache: another process would have to write them again."""
         return bool(self._written)
 
 

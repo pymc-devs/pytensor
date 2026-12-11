@@ -46,6 +46,7 @@ from pytensor.link.llvm.codegen.kernel_module import (
     link,
 )
 from pytensor.link.llvm.layout import Layout
+from pytensor.link.llvm.linker import EXTERNAL_CONSTANT_BYTES
 from pytensor.link.llvm.planning.memory import Frame, fixed_bytes
 from pytensor.link.llvm.planning.plan import PlannedGraph, ValueId
 from pytensor.link.llvm.planning.planner import Planner
@@ -117,6 +118,13 @@ class Options:
     #: from the stored one: a key that misses something the code depends on (for
     #: testing). None: as PYTENSOR_LLVM_CACHE_VERIFY says, off if it isn't set.
     cache_verify: bool | None = None
+    #: tensor constants of at least this many bytes are external (`is_external`): the
+    #: code reads them where numpy keeps them instead of having them built in, so
+    #: that it doesn't depend on their values
+    external_constant_bytes: int = EXTERNAL_CONSTANT_BYTES
+    #: are the external constants part of the code instead (`LinkTable.external`)?
+    #: Export sets it: a package has no Python to write their addresses.
+    embed_external_constants: bool = False
 
     @property
     def codegen(self) -> CodegenOptions:
@@ -130,6 +138,8 @@ class Options:
             numba_fallback=self.numba_fallback,
             recoverable_exceptions=tuple(self.recoverable_exceptions),
             target=self.target,
+            external_constant_bytes=self.external_constant_bytes,
+            embed_external_constants=self.embed_external_constants,
         )
 
     def __post_init__(self):
@@ -523,8 +533,9 @@ _LEGEND = """\
 # they may be a view of), its frames (memory for the values of a fixed size, shared by
 # values never needed at the same time), and its steps in the order they run, as
 # "made = op(read)". "free": the values whose memory the step is the last to need.
-# "fallback": the step runs an existing implementation. The program's steps are
-# modules of their own, the steps of inner graphs are inlined."""
+# "fallback": the step runs an existing implementation. "external": a constant the
+# code reads where numpy keeps it instead of a copy built into the code. The program's
+# steps are modules of their own, the steps of inner graphs are inlined."""
 
 #: The width the dump wraps steps at.
 _WIDTH = 88
@@ -636,7 +647,7 @@ def _graph_block(
         if k in in_ids:
             where = f"input {in_ids.index(k)}"
         elif k not in produced:
-            where = "constant"
+            where = "external" if k in planned.external_constants else "constant"
         else:
             step, output = produced[k]
             place = memory.place_in_frame(k)

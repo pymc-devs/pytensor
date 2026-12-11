@@ -92,6 +92,11 @@ class PlannedGraph:
     #: the buffers its values live in, and the frames of the buffers of a fixed size
     #: (`plan_memory`, planning/memory.py)
     memory: Memory
+    #: the constants whose memory is outside the code: the code reads them where
+    #: numpy keeps them, through the link table, instead of a copy built into the
+    #: code. These are the external constants of the program's graph (`is_external`),
+    #: whose values then don't change the code.
+    external_constants: frozenset[ValueId] = frozenset()
 
     def layout(self, k: ValueId) -> Layout | None:
         """The layout of value `k`: a constant's own memory order, what `layouts` says

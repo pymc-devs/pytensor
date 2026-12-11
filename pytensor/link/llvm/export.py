@@ -69,7 +69,8 @@ def export(
     `target`: what the package is compiled for, default `baseline_target()`. The graph
     is generated again for it, with the options `fn` was compiled with, without the
     disk cache. Nodes the LLVM backend runs with numba can't be exported: that is an
-    error naming them."""
+    error naming them. External constants (`types.is_external`) are part of the
+    package, in a module of their own (`LinkTable.data_module`)."""
     import pytensor_llvm
 
     from pytensor.link.llvm.linker import LLVMLinker
@@ -84,6 +85,8 @@ def export(
     opts.target = baseline_target() if target is None else target
     opts.cache = opts.cache_verify = False
     opts.numba_fallback = False
+    # A package has no Python to write the addresses of external constants.
+    opts.embed_external_constants = True
     if opts.target.triple.startswith("wasm"):
         # The runtime has no thread pool there (its feature `parallel` is off).
         opts.parallel = opts.linalg_parallel = False
@@ -99,6 +102,7 @@ def export(
     units = cast(list[KernelModule], [*generated.own_modules, generated.unit])
     for unit in units:
         unit.links.finish(unit)
+    data = [u.links.data_module for u in units if u.links.data_module is not None]
     signature = function_signature(
         planned,
         contiguous,
@@ -152,7 +156,7 @@ def export(
 
     entry_name = f"ptl_package_{name}"
     obj = ir.export_object(
-        [*(u.module for u in units), entry_module],
+        [*(u.module for u in units), *data, entry_module],
         [(entry_module.symbol("package"), entry_name)],
         opts.opt_level,
     )

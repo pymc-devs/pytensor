@@ -18,6 +18,10 @@ EXPERIMENTAL_WARNING = (
 )
 _warned = False
 
+#: The default of the option `external_constant_bytes`: tensor constants of at least
+#: this many bytes are external (`types.is_external`).
+EXTERNAL_CONSTANT_BYTES = 4096
+
 
 class LLVMLinker(JITLinker):
     """Compile a FunctionGraph with the LLVM backend.
@@ -65,6 +69,7 @@ class LLVMLinker(JITLinker):
         "target",
         "cache",
         "cache_verify",
+        "external_constant_bytes",
     )
 
     #: the program compiled last, and its statistics (None before compiling)
@@ -86,6 +91,7 @@ class LLVMLinker(JITLinker):
         target=None,
         cache=None,
         cache_verify=None,
+        external_constant_bytes=EXTERNAL_CONSTANT_BYTES,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -104,6 +110,7 @@ class LLVMLinker(JITLinker):
         self.target = target
         self.cache = cache
         self.cache_verify = cache_verify
+        self.external_constant_bytes = external_constant_bytes
         self.program = None
         self.stats = None
 

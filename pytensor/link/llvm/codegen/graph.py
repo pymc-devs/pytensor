@@ -19,7 +19,7 @@ just a graph of steps. All of them are run the same way:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -90,7 +90,9 @@ class GraphFunction:
         This emits code for the graph's constants at the current point, so call it
         before a loop that runs the graph, not inside the loop."""
         constants: dict[ValueId, Array | ir.Value] = {}
-        entries = _bind_constants(cg, planned.constants, constants)
+        entries = _bind_constants(
+            cg, planned.constants, constants, planned.external_constants
+        )
         produced_by = {
             value_id: output
             for step in planned.steps
@@ -431,11 +433,14 @@ def _bind_constants(
     cg: Codegen,
     constants: Mapping[ValueId, tuple[TensorType | ScalarType, Any]],
     values: dict[ValueId, Array | ir.Value],
+    external: Collection[ValueId] = (),
 ) -> dict[ValueId, ir.Value]:
     """Values of `constants` ({value id: (type, ndarray)}): 0-d ones folded into the
     code, arrays constants of the module (`LinkTable.array`), in their memory order
-    (`Layout.of_const`; equal ones share their memory). Returns {value id: pointer to
-    the contents} of the arrays."""
+    (`Layout.of_const`; equal ones share their memory). The arrays `external`
+    (`PlannedGraph.external_constants`) aren't copied into the module: the code reads
+    numpy's memory, whose address it loads from the link table (`LinkTable.external`).
+    Returns {value id: pointer to the contents} of the arrays."""
     b = cg.b
     entries: dict[ValueId, ir.Value] = {}
     for value_id, (t, data) in constants.items():
@@ -452,10 +457,14 @@ def _bind_constants(
                 values[value_id] = Array.c(scalar_type, slot, [], [])
         else:
             layout = Layout.of_const(data)
-            order = list(layout.order)
-            memory = np.ascontiguousarray(data.transpose(order))
-            arr = memory.transpose(np.argsort(order))
-            entries[value_id] = cg.links.array(cg, memory)
+            if value_id in external:
+                arr = data
+                entries[value_id] = cg.links.external(cg, data)
+            else:
+                order = list(layout.order)
+                memory = np.ascontiguousarray(data.transpose(order))
+                arr = memory.transpose(np.argsort(order))
+                entries[value_id] = cg.links.array(cg, memory)
             values[value_id] = Array(
                 scalar_type,
                 entries[value_id],

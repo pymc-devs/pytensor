@@ -20,6 +20,7 @@ from pytensor.link.llvm.codegen.errors import (
     site_text,
 )
 from pytensor.link.llvm.codegen.types import ir
+from pytensor.link.llvm.linker import EXTERNAL_CONSTANT_BYTES
 
 
 if TYPE_CHECKING:
@@ -55,6 +56,11 @@ class CodegenOptions:
     #: the point it evaluated and go on (`PT_RECOVERABLE`), such as PyMC's
     #: `ParameterValueError` for a sampler. Linear algebra failures always are.
     recoverable_exceptions: tuple[type[BaseException], ...] = ()
+    #: the size from which tensor constants are external (`is_external`)
+    external_constant_bytes: int = EXTERNAL_CONSTANT_BYTES
+    #: are the external constants part of the code (`LinkTable.external`), as in an
+    #: exported package, instead of read where numpy keeps them?
+    embed_external_constants: bool = False
 
 
 @dataclass(eq=False)

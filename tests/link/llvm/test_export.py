@@ -58,7 +58,10 @@ def test_exported_package_runs_without_python(tmp_path, wasm):
 
     x = pt.matrix("x", shape=(4, 3))
     y = pt.vector("y", shape=(3,))
-    # a scan, elemwise code, reductions, and Rust kernels, which the package sets up
+    # a scan, elemwise code, reductions, Rust kernels, which the package sets up, and an
+    # external constant, whose data the package holds (in F order, which the code
+    # reads it in)
+    weights = np.asfortranarray(np.linspace(-1, 1, 3 * 200).reshape(3, 200))
     rows = pytensor.scan(
         lambda r, acc: acc + pt.exp(r) * pt.tanh(acc),
         sequences=[x],
@@ -66,6 +69,7 @@ def test_exported_package_runs_without_python(tmp_path, wasm):
         return_updates=False,
     )
     out = rows[-1].sum() + pt.linalg.cholesky(pt.dot(x.T, x) + 3 * np.eye(3)).sum()
+    out += pt.tanh(y @ pt.constant(weights)).sum()
     f = pytensor.function([x, y], [out, *pytensor.grad(out, [x, y])], mode=LLVM)
     target = ir.Target.wasm32() if wasm else None
     obj, header = export(f, "model", tmp_path, target=target)

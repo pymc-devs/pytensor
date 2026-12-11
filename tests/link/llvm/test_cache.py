@@ -105,3 +105,36 @@ def test_modules_are_loaded_in_a_fresh_process(tmp_path, monkeypatch):
         np.testing.assert_allclose(got, w)
     with pytest.raises(TooBig, match="x is too big"):
         f(np.full((3, 3), 20.0), y)
+
+
+def test_node_modules_leave_out_external_constants(tmp_path, monkeypatch):
+    """External constants are read where numpy keeps them: inside a scan's body, as a
+    Blockwise's fixed input and in the program. Node modules don't depend on their
+    values, so the same model with new data loads them all. The threshold is low
+    here, so that the 3 x 3 matrix and the pivots of its LU factors are external."""
+    monkeypatch.setenv("PYTENSOR_LLVM_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("PYTENSOR_LLVM_CACHE_VERIFY", raising=False)
+    x, b = pt.vector("x", shape=(3,)), pt.matrix("b", shape=(4, 3))
+    rng = np.random.default_rng(0)
+    xv, bv = np.arange(3.0), rng.random((4, 3))
+
+    mode = LLVM.clone(link_kwargs={"external_constant_bytes": 16})
+
+    def check(data):
+        A = pt.constant(data)
+        rows = pytensor.scan(
+            lambda v: A @ v, outputs_info=[x], n_steps=2, return_updates=False
+        )
+        out = rows.sum() + pt.linalg.solve(A, b[..., None]).sum()
+        f = pytensor.function([x, b], out, mode=mode)
+        assert re.search(r"float64\[3, 3\] +external", f.maker.linker.program.dump())
+        v1 = data @ xv
+        want = (v1 + data @ v1).sum() + np.linalg.solve(data, bv[..., None]).sum()
+        data[:] = 0
+        np.testing.assert_allclose(f(xv, bv), want)
+        return f.maker.linker.stats
+
+    first = check(np.eye(3) * 3 + rng.random((3, 3)))
+    second = check(np.eye(3) * 3 + rng.random((3, 3)))
+    assert first.n_cached == 0
+    assert second.n_cached == second.n_modules == first.n_modules
