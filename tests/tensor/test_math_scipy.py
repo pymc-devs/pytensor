@@ -563,6 +563,33 @@ def test_verify_ive_grad():
     utt.verify_grad(fixed_first_input_ive, [x_val])
 
 
+@pytest.mark.parametrize("mode", ["FAST_RUN", "NUMBA"])
+def test_ive_large_x(mode):
+    # Regression test for #2654, expected values from mpmath (dps=50)
+    if mode == "NUMBA":
+        pytest.importorskip("numba")
+    v_val = np.array([0.0, 1.0, 10.0, 100.0, -2.5, 0.5])
+    x_val = np.array([2e9, 1e12, 1e16, 1e9, 3e9, 1e300])
+    expected = np.array(
+        [
+            8.9206205813213944e-6,
+            3.9894228040128307e-7,
+            3.9894228040143069e-9,
+            1.2615599533522364e-5,
+            7.2836561966635376e-6,
+            3.9894228040143267e-151,
+        ]
+    )
+    v, x = pt.dvectors("v", "x")
+    fn = function([v, x], pt.ive(v, x), mode=mode)
+    np.testing.assert_allclose(fn(v_val, x_val), expected, rtol=1e-15)
+
+    # Should still match scipy below the cutoff
+    x_small = np.array([0.1, 1.0, 50.0, 1e5, 5e8])
+    v_small = np.full_like(x_small, 3.0)
+    np.testing.assert_array_equal(fn(v_small, x_small), special.ive(v_small, x_small))
+
+
 TestSigmoidBroadcast = makeBroadcastTester(
     op=pt.sigmoid,
     expected=expected_sigmoid,

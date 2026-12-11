@@ -37,13 +37,17 @@ from pytensor.scalar.basic import (
     Switch,
 )
 from pytensor.scalar.math import (
+    IVE_LARGE_X_MAX_V2_OVER_X,
+    IVE_LARGE_X_MIN,
     Erf,
     Erfc,
     GammaLn,
+    Ive,
     Log1mexp,
     Psi,
     Sigmoid,
     Softplus,
+    ive_large_x,
 )
 
 
@@ -108,11 +112,12 @@ def register_scalar_funcify(op_type):
 
 
 @register_scalar_funcify(ScalarOp)
-def numba_funcify_ScalarOp(op, node, **kwargs):
-    if not hasattr(op, "nfunc_spec"):
+def numba_funcify_ScalarOp(op, node, nfunc_spec=None, **kwargs):
+    nfunc_spec = nfunc_spec or getattr(op, "nfunc_spec", None)
+    if nfunc_spec is None:
         return generate_fallback_impl(op, node=node, **kwargs), None
 
-    scalar_func_path = op.nfunc_spec[0]
+    scalar_func_path = nfunc_spec[0]
     scalar_func_numba = None
 
     *module_path, scalar_func_name = scalar_func_path.split(".")
@@ -564,6 +569,23 @@ def numba_funcify_Psi(op, node, **kwargs):
         return kernel(x) if x > 0 else real(scipy_psi(x))
 
     return psi, scalar_op_cache_key(op, cache_version=3, scipy=scipy_key)
+
+
+@register_scalar_funcify(Ive)
+def numba_funcify_Ive(op, node, **kwargs):
+    scipy_ive, scipy_key = numba_funcify_ScalarOp(
+        op, node=node, nfunc_spec=("scipy.special.ive", 2, 1), **kwargs
+    )
+    large_x = numba_basic.numba_njit(ive_large_x)
+    real = np.dtype(node.outputs[0].type.dtype).type
+
+    @numba_basic.numba_njit
+    def ive(v, x):
+        if x >= IVE_LARGE_X_MIN and v * v <= IVE_LARGE_X_MAX_V2_OVER_X * x:
+            return real(large_x(np.float64(v), np.float64(x)))
+        return scipy_ive(v, x)
+
+    return ive, scalar_op_cache_key(op, cache_version=1, scipy=scipy_key)
 
 
 @register_scalar_funcify(Log1mexp)
