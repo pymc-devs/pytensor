@@ -273,9 +273,7 @@ def test_only_the_inputs_the_node_may_overwrite_are_writable():
         inputs[1].store(cg.b, 0.0, 0, 0)
 
     with pytest.raises(ValueError, match="storing into an input"):
-        build_node_function(
-            KernelModule.new("m"), Two()(x, y).owner, "f", writable={0}
-        )
+        build_node_function(KernelModule.new("m"), Two()(x, y).owner, "f", writable={0})
     assert seen == [[True, False]]
 
 

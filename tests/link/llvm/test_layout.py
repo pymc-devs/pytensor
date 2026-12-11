@@ -192,9 +192,7 @@ def test_scan_body_gets_row_layouts():
 def test_layout_check_catches_a_wrong_claim():
     x = pt.dmatrix("x")
     node = pt.exp(x).owner
-    unit = KernelModule.new(
-        "wrong_claim", CodegenOptions(check_layouts=True)
-    )
+    unit = KernelModule.new("wrong_claim", CodegenOptions(check_layouts=True))
     nf = build_node_function(unit, node, "node", input_layouts=[C(2)])
     build_kernel_wrapper(unit, nf)
     c = unit.module.compile()

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import itertools
 import re
 import textwrap
 import time
@@ -54,7 +55,7 @@ from pytensor.scalar.basic import ScalarType
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from pytensor_llvm.ir import CompiledModule, Target
     from pytensor_llvm.runtime import Function
@@ -369,7 +370,10 @@ class Program:
     #: arguments of the function, from Python or C (set by `compile_program`)
     input_positions: tuple[int, ...] = ()
     output_positions: tuple[int, ...] = ()
-    _dump: str
+    #: the program's array constants, which its dump numbers after its inputs
+    _constants: list[ValueId]
+    #: how its outputs are passed, for its dump
+    _modes: list[Passing]
 
     def __init__(
         self,
@@ -409,7 +413,8 @@ class Program:
             unit.exceptions.classes,
         )
         self.function.set_check_memory(check_memory)
-        self._dump = _dump(planned, node_function, modes)
+        self._constants = list(node_function.constants)
+        self._modes = modes
 
     def __call__(self, *args):
         return self.function(*args)
@@ -446,11 +451,12 @@ class Program:
             nodes.append(steps[step])
         return nodes or None
 
-    def dump(self) -> str:
-        """The program as text: tables of its values, with their types, memory and
-        layouts, of its frames and of its steps, each with a short note on what it
-        shows, then its outputs."""
-        return self._dump
+    def dump(self, inner: bool = True) -> str:
+        """The program as text: a legend, then the program as a block with tables of
+        its values (their types, memory and layouts) and frames, and its steps. With
+        `inner`, the inner graphs its steps run (a Scan's body, an OpFromGraph's
+        graph, a Blockwise's core) are blocks of the same form below their steps."""
+        return _dump(self.planned, self._constants, self._modes, inner)
 
     __str__ = dump
 
@@ -509,36 +515,86 @@ class Program:
         return "\n".join(lines) + "\n"
 
 
-def _dump(planned: PlannedGraph, node_function, modes) -> str:
-    """`Program.dump`'s text: of the program's planned graph `planned`, run by
-    `node_function`, whose outputs are passed as `modes` says."""
+#: What the dump shows, printed once at its top.
+_LEGEND = """\
+# Every graph is a block: the program, and below a step that runs inner graphs (a
+# Scan's body, an OpFromGraph's graph, a Blockwise's core) a block per graph. A block
+# lists its values (their type, where their memory is, their layout, and the values
+# they may be a view of), its frames (memory for the values of a fixed size, shared by
+# values never needed at the same time), and its steps in the order they run, as
+# "made = op(read)". "free": the values whose memory the step is the last to need.
+# "fallback": the step runs an existing implementation. The program's steps are
+# modules of their own, the steps of inner graphs are inlined."""
+
+#: The width the dump wraps steps at.
+_WIDTH = 88
+
+#: The longest description of an op in a step of the dump.
+_DESCRIPTION = 160
+
+
+def _dump(planned: PlannedGraph, constants, modes, inner: bool) -> str:
+    """`Program.dump`'s text: the legend, then the block of the program's planned
+    graph `planned` (`_graph_block`), whose array constants are `constants` (value ids)
+    and whose outputs are passed as `modes` says; with `inner`, the blocks of the inner
+    graphs of its steps are in it."""
+    block = _graph_block(
+        planned, "program", list(constants), modes, None, inner, "", itertools.count()
+    )
+    return "\n".join([_LEGEND, *block]) + "\n"
+
+
+def _graph_block(
+    planned: PlannedGraph,
+    role: str,
+    constants: list[ValueId],
+    modes: list[Passing] | None,
+    parent: int | None,
+    inner: bool,
+    indent: str,
+    numbers: Iterator[int],
+) -> list[str]:
+    """For the dump: the lines of the block of the planned graph `planned`, at
+    `indent`: the program's, or the inner graph `role` of the step `parent` of the
+    block around. Its inputs and outputs, its values, frames and steps; with `inner`,
+    the blocks of the inner graphs of a step follow the step.
+
+    Values take their numbers from `numbers`, which the whole dump shares, so that no
+    two values have the same: inputs, `constants`, then in the order the steps read and
+    make them. `modes`: how the program's outputs are passed (None for an inner
+    graph)."""
     types, memory = planned.types, planned.memory
     steps, in_ids, out_ids = planned.steps, planned.in_ids, planned.out_ids
+    program = modes is not None
     ids: dict[ValueId, int] = {}  # value id -> its number in the dump
-    for k in [*in_ids, *node_function.constants]:
-        ids.setdefault(k, len(ids))
-    for step in steps:
-        for k in [*step.arguments, *step.outputs]:
-            ids.setdefault(k, len(ids))
-    for k in out_ids:
-        ids.setdefault(k, len(ids))
+    for k in [
+        *in_ids,
+        *constants,
+        *(k for step in steps for k in (*step.arguments, *step.outputs)),
+        *out_ids,
+    ]:
+        if k not in ids:
+            ids[k] = next(numbers)
     produced = {}  # value id -> (step, its Output)
     for step in steps:
         for k, output in zip(step.outputs, step.signature.outputs, strict=True):
             produced[k] = (step, output)
-    # The values whose memory is a function output, as `GraphFunction.emit_call`
-    # decides: written into the memory the caller provides (C-contiguous) if that has
-    # the layout the step needs, or allocated straight into the output's slot if it is
-    # new memory. A value that is several outputs is in the first one's.
+    # The values whose memory is an output, as `GraphFunction.emit_call` decides:
+    # written into the memory the caller provides if that has the layout the step
+    # needs, or allocated straight into the output's slot if it is new memory. A value
+    # that is several outputs is in the first one's. The program's caller provides
+    # C-contiguous memory; what an inner graph's caller provides is only known while
+    # generating code, so its outputs are shown in theirs.
     direct: dict[ValueId, int] = {}  # value id -> the output its memory is
-    for position, (k, mode) in enumerate(zip(out_ids, modes, strict=True)):
+    for position, k in enumerate(out_ids):
         if k not in produced or k in direct:
             continue
         output = produced[k][1]
         if output.passing is Passing.CALLER_BUFFER:
             tensor = output.tensor
             itemsize = np.dtype(tensor.scalar_type.dtype).itemsize
-            if Layout.c(tensor.ndim).implies(tensor.layout, tensor.shape, itemsize):
+            c = Layout.c(tensor.ndim)
+            if not program or c.implies(tensor.layout, tensor.shape, itemsize):
                 direct[k] = position
         elif output.passing is Passing.CALLEE_SLOT and not output.aliased_inputs:
             direct[k] = position
@@ -547,11 +603,30 @@ def _dump(planned: PlannedGraph, node_function, modes) -> str:
         shape = ", ".join("?" if n is None else str(n) for n in types[k].shape)
         return f"{np.dtype(types[k].dtype).name}[{shape}]"
 
-    lines = [
-        f"program: {len(in_ids)} inputs, {len(out_ids)} outputs, {len(steps)} steps",
-        "values:",
-        _VALUES_NOTE,
-    ]
+    def id_list(numbers: list[int]) -> str:
+        # `%3, %5-%8`: runs of three or more consecutive numbers become ranges
+        runs: list[list[int]] = []
+        for n in numbers:
+            if runs and n == runs[-1][-1] + 1:
+                runs[-1].append(n)
+            else:
+                runs.append([n])
+        return ", ".join(
+            f"%{run[0]}-%{run[-1]}"
+            if len(run) >= 3
+            else ", ".join(f"%{n}" for n in run)
+            for run in runs
+        )
+
+    ins = ", ".join(f"%{ids[k]}" for k in in_ids if not is_absent(types[k]))
+    if modes is None:
+        outs = ", ".join(f"%{ids[k]}" for k in out_ids if not is_absent(types[k]))
+    else:
+        outs = ", ".join(
+            f"%{ids[k]} {'provided' if m is Passing.CALLER_BUFFER else 'returned'}"
+            for k, m in zip(out_ids, modes, strict=True)
+        )
+    lines = [f"{indent}{role}({ins}) -> ({outs}) {{", f"{indent}  values:"]
     rows = [["", "type", "memory", "layout", "may view"]]
     # Values are listed in the order of their numbers.
     for k in ids:
@@ -573,8 +648,8 @@ def _dump(planned: PlannedGraph, node_function, modes) -> str:
             elif output.passing is Passing.VIEW:
                 where = "view"
             elif output.passing is Passing.CALLER_BUFFER:
-                # a temporary of its own (`Codegen.temporary`), like a frame: on the
-                # stack if small
+                # A temporary of its own, `Codegen.temporary`, like a frame: on the
+                # stack if small.
                 nbytes = fixed_bytes(output)
                 small = nbytes is not None and nbytes <= STACK_TEMPORARY_BYTES
                 where = "stack" if small else "scratch"
@@ -592,106 +667,99 @@ def _dump(planned: PlannedGraph, node_function, modes) -> str:
         layout = planned.layout(k)
         shown = "?" if layout is None else str(layout)
         rows.append([f"%{ids[k]}", ty(k), where, shown, may_view])
-    lines += _columns(rows)
-    lines += _frames_section(memory, ids)
+    lines += [indent + "  " + line for line in _columns(rows)]
+
+    # The frames, with one line per place in a frame: the values whose buffers are
+    # there and the steps from their creation to their last use. Values at the same
+    # place share its memory, one after the other.
+    places: dict[tuple[Frame, int], list] = {}
+    for buffer in memory.buffers:
+        if buffer.frame is not None:
+            places.setdefault((buffer.frame, buffer.offset), []).append(buffer)
+    if places:
+        sizes = ", ".join(
+            f"{frame.value} {memory.frame_bytes[frame]} bytes"
+            for frame in Frame
+            if memory.frame_bytes[frame]
+        )
+        if parent is not None:
+            # `Codegen.frame` takes them when the function running the graph starts.
+            sizes += f", once per call of step {parent}"
+        rows = [["frame", "offset", "bytes", "values"]]
+        for (frame, offset), buffers in sorted(
+            places.items(),
+            key=lambda item: (list(Frame).index(item[0][0]), item[0][1]),
+        ):
+            users = ", ".join(
+                f"%{ids[buffer.values[0]]} (steps {buffer.created_by}-"
+                + ("end" if buffer.free_after is None else str(buffer.free_after))
+                + ")"
+                for buffer in buffers
+            )
+            nbytes = max(buffer.nbytes for buffer in buffers)
+            rows.append([frame.value, f"+{offset}", str(nbytes), users])
+        lines.append(f"{indent}  frames: {sizes}")
+        lines += [indent + "  " + line for line in _columns(rows)]
+
     # The buffers each step is the last to need: their frame space is free again, and
     # memory kernels allocated is released.
     done: dict[int, list[int]] = {}
     for buffer in memory.buffers:
         if buffer.created_by is not None and buffer.free_after is not None:
             done.setdefault(buffer.free_after, []).append(ids[buffer.values[0]])
-    lines += ["steps:", _STEPS_NOTE]
+    lines.append(f"{indent}  steps:")
     number_width = len(str(len(steps) - 1))
     for i, step in enumerate(steps):
-        makes = [
-            ids[k]
+        # The lists of values are joined with a separator that has no space while the
+        # step is wrapped, so that a list isn't broken over lines.
+        made = "\0".join(
+            f"%{ids[k]}"
             for k, output in zip(step.outputs, step.signature.outputs, strict=True)
             if not output.is_absent
-        ]
-        facts = [
-            ("kind", _kind(step)),
-            ("reads", _id_list([ids[k] for k in step.arguments])),
-            ("makes", _id_list(makes)),
-            ("done", _id_list(sorted(done.get(i, [])))),
-        ]
-        lines += _step_block(i, number_width, step.description, facts)
-    outs = ", ".join(
-        f"%{ids[k]} ({'provided' if m is Passing.CALLER_BUFFER else 'returned'})"
-        for k, m in zip(out_ids, modes, strict=True)
-    )
-    lines.append(f"outputs: {outs}")
-    return "\n".join(lines) + "\n"
-
-
-#: What the sections of `Program.dump` show, printed under their headings.
-_VALUES_NOTE = (
-    "  # Every value: its type, where its memory is, its layout, and the values it may"
-    "\n  # be a view of."
-)
-_FRAMES_NOTE = (
-    "  # Memory for the values of a fixed size, shared by values that are never needed"
-    "\n  # at the same time."
-)
-_STEPS_NOTE = (
-    "  # The steps in the order they run: what each runs and how, the values it reads"
-    "\n  # and makes, and those it is the last to need."
-)
-
-
-#: The width the dump wraps the blocks of its steps at.
-_WIDTH = 88
-
-
-def _kind(step) -> str:
-    """For the dump: where a step's code is, an LLVM module of its own or inlined into
-    the code around it."""
-    return "LLVM module" if step.own_module else "LLVM, inlined"
-
-
-def _id_list(numbers: list[int]) -> str:
-    """For the dump: values by their numbers, as `%3, %5-%8`. Runs of three or more
-    consecutive numbers, in the order given, become ranges."""
-    runs: list[list[int]] = []
-    for n in numbers:
-        if runs and n == runs[-1][-1] + 1:
-            runs[-1].append(n)
-        else:
-            runs.append([n])
-    parts = []
-    for run in runs:
-        if len(run) >= 3:
-            parts.append(f"%{run[0]}-%{run[-1]}")
-        else:
-            parts += [f"%{n}" for n in run]
-    return ", ".join(parts)
-
-
-def _step_block(
-    number: int, number_width: int, description: str, facts: list[tuple[str, str]]
-) -> list[str]:
-    """For the dump: the lines of one step. First what it runs, cut off after two
-    lines, then a line for each of `facts` that isn't empty, each a label and a text,
-    wrapped with an indent."""
-    head = f"  {number:<{number_width}}  "
-    indent = " " * len(head)
-    lines = textwrap.wrap(
-        " ".join(description.split()),
-        _WIDTH,
-        initial_indent=head,
-        subsequent_indent=indent + "  ",
-        max_lines=2,
-        placeholder=" …",
-        break_on_hyphens=False,
-    )
-    for label, values in facts:
-        if values:
-            lines += textwrap.wrap(
-                values,
-                _WIDTH,
-                initial_indent=f"{indent}{label:<6} ",
-                subsequent_indent=indent + " " * 7,
+        )
+        description = " ".join(str(step.node.op).split())
+        if len(description) > _DESCRIPTION:
+            description = description[: _DESCRIPTION - 1] + "…"
+        read = "\0".join(f"%{ids[k]}" for k in step.arguments)
+        statement = f"{description}({read})"
+        if made:
+            statement = f"{made} = {statement}"
+        prefix = f"{indent}    {i:<{number_width}}  "
+        step_lines = [
+            line.replace("\0", ", ")
+            for line in textwrap.wrap(
+                statement,
+                max(_WIDTH, len(prefix) + 40),
+                initial_indent=prefix,
+                subsequent_indent=" " * (len(prefix) + 4),
                 break_on_hyphens=False,
             )
+        ]
+        notes = "; ".join(
+            [
+                *([] if step.generated else ["fallback"]),
+                *([f"free {id_list(sorted(done[i]))}"] if i in done else []),
+            ]
+        )
+        if notes:
+            if len(step_lines[-1]) + 2 + len(notes) <= _WIDTH:
+                step_lines[-1] = step_lines[-1].ljust(_WIDTH - len(notes)) + notes
+            else:
+                step_lines.append(" " * (len(prefix) + 4) + notes)
+        lines += step_lines
+        if inner:
+            for inner_role, graph in step.inner.items():
+                lines += _graph_block(
+                    graph,
+                    inner_role,
+                    list(graph.constants),
+                    None,
+                    i,
+                    True,
+                    " " * len(prefix),
+                    numbers,
+                )
+    lines.append(f"{indent}}}")
     return lines
 
 
@@ -703,36 +771,6 @@ def _columns(rows: list[list[str]]) -> list[str]:
         cells = [cell.ljust(width) for cell, width in zip(row, widths, strict=True)]
         lines.append(("  " + "  ".join(cells)).rstrip())
     return lines
-
-
-def _frames_section(memory, ids) -> list[str]:
-    """For the dump: the frames, with one line per place in a frame, listing the values
-    whose buffers are there and the steps from their creation to their last use. Values
-    at the same place share its memory, one after the other."""
-    places: dict[tuple[Frame, int], list] = {}
-    for buffer in memory.buffers:
-        if buffer.frame is not None:
-            places.setdefault((buffer.frame, buffer.offset), []).append(buffer)
-    if not places:
-        return []
-    sizes = ", ".join(
-        f"{frame.value} {memory.frame_bytes[frame]} bytes"
-        for frame in Frame
-        if memory.frame_bytes[frame]
-    )
-    rows = [["frame", "offset", "bytes", "values"]]
-    for (frame, offset), buffers in sorted(
-        places.items(), key=lambda item: (list(Frame).index(item[0][0]), item[0][1])
-    ):
-        users = ", ".join(
-            f"%{ids[buffer.values[0]]} (steps {buffer.created_by}-"
-            + ("end" if buffer.free_after is None else str(buffer.free_after))
-            + ")"
-            for buffer in buffers
-        )
-        nbytes = max(buffer.nbytes for buffer in buffers)
-        rows.append([frame.value, f"+{offset}", str(nbytes), users])
-    return [f"frames: {sizes}", _FRAMES_NOTE, *_columns(rows)]
 
 
 def build_program(fgraph, options: Options | None = None):

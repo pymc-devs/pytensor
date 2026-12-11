@@ -65,8 +65,8 @@ def test_dump_lists_values_and_steps():
     x = pt.matrix("x")
     f = compare([x], pt.exp(x).sum(axis=1) + x[:, 0], [rng.random((3, 4))])
     text = f.maker.linker.program.dump()
-    assert text.startswith("program: 1 inputs, 1 outputs")
-    assert "input 0" in text and "steps:" in text and "outputs:" in text
+    assert re.search(r"^program\(%0\) -> \(%\d+ \w+\) \{$", text, re.M), text
+    assert "input 0" in text and "steps:" in text
 
 
 @pytest.mark.parametrize(
@@ -250,7 +250,7 @@ def test_constants_keep_their_memory_order():
     # the units reading them)
     outs = [a @ v[:5], b @ v, b * x, b[1:, ::2] * x[0, 0], c * x[0, 0], a, b]
     f = compare([v, x], outs, [rng.normal(size=6), rng.normal(size=(5, 6))])
-    dump = f.maker.linker.program.dump()
+    dump = f.maker.linker.program.dump(inner=False)
     layouts = dict(re.findall(r"(\[\d+, \d+\]) +constant +(.+?)$", dump, re.M))
     # the transpose keeps the matrix's memory order: both are the same bytes, which
     # the link table keeps once

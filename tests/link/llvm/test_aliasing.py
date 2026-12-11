@@ -89,6 +89,17 @@ def test_a_unit_output_made_by_views_of_an_input_is_a_view():
     np.testing.assert_allclose(r[1], np.exp(v))
 
 
+def test_an_llvm_layout_an_llvm_plan_hides_is_refused():
+    class Unit(OpFromGraph):
+        pass
+
+    # OpFromGraph's `llvm_plan` decides its layouts, so this would never be called.
+    llvm_layout.register(Unit, lambda op, node, input_layouts, ctx: [Layout.c(1)])
+    x = pt.vector("x")
+    with pytest.raises(TypeError, match="never called"):
+        node_outputs(Unit([x], [pt.exp(x)])(x).owner, ctx=layout_ctx())
+
+
 # ------------------------------------------------------------------ memory planning
 
 
