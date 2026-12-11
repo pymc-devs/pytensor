@@ -57,7 +57,7 @@ def solve(
     b : XTensorVariable
         The right-hand side xtensor.
     dims : Sequence[str]
-        The core dimensions over which to solve the linear equations.
+        The distinct core dimensions over which to solve the linear equations.
         If length is 2, we are solving a matrix-vector equation,
         and the two dimensions should be present in `a`, but only one in `b`.
         If length is 3, we are solving a matrix-matrix equation,
@@ -75,22 +75,35 @@ def solve(
         Unused by PyTensor. PyTensor will return nan if the operation fails.
     """
     a, b = as_xtensor(a), as_xtensor(b)
-    if isinstance(dims, str):
-        dims = (dims,)
-    rhs_only_dims: tuple[str, ...]
-    if len(dims) == 2:
-        # A vector right-hand side has one core dimension, shared with a.
-        rhs_only_dims = ()
-    elif len(dims) == 3:
-        # The extra core dimension indexes the right-hand-side columns in b and x.
-        [rhs_dim] = [dim for dim in dims if dim not in a.dims]
-        rhs_only_dims = (rhs_dim,)
-    else:
-        raise ValueError("Solve dims must have length 2 or 3")
+    dims = (dims,) if isinstance(dims, str) else tuple(dims)
+    if len(dims) not in (2, 3):
+        raise ValueError(f"Solve dims must have length 2 or 3, got {dims!r}")
+    if len(set(dims)) != len(dims):
+        raise ValueError(f"Solve dims must be distinct, got {dims!r}")
 
-    matrix_dims = [dim for dim in dims if dim not in rhs_only_dims]
-    [equation_dim] = [dim for dim in matrix_dims if dim in b.dims]
+    matrix_dims = tuple(dim for dim in dims if dim in a.dims)
+    if len(matrix_dims) != 2:
+        raise ValueError(
+            f"Solve requires exactly two of {dims!r} in a.dims={a.dims!r}, "
+            f"found {matrix_dims!r}"
+        )
+
+    equation_dims = tuple(dim for dim in matrix_dims if dim in b.dims)
+    if len(equation_dims) != 1:
+        raise ValueError(
+            f"Solve requires exactly one of a's core dims {matrix_dims!r} "
+            f"in b.dims={b.dims!r}, found {equation_dims!r}"
+        )
+    [equation_dim] = equation_dims
     [solution_dim] = [dim for dim in matrix_dims if dim != equation_dim]
+
+    rhs_only_dims = tuple(dim for dim in dims if dim not in a.dims)
+    if rhs_only_dims and rhs_only_dims[0] not in b.dims:
+        raise ValueError(
+            f"Solve requires the right-hand-side core dim {rhs_only_dims[0]!r} "
+            f"in b.dims={b.dims!r}"
+        )
+
     # Tensor Solve matches b to the first axis of a and x to the second.
     a_core_dims = (equation_dim, solution_dim)
     b_core_dims = (equation_dim, *rhs_only_dims)
