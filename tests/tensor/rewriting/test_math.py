@@ -1134,6 +1134,17 @@ def test_log1p():
     assert [node.op for node in f.maker.fgraph.toposort()] == [log1p]
 
 
+def test_log1p_exact_offset():
+    x = pt.dscalar("x")
+    close_to_one = np.nextafter(1.0, 2.0)
+    exact = log(1 + x)
+    inexact = log(close_to_one + x)
+
+    result = RewriteTester([x], [exact, inexact], include=("canonicalize", "stabilize"))
+    result.assert_graph(log1p(x), inexact, strict_dtype=True)
+    result.assert_eval(0.25)
+
+
 def test_local_elemwise_sub_zeros():
     scal = scalar()
     vect = vector()
@@ -4765,8 +4776,8 @@ class TestSigmoidRewrites:
             (np.array(1.0, "float64") - pt.sigmoid(x), cast(sigmoid(-x), "float64")),
             (np.array(1.0, "float32") - sigmoid(xd), sigmoid(-xd)),
             (np.array(1.0, "float64") - sigmoid(xd), sigmoid(-xd)),
-            (np.sum(1 / np.array([2, 3, 6], "float32")) - sigmoid(x), sigmoid(-x)),
-            (np.sum(1 / np.array([2, 3, 6], "float64")) - sigmoid(xd), sigmoid(-xd)),
+            (np.sum(1 / np.array([2, 4, 4], "float32")) - sigmoid(x), sigmoid(-x)),
+            (np.sum(1 / np.array([2, 4, 4], "float64")) - sigmoid(xd), sigmoid(-xd)),
             (np.float32(1 - 9e-6) - sigmoid(x), np.float32(1 - 9e-6) - sigmoid(x)),
             (np.float64(1 - 1e-9) - sigmoid(xd), np.float64(1 - 1e-9) - sigmoid(xd)),
         ]:
@@ -4920,14 +4931,14 @@ class TestSoftplusRewrites:
         # assert check_stack_trace(f, ops_to_check='all')
         f(np.random.random((54, 11)).astype(config.floatX))
 
-        # Test close to 1
+        # A near-one offset remains visible when sigmoid saturates.
         x_dtype = np.dtype(x.dtype).type
-        out = log(np.nextafter(x_dtype(1), x_dtype(2)) - sigmoid(x))
+        offset = np.nextafter(x_dtype(1), x_dtype(2))
+        out = log(offset - sigmoid(x))
         f = pytensor.function([x], out, mode=self.m)
-        topo = f.maker.fgraph.toposort()
-        assert len(topo) == 2
-        assert isinstance(topo[0].op.scalar_op, pytensor.scalar.Softplus)
-        assert isinstance(topo[1].op.scalar_op, pytensor.scalar.Neg)
+        np.testing.assert_allclose(
+            f(np.full((1, 1), 1000, dtype=x.dtype)), np.log(offset - x_dtype(1))
+        )
 
         # Same test with a flatten
         out = log(1 - pt.flatten(sigmoid(x)))

@@ -3053,35 +3053,37 @@ def local_abs_merge(fgraph, node):
 @register_specialize
 @node_rewriter([log])
 def local_log1p(fgraph, node):
-    # log(1+x) -> log1p(x)
-    # log(1-x) -> log1p(-x)
+    """Use log1p when the constant offset is exactly one.
+
+    log(1 + x) -> log1p(x)
+    log(1 - x) -> log1p(-x)
+    """
     (log_arg,) = node.inputs
-    if log_arg.owner and log_arg.owner.op == add:
+    log_arg_op = log_arg.owner_op
+    if log_arg_op == add:
         scalars, _scalar_inputs, nonconsts = scalarconsts_rest(
             log_arg.owner.inputs, only_process_constants=True
         )
         # scalar_inputs are potentially dimshuffled and second'd scalars
-        if scalars and isclose(np.sum(scalars), 1):
-            if nonconsts:
-                new_out = log1p(variadic_add(*nonconsts))
-                return [
-                    broadcast_like_elemwise(
-                        new_out, node, fgraph=fgraph, stack_trace=True
-                    )
-                ]
+        if nonconsts and scalars and np.sum(scalars) == 1:
+            new_out = log1p(variadic_add(*nonconsts))
+            return [
+                broadcast_like_elemwise(new_out, node, fgraph=fgraph, stack_trace=True)
+            ]
 
-    elif log_arg.owner and log_arg.owner.op == sub:
+    elif log_arg_op == sub:
         one, other = log_arg.owner.inputs
         try:
             one = get_underlying_scalar_constant_value(one, only_process_constants=True)
         except NotScalarConstantError:
-            return
+            return None
 
         if one != 1:
-            return
+            return None
 
         new_out = log1p(neg(other))
         return [broadcast_like_elemwise(new_out, node, fgraph=fgraph, stack_trace=True)]
+    return None
 
 
 def add_calculate(num, denum, aslist=False, out_type=None):
@@ -3597,17 +3599,9 @@ def isclose(x, ref, rtol=0, atol=0, num_ulps=10):
 
 
 def _is_1(expr):
-    """
-
-    Returns
-    -------
-    bool
-        True iff expr is a constant close to 1.
-
-    """
+    """Return whether expr is a scalar constant equal to 1."""
     try:
-        v = get_underlying_scalar_constant_value(expr)
-        return isclose(v, 1)
+        return bool(get_underlying_scalar_constant_value(expr) == 1)
     except NotScalarConstantError:
         return False
 
