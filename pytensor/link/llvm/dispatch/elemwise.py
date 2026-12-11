@@ -1,4 +1,4 @@
-"""Elemwise, bare scalar ops and CAReduce. An Elemwise and a CAReduce are loops of
+"""Elemwise and CAReduce. An Elemwise and a CAReduce are loops of
 the kind a FusedElemwise is (dispatch/fused.py: `emit_loop`), without indices: an
 Elemwise applies its scalar op at every element, a CAReduce reduces its input."""
 
@@ -11,7 +11,7 @@ from pytensor.link.llvm.dispatch.fused import (
     Reduce,
     emit_loop,
 )
-from pytensor.link.llvm.dispatch.scalar import emit_scalar, scalar_supported
+from pytensor.link.llvm.dispatch.scalar import scalar_supported
 from pytensor.link.llvm.layout import PACKED, Layout, common_order
 from pytensor.link.llvm.planning.signature import overwritten_layout
 from pytensor.link.llvm.registry import (
@@ -56,26 +56,10 @@ def _(op, node, cg, inputs, outputs):
 
 
 @llvm_supports.register(Elemwise)
-@llvm_supports.register(ps.ScalarOp)
 def _(op, node) -> bool:
-    scalar_op = op.scalar_op if isinstance(op, Elemwise) else op
     return supported_types(node) and scalar_supported(
-        scalar_op, [element_type(var.type) for var in node.outputs]
+        op.scalar_op, [element_type(var.type) for var in node.outputs]
     )
-
-
-@llvm_emit.register(ps.ScalarOp)
-def _(op, node, cg, inputs, outputs):
-    """A scalar op applied to ScalarType values."""
-    args = [
-        (v, element_type(var.type)) for v, var in zip(inputs, node.inputs, strict=True)
-    ]
-    res = emit_scalar(op, cg.b, args, [element_type(var.type) for var in node.outputs])
-    for out, v in zip(outputs, res, strict=True):
-        out.set(v)
-
-
-# ------------------------------------------------------------------ CAReduce
 
 
 def _accumulator(op, node):

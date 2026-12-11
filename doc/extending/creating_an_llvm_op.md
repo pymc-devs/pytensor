@@ -1173,8 +1173,8 @@ belongs to PyTensor gets its emitter in a module of `pytensor/link/llvm/dispatch
 1. Write the emitter in the module that fits (`basic.py`, `shape.py`, `extra.py`, ...),
    or in a new one. A new module must be added to the imports in
    `dispatch/__init__.py`, which is what registers its emitters.
-2. Scalar ops go into `dispatch/scalar.py`, with their cost in `SCALAR_COSTS` in
-   `analysis/work.py`; distributions into the `SAMPLERS` table of `dispatch/random.py`.
+2. Scalar ops go into `dispatch/scalar/` (`basic.py` or `math.py`), with their cost in
+   `SCALAR_COSTS` in `analysis/work.py`; distributions into the `SAMPLERS` table of `dispatch/random.py`.
 3. Register `llvm_work` in `analysis/work.py` if one unit per output element is far off, and
    `llvm_layout` next to the emitter if an output is a view, or new memory in another
    order than C (a view's layout rule goes into `layout.py`).

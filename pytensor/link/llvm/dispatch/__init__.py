@@ -2,8 +2,8 @@
 see registry.py). Importing this package registers them all; importing the registry
 imports it.
 
-* `scalar`: scalar ops (`gamma`: GammaLn and Psi);
-* `elemwise`: Elemwise, scalar-op nodes, CAReduce;
+* `scalar`: scalar ops, and scalar-op nodes (a package, see its docstring);
+* `elemwise`: Elemwise, CAReduce;
 * `fused`: FusedElemwise (indexed reads/writes and reductions in one loop);
 * `subtensor`: Subtensor and IncSubtensor;
 * `advanced`: gathers and scatters with integer index arrays;
