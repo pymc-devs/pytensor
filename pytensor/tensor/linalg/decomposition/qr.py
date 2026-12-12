@@ -2,7 +2,6 @@ from typing import Literal, cast
 
 import numpy as np
 
-from pytensor import ifelse
 from pytensor import tensor as pt
 from pytensor.gradient import DisconnectedType, disconnected_type
 from pytensor.graph import Apply, Op
@@ -234,7 +233,6 @@ class QR(Op):
         (A,) = (cast(ptb.TensorVariable, x) for x in inputs)
         m, n = A.shape
 
-        # Check if we have static shape info, if so we can get a better graph (avoiding the ifelse Op in the output)
         M_static, N_static = A.type.shape
         shapes_unknown = M_static is None or N_static is None
 
@@ -292,31 +290,22 @@ class QR(Op):
 
             (dQ, dR) = (cast(ptb.TensorVariable, x) for x in new_output_grads)
 
-        if shapes_unknown or M_static >= N_static:
-            # gradient expression when m >= n
+        if not shapes_unknown and M_static >= N_static:
             M = R @ _H(dR) - _H(dQ) @ Q
             K = dQ + Q @ _copyltu(M)
-            A_bar_m_ge_n = _H(solve_triangular(R, _H(K)))
+            return [_H(solve_triangular(R, _H(K)))]
 
-            if not shapes_unknown:
-                return [A_bar_m_ge_n]
-
-        # We have to trigger both branches if shapes_unknown is True, so this is purposefully not an elif branch
-        if shapes_unknown or M_static < N_static:
-            # gradient expression when m < n
-            Y = A[:, m:]
-            U = R[:, :m]
-            dU, dV = dR[:, :m], dR[:, m:]
-            dQ_Yt_dV = dQ + Y @ _H(dV)
-            M = U @ _H(dU) - _H(dQ_Yt_dV) @ Q
-            X_bar = _H(solve_triangular(U, _H(dQ_Yt_dV + Q @ _copyltu(M))))
-            Y_bar = Q @ dV
-            A_bar_m_lt_n = pt.concatenate([X_bar, Y_bar], axis=1)
-
-            if not shapes_unknown:
-                return [A_bar_m_lt_n]
-
-        return [ifelse(ptm.ge(m, n), A_bar_m_ge_n, A_bar_m_lt_n)]
+        # Split off the square leading block of R. For m >= n the trailing
+        # blocks have zero columns, so this also handles symbolic shapes
+        # without evaluating a triangular solve on a rectangular matrix.
+        Y = A[:, m:]
+        U = R[:, :m]
+        dU, dV = dR[:, :m], dR[:, m:]
+        dQ_Yt_dV = dQ + Y @ _H(dV)
+        M = U @ _H(dU) - _H(dQ_Yt_dV) @ Q
+        X_bar = _H(solve_triangular(U, _H(dQ_Yt_dV + Q @ _copyltu(M))))
+        Y_bar = Q @ dV
+        return [pt.concatenate([X_bar, Y_bar], axis=1)]
 
 
 def qr(

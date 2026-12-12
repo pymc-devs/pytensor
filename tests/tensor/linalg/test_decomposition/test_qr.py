@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy import linalg as scipy_linalg
 
-from pytensor import function
+from pytensor import function, grad
 from pytensor.configdefaults import config
 from pytensor.tensor.linalg import qr
 from pytensor.tensor.type import tensor
@@ -126,3 +126,18 @@ def test_qr_grad(shape, gradient_test_case, mode, is_complex):
         utt.verify_grad(
             partial(_test_fn, case=gradient_test_case, mode=mode), [a], rng=np.random
         )
+
+
+@pytest.mark.parametrize("mode", ["economic", "r", "full"])
+def test_qr_grad_dynamic_shape(mode):
+    a = tensor("a", shape=(None, None), dtype=config.floatX)
+    result = qr(a, mode=mode)
+    r = result if mode == "r" else result[1]
+    # Orthogonality gives ||R||_F² = ||A||_F² for every supported shape.
+    gradient = function([a], grad((r**2).sum() / 2, a))
+    rng = np.random.default_rng(4321)
+    for shape in [(3, 5), (3, 3), (5, 3)]:
+        if mode == "full" and shape[0] > shape[1]:
+            continue
+        x = rng.standard_normal(shape).astype(config.floatX)
+        np.testing.assert_allclose(gradient(x), x, rtol=1e-5, atol=1e-6)
