@@ -375,6 +375,27 @@ class EquilibriumDB(RewriteDatabase):
         )
 
 
+class PrioritizedDB(RewriteDatabase):
+    """Select node rewrites by tag and apply them in ascending priority order."""
+
+    def __init__(self):
+        super().__init__()
+        self.priorities = {}
+
+    def register(self, name, rewriter, *tags, priority, **kwargs):
+        super().register(name, rewriter, *tags, **kwargs)
+        self.priorities[name] = priority
+
+    def query(self, *tags, **kwtags):
+        tiers = defaultdict(list)
+        for rewrite in super().query(*tags, **kwtags):
+            tiers[self.priorities[rewrite.name]].append(rewrite)
+        return pytensor_rewriting.PrioritizedGraphRewriter(
+            [tiers[priority] for priority in sorted(tiers)],
+            failure_callback=pytensor_rewriting.NodeProcessingGraphRewriter.warn_inplace,
+        )
+
+
 class SequenceDB(RewriteDatabase):
     """A sequence of potential rewrites.
 

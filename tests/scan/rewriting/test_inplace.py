@@ -61,7 +61,6 @@ class TestScanInplaceOptimizer:
         assert fgraph_op.destroy_map == {0: [1]}
         assert not scan_out.owner.inputs[0].owner.op.destroy_map
 
-    @utt.assertFailure_fast
     def test_simple_rnn(self):
         """Simple RNN; compute inplace version 1."""
         rng = np.random.default_rng(utt.fetch_seed())
@@ -127,7 +126,6 @@ class TestScanInplaceOptimizer:
         utt.assert_allclose(pytensor_x0, numpy_x0)
         utt.assert_allclose(pytensor_x1, numpy_x1)
 
-    @utt.assertFailure_fast
     def test_simple_rnn_2(self):
         """Simple RNN; compute inplace version 2."""
         rng = np.random.default_rng(utt.fetch_seed())

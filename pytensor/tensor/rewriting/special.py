@@ -103,7 +103,6 @@ local_log_softmax_from_logsumexp = PatternNodeRewriter(
 register_stabilize(local_log_softmax_from_logsumexp)
 
 
-@register_stabilize("symbolic_op_recognition", "fast_compile")
 @node_rewriter([true_div])
 def local_softmax_stabilize(fgraph, node):
     """Detect exp(x) / sum(exp(x), keepdims=True) and replace with Softmax(x)."""
@@ -136,7 +135,6 @@ def local_softmax_stabilize(fgraph, node):
     return [ret]
 
 
-@register_stabilize("symbolic_op_recognition", "fast_compile")
 @node_rewriter([log])
 def local_log_add_exp(fgraph, node):
     """``log(exp(x) + exp(y) + exp(z)) -> logaddexp(x, y, z)``.
@@ -152,7 +150,6 @@ def local_log_add_exp(fgraph, node):
             return [logaddexp(*pre_exp)]
 
 
-@register_stabilize("symbolic_op_recognition", "fast_compile")
 @node_rewriter([log])
 def local_log_sum_exp(fgraph, node):
     """``log(sum_i(exp(x_i))) -> logsumexp(x)``."""
