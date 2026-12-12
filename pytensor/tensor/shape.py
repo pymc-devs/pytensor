@@ -143,7 +143,31 @@ _shape = Shape()
 
 
 def shape(x: np.ndarray | Number | Variable) -> TensorVariable:
-    """Return the shape of `x`."""
+    """Return the shape of a tensor as a symbolic vector.
+
+    For sizes known when building the graph, use ``x.type.shape`` on a
+    symbolic tensor instead.
+
+    Parameters
+    ----------
+    x : tensor_like
+        Input tensor.
+
+    Returns
+    -------
+    TensorVariable
+        An ``int64`` vector with one size per axis.
+
+    Examples
+    --------
+    .. testcode::
+
+        import pytensor.tensor as pt
+
+        x = pt.matrix("x")
+        sizes = pt.shape(x)
+        assert sizes.eval({x: [[1, 2, 3], [4, 5, 6]]}).tolist() == [2, 3]
+    """
     if not isinstance(x, Variable):
         # The following is a type error in Python 3.9 but not 3.12.
         # Thus we need to ignore unused-ignore on 3.12.
@@ -529,12 +553,38 @@ def specify_shape(
     x: np.ndarray | Number | Variable,
     shape: ShapeValueType | list[ShapeValueType] | tuple[ShapeValueType, ...],
 ):
-    """Specify a fixed shape for a `Variable`.
+    """Constrain the sizes of a tensor's dimensions.
 
-    If a dimension's shape value is ``None``, the size of that dimension is not
-    considered fixed/static at runtime.
+    Constant sizes can refine the result's static shape. Optimizations may
+    assume these sizes are correct instead of checking them at runtime.
 
-    A single ``Ellipsis`` can be used to imply multiple ``None`` specified dimensions
+    Parameters
+    ----------
+    x : tensor_like
+        Input tensor.
+    shape : int, sequence, TensorVariable, None or Ellipsis
+        Expected sizes, given as integers or symbolic integer scalars.
+        Use ``None`` to add no size constraint for that axis. A single
+        ``...`` fills the omitted axes with ``None``. A symbolic shape
+        vector must have a known length.
+
+    Returns
+    -------
+    TensorVariable
+        A tensor with the same values as ``x`` and the specified shape
+        constraints.
+
+    Examples
+    --------
+    .. testcode::
+
+        import pytensor.tensor as pt
+
+        x = pt.matrix("x", dtype="int64")
+        y = pt.specify_shape(x, (..., 3))
+        assert y.type.shape == (None, 3)
+        values = [[1, 2, 3], [4, 5, 6]]
+        assert y.eval({x: values}).tolist() == values
     """
     x = as_tensor_variable(x)  # type: ignore[arg-type]
 
@@ -847,6 +897,33 @@ def reshape(
     *,
     ndim: int | None = None,
 ) -> TensorVariable:
+    """Change a tensor's shape without changing its elements.
+
+    Parameters
+    ----------
+    x : tensor_like
+        Input tensor.
+    newshape : array_like
+        A 1-D shape of signed integers or symbolic signed integer scalars.
+        Use one ``-1`` to infer a size from the number of elements in ``x``.
+    ndim : int, optional
+        Number of output dimensions. Supply it if the length of ``newshape``
+        cannot be inferred. With ``ndim=1``, ``newshape`` can also be a scalar.
+
+    Returns
+    -------
+    TensorVariable
+        The reshaped tensor, with the same dtype as ``x``.
+
+    Examples
+    --------
+    .. testcode::
+
+        import pytensor.tensor as pt
+
+        y = pt.reshape([1, 2, 3, 4], (-1, 2))
+        assert y.eval().tolist() == [[1, 2], [3, 4]]
+    """
     if ndim is None:
         newshape = ptb.as_tensor_variable(newshape)  # type: ignore
         if newshape.type.ndim != 1:
@@ -870,14 +947,28 @@ def reshape(
 
 
 def shape_padleft(t, n_ones=1):
-    """Reshape `t` by left-padding the shape with `n_ones` 1s.
+    """Insert length-one dimensions before the existing dimensions.
 
-    See Also
+    Parameters
+    ----------
+    t : tensor_like
+        Input tensor.
+    n_ones : int, default 1
+        Number of dimensions to insert.
+
+    Returns
+    -------
+    TensorVariable
+        The tensor with leading broadcastable dimensions.
+
+    Examples
     --------
-    shape_padaxis
-    shape_padright
-    Dimshuffle
+    .. testcode::
 
+        import pytensor.tensor as pt
+
+        x = pt.vector("x", shape=(3,))
+        assert pt.shape_padleft(x).type.shape == (1, 3)
     """
     _t = ptb.as_tensor_variable(t)
     if n_ones == 0:
@@ -887,14 +978,28 @@ def shape_padleft(t, n_ones=1):
 
 
 def shape_padright(t, n_ones=1):
-    """Reshape `t` by right-padding the shape with `n_ones` 1s.
+    """Insert length-one dimensions after the existing dimensions.
 
-    See Also
+    Parameters
+    ----------
+    t : tensor_like
+        Input tensor.
+    n_ones : int, default 1
+        Number of dimensions to insert.
+
+    Returns
+    -------
+    TensorVariable
+        The tensor with trailing broadcastable dimensions.
+
+    Examples
     --------
-    shape_padaxis
-    shape_padleft
-    Dimshuffle
+    .. testcode::
 
+        import pytensor.tensor as pt
+
+        x = pt.vector("x", shape=(3,))
+        assert pt.shape_padright(x, n_ones=2).type.shape == (3, 1, 1)
     """
     _t = ptb.as_tensor_variable(t)
     if n_ones == 0:
@@ -904,26 +1009,29 @@ def shape_padright(t, n_ones=1):
 
 
 def shape_padaxis(t, axis):
-    """Reshape `t` by inserting 1 at the dimension `axis`.
+    """Insert a length-one dimension at the given axis.
+
+    Parameters
+    ----------
+    t : tensor_like
+        Input tensor.
+    axis : int
+        Zero-based position of the new axis in the result. Negative axes
+        count from the end, so ``-1`` appends the axis.
+
+    Returns
+    -------
+    TensorVariable
+        The tensor with one additional broadcastable dimension.
 
     Examples
     --------
-    >>> tensor = pytensor.tensor.type.tensor3()
-    >>> pytensor.tensor.shape_padaxis(tensor, axis=0)
-    ExpandDims{axis=0}.0
-    >>> pytensor.tensor.shape_padaxis(tensor, axis=1)
-    ExpandDims{axis=1}.0
-    >>> pytensor.tensor.shape_padaxis(tensor, axis=3)
-    ExpandDims{axis=3}.0
-    >>> pytensor.tensor.shape_padaxis(tensor, axis=-1)
-    ExpandDims{axis=3}.0
+    .. testcode::
 
-    See Also
-    --------
-    shape_padleft
-    shape_padright
-    Dimshuffle
+        import pytensor.tensor as pt
 
+        x = pt.matrix("x", shape=(2, 3))
+        assert pt.shape_padaxis(x, axis=1).type.shape == (2, 1, 3)
     """
     _t = ptb.as_tensor_variable(t)
 
@@ -976,26 +1084,32 @@ register_shape_i_c_code(
 
 
 def specify_broadcastable(x, *axes):
-    """Specify the input as being broadcastable in the specified axes.
+    """Make the given axes broadcastable.
 
-    For example, specify_broadcastable(x, 0) will make the first dimension of
-    x broadcastable. When performing the function, if the length of
-    x along that dimension is not 1, a ValueError will be raised.
+    The tensor is not resized; each selected axis must have length 1.
 
     Parameters
     ----------
     x : tensor_like
-        Input pytensor tensor.
-    axes : an int or an iterable object such as list or tuple of int values
-        The dimension along which the tensor x should be broadcastable.
-        If the length of x along these dimensions is not 1, a ValueError will
-        be raised.
+        Input tensor.
+    *axes : int
+        Axes to mark as broadcastable, passed as separate positional
+        arguments. Negative axes count from the end.
 
     Returns
     -------
-    tensor
-        A pytensor tensor, which is broadcastable along the specified dimensions.
+    TensorVariable
+        A tensor with unchanged values and length-one constraints on the
+        specified axes.
 
+    Examples
+    --------
+    .. testcode::
+
+        import pytensor.tensor as pt
+
+        x = pt.matrix("x")
+        assert pt.specify_broadcastable(x, -1).type.shape == (None, 1)
     """
     x = as_tensor_variable(x)
 

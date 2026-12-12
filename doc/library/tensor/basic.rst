@@ -618,80 +618,19 @@ Shaping and Shuffling
 To re-order the dimensions of a variable, to insert or remove broadcastable
 dimensions, see :meth:`_tensor_py_operators.dimshuffle`.
 
-.. function:: shape(x)
+.. autofunction:: shape
 
-    Returns an `lvector` representing the shape of `x`.
+.. autofunction:: reshape
 
-.. function:: reshape(x, newshape, ndim=None)
-   :noindex:
+.. autofunction:: shape_padleft
 
-    :type x: any `TensorVariable` (or compatible)
-    :param x: variable to be reshaped
+.. autofunction:: shape_padright
 
-    :type newshape: `lvector` (or compatible)
-    :param newshape: the new shape for `x`
+.. autofunction:: shape_padaxis
 
-    :param ndim: optional - the length that `newshape`'s value will have.
-        If this is ``None``, then `reshape` will infer it from `newshape`.
+.. autofunction:: specify_shape
 
-    :rtype: variable with `x`'s dtype, but `ndim` dimensions
-
-    .. note::
-
-        This function can infer the length of a symbolic `newshape` value in
-        some cases, but if it cannot and you do not provide the `ndim`, then
-        this function will raise an Exception.
-
-
-.. function:: shape_padleft(x, n_ones=1)
-
-    Reshape `x` by left padding the shape with `n_ones` 1s.
-    All new dimensions will be broadcastable.
-
-    :param x: variable to be reshaped
-    :type x: any `TensorVariable` (or compatible)
-
-    :type n_ones: int
-    :type n_ones: number of dimension to be added to `x`
-
-
-
-.. function:: shape_padright(x, n_ones=1)
-
-    Reshape `x` by right padding the shape with `n_ones` ones.
-    All new dimensions will be broadcastable.
-
-    :param x: variable to be reshaped
-    :type x: any TensorVariable (or compatible)
-
-    :type n_ones: int
-    :type n_ones: number of dimension to be added to `x`
-
-
-.. function:: shape_padaxis(t, axis)
-
-    Reshape `t` by inserting ``1`` at the dimension `axis`.
-    All new dimensions will be broadcastable.
-
-    :type x: any `TensorVariable` (or compatible)
-    :param x: variable to be reshaped
-
-    :type axis: int
-    :param  axis: axis where to add the new dimension to `x`
-
-    Example:
-
-    >>> tensor = pytensor.tensor.type.tensor3()
-    >>> pytensor.tensor.shape_padaxis(tensor, axis=0)
-    InplaceDimShuffle{x,0,1,2}.0
-    >>> pytensor.tensor.shape_padaxis(tensor, axis=1)
-    InplaceDimShuffle{0,x,1,2}.0
-    >>> pytensor.tensor.shape_padaxis(tensor, axis=3)
-    InplaceDimShuffle{0,1,2,x}.0
-    >>> pytensor.tensor.shape_padaxis(tensor, axis=-1)
-    InplaceDimShuffle{0,1,2,x}.0
-
-.. autofunction:: specify_shape(x, shape)
+.. autofunction:: specify_broadcastable
 
 .. function:: flatten(x, ndim=1)
 
