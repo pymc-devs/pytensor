@@ -1713,7 +1713,7 @@ class Grad2F1Loop(ScalarLoop):
     """Subclass of ScalarLoop for easier targetting in rewrites"""
 
 
-def _grad_2f1_loop(a, b, c, z, *, skip_loop, wrt, dtype):
+def _grad_2f1_loop(a, b, c, z, a_has_c, b_has_c, *, skip_loop, wrt, dtype):
     """
     Notes
     -----
@@ -1732,6 +1732,10 @@ def _grad_2f1_loop(a, b, c, z, *, skip_loop, wrt, dtype):
 
     The algorithm is implemented in the log scale, which adds the complexity of working with absolute terms and
     tracking their signs.
+
+    When `a_has_c` (or `b_has_c`) is true, `a` (or `b`) stands for `c` minus the actual parameter (see
+    `hyp2f1_grad`), so the derivative with respect to `c` also includes the one with respect to `a` (or `b`), e.g.
+    d/dc[A(k)/B(k)] = A(k)/B(k) * (1 / (b + k) - 1 / (c + k))
     """
 
     min_steps = np.array(
@@ -1767,6 +1771,8 @@ def _grad_2f1_loop(a, b, c, z, *, skip_loop, wrt, dtype):
             c,
             log_z,
             sign_z,
+            a_has_c,
+            b_has_c,
         ) = args
 
         (
@@ -1801,6 +1807,8 @@ def _grad_2f1_loop(a, b, c, z, *, skip_loop, wrt, dtype):
         if 2 in wrt:
             term_c = log_g_sign_c * log_t_sign * exp(log_g_c - log_t)
             term_c -= reciprocal(c + k)
+            term_c += switch(a_has_c, reciprocal(a + k), 0)
+            term_c += switch(b_has_c, reciprocal(b + k), 0)
             if term_c.type.dtype != dtype:
                 term_c = term_c.astype(dtype)
 
@@ -1854,7 +1862,7 @@ def _grad_2f1_loop(a, b, c, z, *, skip_loop, wrt, dtype):
         )
 
     init = [*grads, *log_gs, *log_gs_signs, log_t, log_t_sign, sign_zk, k]
-    constant = [a, b, c, log_z, sign_z]
+    constant = [a, b, c, log_z, sign_z, a_has_c, b_has_c]
     *loop_outs, converges = _make_scalar_loop(
         max_steps, init, constant, inner_loop, name="hyp2f1_grad", loop_op=Grad2F1Loop
     )
@@ -1864,13 +1872,13 @@ def _grad_2f1_loop(a, b, c, z, *, skip_loop, wrt, dtype):
 def hyp2f1_grad(a, b, c, z, wrt: tuple[int, ...]):
     dtype = upcast(a.type.dtype, b.type.dtype, c.type.dtype, z.type.dtype, "float32")
 
-    def check_2f1_converges(a, b, c, z):
-        def is_nonpositive_integer(x):
-            if x.type.dtype not in integer_types:
-                return eq(floor(x), x) & (x <= 0)
-            else:
-                return x <= 0
+    def is_nonpositive_integer(x):
+        if x.type.dtype not in integer_types:
+            return eq(floor(x), x) & (x <= 0)
+        else:
+            return x <= 0
 
+    def check_2f1_converges(a, b, c, z):
         a_is_polynomial = is_nonpositive_integer(a) & (scalar_abs(a) >= 0)
         num_terms = switch(
             a_is_polynomial,
@@ -1892,12 +1900,56 @@ def hyp2f1_grad(a, b, c, z, wrt: tuple[int, ...]):
             is_polynomial | (scalar_abs(z) < 1) | (eq(scalar_abs(z), 1) & (c > (a + b)))
         )
 
+    # For z < 0 the series alternates and loses accuracy (or diverges for z < -1), so we use the Pfaff transformation
+    # 2F1(a, b; c; z) = (1 - z)**(-a) * 2F1(a, c - b; c; z / (z - 1))
+    #                 = (1 - z)**(-b) * 2F1(c - a, b; c; z / (z - 1))
+    # on the smaller of a and b, as a very negative c - a or c - b also makes the series alternate.
+    # A non-positive integer c, c - a or c - b would cut the series short.
+    try_pfaff = (z < 0) & ~is_nonpositive_integer(c)
+    can_shift_a = ~is_nonpositive_integer(c - a)
+    can_shift_b = ~is_nonpositive_integer(c - b)
+    shift_b = try_pfaff & can_shift_b & ((b <= a) | ~can_shift_a)
+    shift_a = try_pfaff & can_shift_a & ~shift_b
+    use_pfaff = shift_a | shift_b
+    # Keep the branches that the switches don't take finite
+    pfaff_z = switch(use_pfaff, z, 0)
+    log1m_z = log1p(-pfaff_z)
+    series_a = switch(shift_a, c - a, a)
+    series_b = switch(shift_b, c - b, b)
+    series_z = switch(use_pfaff, pfaff_z / (pfaff_z - 1), z)
+
     # We have to pass the converges flag to interrupt the loop, as the switch is not lazy
     z_is_zero = eq(z, 0)
-    converges = check_2f1_converges(a, b, c, z)
+    converges = check_2f1_converges(series_a, series_b, c, series_z)
     *grads, _grad_converges = _grad_2f1_loop(
-        a, b, c, z, skip_loop=z_is_zero | (~converges), wrt=wrt, dtype=dtype
+        series_a,
+        series_b,
+        c,
+        series_z,
+        shift_a,
+        shift_b,
+        skip_loop=z_is_zero | (~converges),
+        wrt=wrt,
+        dtype=dtype,
     )
+
+    # Undo the transformation. Without it, scale is 1 and log1m_z is 0.
+    scale = exp(-switch(shift_a, b, a) * log1m_z)
+    for i, wrt_i in enumerate(wrt):
+        if wrt_i == 0:
+            grads[i] = switch(
+                shift_a,
+                -scale * grads[i],
+                scale * grads[i] - log1m_z * switch(shift_b, hyp2f1(a, b, c, z), 0),
+            )
+        elif wrt_i == 1:
+            grads[i] = switch(
+                shift_b,
+                -scale * grads[i],
+                scale * grads[i] - log1m_z * switch(shift_a, hyp2f1(a, b, c, z), 0),
+            )
+        else:
+            grads[i] = scale * grads[i]
 
     return [
         switch(

@@ -913,9 +913,58 @@ class TestHyp2F1Grad:
             # Cases where series does not converge
             (1.0, 12.0, 10.0, 1.0, np.nan, np.nan, np.nan, np.inf),
             (1.0, 12.0, 20.0, 1.2, np.nan, np.nan, np.nan, np.inf),
-            # Case where series converges under Euler transform (not implemented!)
-            # (1.0, 1.0, 2.0, -5.0, -0.321040199556840, -0.321040199556840, 0.129536268190289, 0.0383370454357889),
-            (1.0, 1.0, 2.0, -5.0, np.nan, np.nan, np.nan, 0.0383370454357889),
+            # Cases where series converges under Euler transform
+            (
+                1.0,
+                1.0,
+                2.0,
+                -5.0,
+                -0.321040199556840,
+                -0.321040199556840,
+                0.129536268190289,
+                0.0383370454357889,
+            ),
+            (
+                2.5,
+                1.5,
+                3.0,
+                -3.0,
+                -0.09445283106513173,
+                -0.19129079109045247,
+                0.07447963259329388,
+                0.055567075372773,
+            ),
+            # Cases where the series alternates, computed with mpmath
+            (
+                10.0,
+                7.0,
+                1.2,
+                -0.9,
+                0.0005517407081348029,
+                0.0008373367514403116,
+                -0.001194114546173348,
+                -0.004539650617000856,
+            ),
+            (
+                4.0,
+                12.5,
+                2.0,
+                -0.8,
+                0.00022498448856618985,
+                -0.00011356836786644905,
+                -0.0014181478978248572,
+                0.0019886056820977794,
+            ),
+            (
+                9.5,
+                6.0,
+                2.0,
+                -0.7,
+                -0.0006520547083965811,
+                -0.0009710766542003477,
+                0.00012761883994805452,
+                0.008014132344942762,
+            ),
         ):
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
@@ -964,7 +1013,7 @@ class TestHyp2F1Grad:
                 if isinstance(node.op, Elemwise)
                 and isinstance(node.op.scalar_op, ScalarLoop)
             )
-            assert scalar_loop_nins == [10 + 3 * 1, 10 + 3 * 2]  # wrt=[2], wrt=[0, 1]
+            assert scalar_loop_nins == [12 + 3 * 1, 12 + 3 * 2]  # wrt=[2], wrt=[0, 1]
         else:
             [scalar_loop_op] = [
                 node.op.scalar_op
@@ -972,7 +1021,7 @@ class TestHyp2F1Grad:
                 if isinstance(node.op, Elemwise)
                 and isinstance(node.op.scalar_op, ScalarLoop)
             ]
-            assert scalar_loop_op.nin == 10 + 3 * len(wrt)
+            assert scalar_loop_op.nin == 12 + 3 * len(wrt)
 
         rtol = 1e-9 if config.floatX == "float64" else 2e-3
         np.testing.assert_allclose(

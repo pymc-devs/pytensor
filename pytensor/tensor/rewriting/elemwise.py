@@ -1125,13 +1125,23 @@ fuse_seqopt.register(
 
 
 def _rebuild_partial_2f1grad_loop(node, wrt):
-    a, b, c, log_z, sign_z = node.inputs[-5:]
+    a, b, c, log_z, sign_z, a_has_c, b_has_c = node.inputs[-7:]
     z = exp(log_z) * sign_z
 
     # Reconstruct scalar loop with relevant outputs
-    a_, b_, c_, z_ = (x.type.to_scalar_type()() for x in (a, b, c, z))
+    a_, b_, c_, z_, a_has_c_, b_has_c_ = (
+        x.type.to_scalar_type()() for x in (a, b, c, z, a_has_c, b_has_c)
+    )
     new_loop_op = _grad_2f1_loop(
-        a_, b_, c_, z_, skip_loop=False, wrt=wrt, dtype=a_.type.dtype
+        a_,
+        b_,
+        c_,
+        z_,
+        a_has_c_,
+        b_has_c_,
+        skip_loop=False,
+        wrt=wrt,
+        dtype=a_.type.dtype,
     )[0].owner.op
 
     # Reconstruct elemwise loop
