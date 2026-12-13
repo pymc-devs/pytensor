@@ -879,3 +879,27 @@ def test_fused_max_of_nothing_fails_like_numpy():
                 f(np.zeros((0, 3)))
         else:
             assert f(np.zeros((0, 3))).shape == (0,)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_sigmoid_softplus_fused_logp_and_grad(dtype):
+    x = pt.vector("x", dtype=dtype)
+    y = pt.vector("y", dtype="bool")
+    logp = pt.switch(y, -pt.softplus(-x), -pt.softplus(x)).sum()
+    grad = pt.grad(logp, x)
+
+    xv = np.array(
+        [-1e3, -40.0, -1.5, 0.0, 1.5, 40.0, 1e3, -0.5, 2.5, -3.0],
+        dtype=dtype,
+    )
+    yv = np.array([True, False] * 5, dtype="bool")
+    tol = dict(rtol=1e-5, atol=0) if dtype == "float32" else dict(rtol=1e-13, atol=0)
+    f = compare([x, y], [logp, grad], [xv, yv], **tol)
+    assert any(s.startswith("FusedElemwise") for s in steps(f))
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "int32"])
+def test_sigmoid_int_inputs(dtype):
+    x = pt.vector("x", dtype=dtype)
+    vals = np.array([0, 1, 20, 255] if dtype == "uint8" else [-50, 0, 50], dtype=dtype)
+    compare([x], pt.sigmoid(x), [vals])
