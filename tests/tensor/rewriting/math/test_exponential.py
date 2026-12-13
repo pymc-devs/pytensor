@@ -681,6 +681,32 @@ class TestExpLog:
         expected = np.array([1e20, 1.0, 1.0, np.nan])
         result.assert_allclose([data, weights], [expected, weights * expected])
 
+    def test_log_expm1_inverses(self):
+        x = pt.dvector("x")
+        outputs = [
+            log(expm1(softplus(x))),
+            log(expm1(log1p(x))),
+            log(expm1(-log(sigmoid(-x)))),
+        ]
+
+        result = RewriteTester([x], outputs, include="stabilize")
+        result.assert_graph(x, log(x), x)
+
+        values = [-1000.0, 0.0, 1e-20, 1000.0, np.inf, np.nan]
+        log_values = [np.nan, -np.inf, np.log(1e-20), np.log(1000.0), np.inf, np.nan]
+        result.assert_allclose([values], [values, log_values, values])
+
+    def test_log_expm1_specialization(self):
+        x = pt.dvector("x")
+        out = log(expm1(x))
+
+        result = RewriteTester([x], [out], include=("specialize",))
+        result.assert_graph(x + log1mexp(-x))
+
+        values = [-1.0, 0.0, 1e-20, 1000.0, np.inf, np.nan]
+        expected = [np.nan, -np.inf, np.log(1e-20), 1000.0, np.inf, np.nan]
+        result.assert_allclose([values], [expected])
+
     @pytest.mark.parametrize("exp_op", [exp, expm1])
     def test_exp_log(self, exp_log_mode, exp_op):
         # exp(log(x)) -> switch(x >= 0, x, nan)

@@ -403,6 +403,24 @@ logdiffexp_to_log1mexpdiff = PatternNodeRewriter(
 register_stabilize(logdiffexp_to_log1mexpdiff)
 
 
+@register_specialize
+@node_rewriter([log])
+def local_log_expm1(fgraph, node):
+    """Avoid overflow in log(expm1(x)) -> x + log1mexp(-x).
+
+    Wait until specialization so stabilization can cancel expm1 with
+    log1p or softplus, even when other rewrites expose them.
+    """
+    [value] = node.inputs
+    match value.owner_op_and_inputs:
+        case Elemwise(ps.Expm1()), x if value.type.kind == "f":
+            x = cast(x, value.dtype)
+            result = x + log1mexp(-x)
+            result.tag.values_eq_approx = values_eq_approx_remove_inf
+            copy_stack_trace(node.out, result)
+            return [result]
+
+
 @register_canonicalize
 @register_stabilize
 @register_specialize
