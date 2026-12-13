@@ -509,6 +509,8 @@ for op, inv_op in (
         name=f"useless_{op}_of_{inv_op}",
     )
     register_canonicalize(rewrite)
+    if op == neg:
+        register_stabilize(rewrite)
     register_specialize(rewrite)
 
 # arccosh(cosh(x)) -> abs(x)
