@@ -98,9 +98,9 @@ def _(b, args, out):
 
 @register(psm.Sigmoid, supports=floats_only)
 def _(b, args, out):
-    one = constant(b, out, 1.0)
-    e = b.libm(ir.Libm.Exp, [b.fneg(conv(b, args, 0, out))])
-    return b.fdiv(one, b.fadd(one, e))
+    (x,) = nums(b, args, out)
+    e = Num(b, b.libm(ir.Libm.Exp, [(-abs(x)).value]), out)
+    return (x >= 0.0).select(1.0, e) / (1.0 + e)
 
 
 @register(psm.Softplus, supports=floats_only)

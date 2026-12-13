@@ -1,3 +1,5 @@
+import re
+
 import numpy as np
 import pytest
 
@@ -161,6 +163,57 @@ def test_gammaln_psi(dtype):
     tol = dict(rtol=1e-6, atol=1e-6) if dtype == "float32" else {}
     check(pt.gammaln(x), [x], [values], **tol)
     check(pt.psi(x), [x], [values], **tol)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_sigmoid_and_softplus_extreme_values(dtype):
+    x = pt.vector("x", dtype=dtype)
+    values = np.array(
+        [
+            -1e3,
+            -700,
+            -40,
+            -17.5,
+            -0.0,
+            0.0,
+            17.5,
+            40,
+            700,
+            1e3,
+            np.inf,
+            -np.inf,
+            np.nan,
+        ],
+        dtype=dtype,
+    )
+    tol = dict(rtol=1e-6, atol=0) if dtype == "float32" else dict(rtol=1e-14, atol=0)
+    check(pt.sigmoid(x), [x], [values], **tol)
+    check(pt.softplus(x), [x], [values], **tol)
+
+
+def test_sigmoid_and_softplus_share_exp_in_ir():
+    import pytensor.scalar.math as psm
+    from pytensor.link.llvm.dispatch.scalar import emit_scalar
+
+    sx, sy = ps.float64("x"), ps.bool("y")
+    logp = ps.switch(sy, -psm.softplus(-sx), -psm.softplus(sx))
+    grad = ps.switch(sy, psm.sigmoid(-sx), -psm.sigmoid(sx))
+    comp = ps.Composite([sx, sy], [logp, grad])
+
+    m = ir.Module("share")
+    f = m.function("f", [ir.f64, ir.i1], ir.f64, exported=True)
+    b = f.builder()
+    out0, out1 = emit_scalar(
+        comp,
+        b,
+        [(f.params[0], ps.float64), (f.params[1], ps.bool)],
+        [ps.float64, ps.float64],
+    )
+    b.ret(b.fadd(out0, out1))
+
+    opt = m.compile().optimized_ir()
+    assert len(re.findall(r"\bcall\b[^\n]*@exp\(", opt)) == 1
+    assert len(re.findall(r"\bcall\b[^\n]*@log1p\(", opt)) == 1
 
 
 @pytest.mark.parametrize(
