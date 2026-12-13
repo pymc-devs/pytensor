@@ -2876,6 +2876,13 @@ def median(x: TensorLike, axis=None) -> TensorVariable:
     k_values = x_sorted[..., k]
     km1_values = x_sorted[..., k - 1]
 
+    # Promote only the middle values before adding: integer sums can overflow
+    # and boolean addition cannot represent two true values.
+    if x.dtype in discrete_dtypes:
+        dtype = ps.upcast(x.dtype, config.floatX)
+        k_values = k_values.astype(dtype)
+        km1_values = km1_values.astype(dtype)
+
     even_median = (k_values + km1_values) / 2.0
     odd_median = k_values.astype(even_median.type.dtype)
     even_k = eq(mod(raveled_size, 2), 0)

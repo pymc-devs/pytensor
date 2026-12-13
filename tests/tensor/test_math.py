@@ -3975,6 +3975,15 @@ def test_median(ndim, axis):
     assert np.allclose(result_even, expected_even)
 
 
+@pytest.mark.parametrize("dtype", ["bool", "int8", "uint8", "int64", "uint64"])
+def test_median_discrete(dtype):
+    x = matrix("x", dtype=dtype)
+    f = function([x], median(x, axis=1))
+    high = True if dtype == "bool" else np.iinfo(dtype).max
+    data = np.array([[high, high], [0, 1]], dtype=dtype)
+    np.testing.assert_array_equal(f(data), np.median(data, axis=1))
+
+
 @pytest.mark.parametrize("axis", [None, 0, 1])
 def test_median_propagates_nan(axis):
     x = matrix("x", dtype="float64")
