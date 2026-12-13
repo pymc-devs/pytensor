@@ -192,3 +192,14 @@ def test_batched_1d_agrees_with_2d_row_filter(mode, method):
         backward_2d,
         rtol=1e-5 if config.floatX == "float32" else 1e-12,
     )
+
+
+@pytest.mark.parametrize(
+    "mode, expected_len",
+    [("full", 178), ("valid", 156), ("same", 167)],
+)
+def test_batched_convolve1d_preserves_static_shapes(mode, expected_len):
+    x = matrix("x", shape=(8, 167))
+    w = matrix("w", shape=(8, 12))
+    out = convolve1d(x, w, mode=mode)
+    assert out.type.shape == (8, expected_len)
