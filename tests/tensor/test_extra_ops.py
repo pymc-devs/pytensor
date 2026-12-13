@@ -1104,6 +1104,27 @@ class TestRavelMultiIndex(utt.InferShapeTester):
         )
         np.testing.assert_equal(ref, f_array_shape)
 
+    def test_broadcast_multi_index(self):
+        scalar = lscalar("scalar")
+        vector = pt.lvector("vector")
+        column = pt.lmatrix("column", shape=(None, 1))
+        vector_out = ravel_multi_index((scalar, vector), (2, 3))
+        matrix_out = ravel_multi_index((vector, column), (3, 3))
+        fn = function([scalar, vector, column], [vector_out, matrix_out])
+
+        scalar_value = np.int64(1)
+        vector_value = np.array([0, 1], dtype="int64")
+        column_value = np.array([[0], [2]], dtype="int64")
+        expected = (
+            np.ravel_multi_index((scalar_value, vector_value), (2, 3)),
+            np.ravel_multi_index((vector_value, column_value), (3, 3)),
+        )
+
+        assert (vector_out.ndim, matrix_out.ndim) == tuple(x.ndim for x in expected)
+        results = fn(scalar_value, vector_value, column_value)
+        for actual, reference in zip(results, expected, strict=True):
+            np.testing.assert_equal(actual, reference)
+
     def test_errors(self):
         # must provide integers
         with pytest.raises(TypeError):

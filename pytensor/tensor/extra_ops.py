@@ -1444,6 +1444,7 @@ def ravel_multi_index(multi_index, dims, mode="raise", order="C"):
     """
     if not isinstance(multi_index, tuple | list):
         raise TypeError("multi_index must be a tuple or a list.")
+    multi_index = broadcast_arrays(*multi_index)
     args = (*multi_index, dims)
     return RavelMultiIndex(mode=mode, order=order)(*args)
 
