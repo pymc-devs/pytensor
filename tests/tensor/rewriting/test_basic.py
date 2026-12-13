@@ -1577,6 +1577,26 @@ def test_local_scalar_tensor_scalar(dtype):
     )
 
 
+def test_split_of_alloc_gradient():
+    a = pt.dscalar("a")
+    u = pt.constant([1.0, 4.0], dtype="float64") * a
+    k = pt.max(pt.stack([pt.sqrt(-u), u]), axis=0)
+    y = pt.switch(k < 1, u, 2 * u)
+    f = function([a], pytensor.grad(y.sum(), a), mode="FAST_RUN")
+
+    assert f(1.0) == 10.0
+
+
+def test_split_of_alloc_on_broadcast_axis():
+    x = pt.matrix("x", shape=(None, 1))
+    allocated = pt.alloc(x, x.shape[0], 4)
+    outputs = pt.split(allocated, [1, 0, 3], n_splits=3, axis=1)
+
+    result = utt.RewriteTester([x], outputs)
+    result.assert_graph(x, pt.alloc(x, x.shape[0], 0), pt.alloc(x, x.shape[0], 3))
+    result.assert_eval(np.array([[1], [2]], dtype=x.dtype))
+
+
 def test_local_useless_split():
     x = matrix("x")
     splits = ivector("splits")

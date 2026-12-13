@@ -1223,6 +1223,35 @@ def local_useless_split(fgraph, node):
         return [out2]
 
 
+@register_canonicalize
+@register_stabilize
+@node_rewriter([Split])
+def local_split_of_alloc(fgraph, node):
+    """Split a broadcast axis without allocating the full tensor first."""
+    x, splits = node.inputs
+    axis = node.op.axis
+    if not isinstance(x.owner_op, Alloc) or not isinstance(splits, TensorConstant):
+        return
+    if splits.ndim != 1 or len(splits.data) != node.op.len_splits:
+        return
+
+    value, *shape = x.owner.inputs
+    value_axis = axis - (x.ndim - value.ndim)
+    if value_axis >= 0 and not value.type.broadcastable[value_axis]:
+        return
+
+    sizes = tuple(int(size) for size in splits.data)
+    if any(size < 0 for size in sizes) or sum(sizes) != x.type.shape[axis]:
+        return
+
+    outputs = []
+    for size, old_output in zip(sizes, node.outputs, strict=True):
+        out = alloc(value, *shape[:axis], size, *shape[axis + 1 :])
+        copy_stack_trace(old_output, out)
+        outputs.append(out)
+    return outputs
+
+
 @node_rewriter(None)
 def unconditional_constant_folding(fgraph, node):
     if not all(isinstance(inp, Constant) for inp in node.inputs):
