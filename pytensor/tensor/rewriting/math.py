@@ -9,6 +9,7 @@ import numpy as np
 import pytensor.scalar.basic as ps
 import pytensor.scalar.math as ps_math
 from pytensor.assumptions import DIAGONAL, UNIT_MAGNITUDE, check_assumption
+from pytensor.compile.mode import optdb
 from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.rewriting.basic import (
     NodeRewriter,
@@ -17,6 +18,7 @@ from pytensor.graph.rewriting.basic import (
     copy_stack_trace,
     in2out,
     node_rewriter,
+    out2in,
 )
 from pytensor.graph.rewriting.utils import get_clients_at_depth
 from pytensor.tensor.basic import (
@@ -3525,27 +3527,24 @@ logsigm_to_softplus = PatternNodeRewriter(
     tracks=[sigmoid],
     get_nodes=get_clients_at_depth1,
 )
-log1msigm_to_softplus = PatternNodeRewriter(
-    (log, (sub, 1, (sigmoid, "x"))),
-    (neg, (softplus, "x")),
-    allow_multiple_clients=True,
-    values_eq_approx=values_eq_approx_remove_inf,
-    tracks=[sigmoid],
-    get_nodes=get_clients_at_depth2,
-)
-log1p_neg_sigmoid = PatternNodeRewriter(
-    (log1p, (neg, (sigmoid, "x"))),
-    (neg, (softplus, "x")),
-    values_eq_approx=values_eq_approx_remove_inf,
-    allow_multiple_clients=True,
-    tracks=[sigmoid],
-    get_nodes=get_clients_at_depth2,
-)
-
 register_stabilize(logsigm_to_softplus, name="logsigm_to_softplus")
-register_stabilize(log1msigm_to_softplus, name="log1msigm_to_softplus")
-register_stabilize(log1p_neg_sigmoid, name="log1p_neg_sigmoid")
-register_specialize(log1p_neg_sigmoid, name="log1p_neg_sigmoid")
+register_specialize(logsigm_to_softplus, name="logsigm_to_softplus")
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([sigmoid])
+def log1p_neg_sigmoid_to_softplus(fgraph, node):
+    """Rewrite ``log1p(-sigmoid(x))`` to ``-softplus(x)``."""
+    replacements = {}
+    for client in get_clients_at_depth2(fgraph, node):
+        if client.op == log1p and is_neg(client.inputs[0]) is node.out:
+            out = broadcast_like_elemwise(
+                -softplus(node.inputs[0]), client, fgraph=fgraph, stack_trace=True
+            )
+            out.tag.values_eq_approx = values_eq_approx_remove_inf
+            replacements[client.out] = out
+    return replacements or None
 
 
 def is_1pexp(t, only_process_constants=True):
@@ -3664,7 +3663,29 @@ def is_neg(var):
     return None
 
 
+@node_rewriter([mul])
+def local_mul_to_neg(fgraph, node):
+    """Replace a binary multiplication by minus one with unary negation."""
+    if node.nin != 2:
+        return None
+
+    x = is_neg(node.out)
+    if x is None or x.type != node.out.type or x.dtype in (*uint_dtypes, "bool"):
+        return None
+    return [copy_stack_trace(node.out, -x)]
+
+
+# Let the multiplication canonizer use the sign before normalizing it for stabilization.
+optdb.register(
+    "mul_to_neg",
+    out2in(local_mul_to_neg, ignore_newtrees=True),
+    "fast_run",
+    position=1.4,
+)
+
+
 @register_stabilize
+@register_specialize
 @node_rewriter([true_div])
 def local_exp_over_1_plus_exp(fgraph, node):
     """
@@ -3693,13 +3714,21 @@ def local_exp_over_1_plus_exp(fgraph, node):
 
     if not sigmoids:  # we didn't find any.  abort
         return
+    # Expose a bare sigmoid to the remaining stabilization rewrites.
+    if (
+        len(sigmoids) == 1
+        and not denom_rest
+        and isinstance(num, TensorConstant)
+        and num.unique_value == 1
+    ):
+        num_rest = []
+
     # put the new numerator together
-    new_num = sigmoids + [exp(t) for t in num_exp_x] + num_rest
-    new_num = variadic_mul(*new_num)
-
+    num_factors = sigmoids + [exp(t) for t in num_exp_x] + num_rest
     if num_neg ^ denom_neg:
-        new_num = -new_num
+        num_factors[0] = -num_factors[0]
 
+    new_num = variadic_mul(*num_factors)
     copy_stack_trace(num, new_num)
 
     if len(denom_rest) == 0:
@@ -3709,11 +3738,7 @@ def local_exp_over_1_plus_exp(fgraph, node):
     else:
         out = new_num / mul(*denom_rest)
 
-    if out.dtype != node.outputs[0].dtype:
-        out = cast(out, node.outputs[0].dtype)
-
-    copy_stack_trace(node.outputs[0], out)
-    return [out]
+    return [broadcast_like_elemwise(out, node, fgraph=fgraph, stack_trace=True)]
 
 
 def parse_mul_tree(root):
@@ -4001,7 +4026,9 @@ def perform_sigm_times_exp(
         return not keep_it
 
 
+@register_canonicalize
 @register_stabilize
+@register_specialize
 @node_rewriter([mul])
 def local_sigm_times_exp(fgraph, node):
     """
@@ -4010,6 +4037,9 @@ def local_sigm_times_exp(fgraph, node):
 
     todo: add stack traces to the intermediate variables
     """
+    if not any(inp.owner_op in (mul, neg, sigmoid) for inp in node.inputs):
+        return None
+
     # Obtain tree of multiplications starting at this node.
     mul_tree = parse_mul_tree(node.outputs[0])
     did_something = perform_sigm_times_exp(mul_tree)
@@ -4027,6 +4057,7 @@ def local_sigm_times_exp(fgraph, node):
 
 
 @register_stabilize
+@register_specialize
 @node_rewriter([reciprocal])
 def local_reciprocal_1_plus_exp(fgraph, node):
     """``reciprocal(1+exp(x)) -> sigm(-x)``
@@ -4065,13 +4096,15 @@ def _sigmoid_complement(fgraph, node, matches):
     shared ``sigmoid(-x)`` factor in ``grad(log(1 - sigmoid(x)))``. This avoids
     evaluating ``0 / 0`` when the factor underflows.
 
-    ``1 - sigmoid(x) -> sigmoid(-x)``
+    - ``1 - sigmoid(x) -> sigmoid(-x)``
+    - ``1 + (-1) * sigmoid(x) -> sigmoid(-x)``
 
     See :obj:`local_mul_canonizer` for factor cancellation and
     :obj:`local_sigmoid_ratio` for ratios of complementary sigmoids.
     """
-    p = node.inputs[1]
-    complement = sigmoid(-cast(matches["x"], p.dtype))
+    x = matches["x"]
+    _, (dtype,) = sigmoid.scalar_op.resolve_dtypes((x.dtype,))
+    complement = sigmoid(-cast(x, dtype))
     return broadcast_like_elemwise(complement, node, fgraph=fgraph, stack_trace=True)
 
 
@@ -4086,6 +4119,17 @@ local_1msigmoid = PatternNodeRewriter(
 register_canonicalize(local_1msigmoid)
 register_stabilize(local_1msigmoid)
 register_specialize(local_1msigmoid)
+
+local_1msigmoid_add = PatternNodeRewriter(
+    (add, 1, (mul, -1, (sigmoid, "x"))),
+    _sigmoid_complement,
+    allow_multiple_clients=True,
+    tracks=[sigmoid],
+    get_nodes=get_clients_at_depth2,
+    name="local_1msigmoid_add",
+)
+register_canonicalize(local_1msigmoid_add)
+register_stabilize(local_1msigmoid_add)
 
 
 @register_stabilize
@@ -4142,36 +4186,7 @@ local_sigmoid_logit = PatternNodeRewriter(
     name="local_sigmoid_logit",
 )
 register_canonicalize(local_sigmoid_logit)
-register_specialize(local_sigmoid_logit)
-
-# sigmoid(x) / (1 - sigmoid(x)) -> exp(x)
-# i.e. odds(sigmoid(x)) -> exp(x)
-# 1 - sigmoid(x) cancels to exactly zero for x >~ 37, making the ratio inf where the
-# true value stays representable up to x ~ 709.
-# Composed with log(exp(x)) -> x this also covers logit(sigmoid(x)) -> x, so no
-# separate rewrite is needed for the logged form.
-local_odds_sigmoid = PatternNodeRewriter(
-    (true_div, (sigmoid, "x"), (sub, 1, (sigmoid, "x"))),
-    (exp, "x"),
-    tracks=[sigmoid],
-    get_nodes=get_clients_at_depth1,
-    allow_multiple_clients=True,
-    name="local_odds_sigmoid",
-)
-register_stabilize(local_odds_sigmoid)
-register_specialize(local_odds_sigmoid)
-
-# (1 - sigmoid(x)) / sigmoid(x) -> exp(-x)
-local_inv_odds_sigmoid = PatternNodeRewriter(
-    (true_div, (sub, 1, (sigmoid, "x")), (sigmoid, "x")),
-    (exp, (neg, "x")),
-    tracks=[sigmoid],
-    get_nodes=get_clients_at_depth1,
-    allow_multiple_clients=True,
-    name="local_inv_odds_sigmoid",
-)
-register_stabilize(local_inv_odds_sigmoid)
-register_specialize(local_inv_odds_sigmoid)
+register_stabilize(local_sigmoid_logit)
 
 
 @register_stabilize
@@ -4180,13 +4195,17 @@ register_specialize(local_inv_odds_sigmoid)
 def local_sigmoid_ratio(fgraph, node):
     """Simplify ratios of sigmoids evaluated at opposite arguments.
 
-    The result is the exponential of the numerator's argument.
+    The result is the exponential of the numerator's argument. This rewrite
+    also runs in specialize because :obj:`local_exp_log` can expose a ratio by
+    canceling ``log(exp(x))`` inside a sigmoid argument.
 
     - ``sigmoid(x) / sigmoid(-x) -> exp(x)``
     - ``sigmoid(-x) / sigmoid(x) -> exp(-x)``
 
-    See also :obj:`local_1msigmoid`, :obj:`local_odds_sigmoid`, and
-    :obj:`local_inv_odds_sigmoid`.
+    See :obj:`local_1msigmoid` for subtraction-based complements. The
+    `exp/log stabilization follow-up
+    <https://github.com/ricardoV94/pytensor/commit/d241b26a92cf4c078b05ee8a72be268c42e00a6c>`_
+    moves exp/log cancellation into stabilize.
     """
     (x,) = node.inputs
     if x.dtype not in float_dtypes:
@@ -4235,11 +4254,18 @@ local_polygamma_to_tri_gamma = PatternNodeRewriter(
 
 register_specialize(local_polygamma_to_tri_gamma)
 
+
+def _log_kv(fgraph, node, matches):
+    """Rewrite ``log(kve(v, x) * exp(-x))`` to ``log(kve(v, x)) - x``."""
+    x = matches["x"]
+    if is_neg(matches["exp_arg"]) is x:
+        return log(kve(matches["v"], x)) - x
+    return None
+
+
 local_log_kv = PatternNodeRewriter(
-    # Rewrite log(kv(v, x)) = log(kve(v, x) * exp(-x)) -> log(kve(v, x)) - x
-    # During stabilize -x is converted to -1.0 * x
-    (log, (mul, (kve, "v", "x"), (exp, (mul, -1.0, "x")))),
-    (sub, (log, (kve, "v", "x")), "x"),
+    (log, (mul, (kve, "v", "x"), (exp, "exp_arg"))),
+    _log_kv,
     allow_multiple_clients=True,
     name="local_log_kv",
     # Start the rewrite from the less likely kve node

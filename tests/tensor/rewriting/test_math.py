@@ -3652,7 +3652,7 @@ class TestLocalSumProd:
         f = function([vect, ds], Prod()(vect * ds), mode=m0)
         assert check_stack_trace(f, ops_to_check=[Prod])
 
-        f = function([vect], Prod()(-vect), mode=m0)
+        f = function([vect], Prod()(-vect), mode=m0.excluding("mul_to_neg"))
         assert check_stack_trace(f, ops_to_check=[Prod])
 
         f = function([mat, ds], pt_sum(mat * ds), mode=m0)
@@ -4674,6 +4674,12 @@ class TestSigmoidRewrites:
         # assert check_stack_trace(f, ops_to_check=[neg, sigmoid])
         assert equal_computations(f.maker.fgraph.outputs, [sigmoid(-x)])
 
+        RewriteTester(
+            [x],
+            [1 / (1 + exp(x)), -x],
+            include=("canonicalize", "mul_to_neg", "stabilize"),
+        ).assert_graph(sigmoid(-x), -x)
+
         # Test float constant
         almost_one = np.nextafter(1.0, 0.0) - sigmoid(xd)
         for out, expected in [
@@ -4695,6 +4701,9 @@ class TestSigmoidRewrites:
         x = dscalar("x")
         p = sigmoid(x)
         result = RewriteTester([x], [p, 1 - p])
+        result.assert_graph(p, sigmoid(-1.0 * x))
+
+        result = RewriteTester([x], [p, 1 + (-p)])
         result.assert_graph(p, sigmoid(-1.0 * x))
 
     def test_local_sigm_times_exp(self):
@@ -4832,7 +4841,7 @@ class TestSoftplusRewrites:
         assert isinstance(topo[2].op.scalar_op, pytensor.scalar.Neg)
         f(np.random.random(54).astype(config.floatX))
 
-    def test_log1msigm_to_softplus(self):
+    def test_log_sigmoid_complement_to_softplus(self):
         x = matrix()
 
         out = log(1 - sigmoid(x))
@@ -4897,7 +4906,7 @@ class TestSoftplusRewrites:
         assert isinstance(topo[0].op.scalar_op, pytensor.scalar.Softplus)
         f(np.random.random(54).astype(config.floatX))
 
-    def test_log1p_neg_sigmoid_to_softpuls(self):
+    def test_log1p_neg_sigmoid_to_softplus(self):
         x = scalar()
         out = log1p(-sigmoid(x))
         f = pytensor.function([x], out, mode=self.m.excluding("scalarize"))
@@ -4909,6 +4918,12 @@ class TestSoftplusRewrites:
 
         # This value would underflow to -inf without rewrite
         assert np.isclose(f(37.0), -37.0)
+
+        e = exp(x)
+        out = log(1 - e / (1 + e))
+        RewriteTester([x], [out], include=("canonicalize", "stabilize")).assert_graph(
+            -pt.softplus(x)
+        )
 
 
 class TestSigmoidUtils:
@@ -4994,6 +5009,27 @@ def test_local_odds_sigmoid():
     almost_negative_x = np.nextafter(-1.0, 0.0) * x
     ratio = sigmoid(x) / sigmoid(almost_negative_x)
     RewriteTester([x], [ratio], include=include).assert_graph(ratio)
+
+
+def test_sigmoid_rewrites_after_exp_log_cancellation():
+    def log_odds_of_sigmoid(x):
+        return log(sigmoid(x) / sigmoid(-x))
+
+    x = dscalar("x")
+    p = sigmoid(x)
+    delayed_p = log_odds_of_sigmoid(p)
+    delayed_denominator = log_odds_of_sigmoid(1 + exp(x))
+    outputs = [
+        1 - delayed_p,
+        log(delayed_p),
+        log1p(-delayed_p),
+        exp(x) * sigmoid(log_odds_of_sigmoid(-x)),
+        exp(x) / delayed_denominator,
+        pt.reciprocal(delayed_denominator),
+    ]
+    RewriteTester(
+        [x], outputs, include=("canonicalize", "stabilize", "specialize")
+    ).assert_graph(sigmoid(-x), -pt.softplus(-x), -pt.softplus(x), p, p, sigmoid(-x))
 
 
 def test_local_useless_conj():

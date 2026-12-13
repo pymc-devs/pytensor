@@ -751,8 +751,9 @@ def local_reshape_lift(fgraph, node):
 
     Notes
     -----
-    This rewrite is needed by `log1msigm_to_softplus` in order to get applied
-    when there is a reshape.
+    Lifting the reshape exposes expressions such as
+    ``log(1 - sigmoid(x).reshape(shape))`` to the sigmoid complement and
+    log-sigmoid rewrites.
 
     """
     if not (
