@@ -12,9 +12,11 @@ from pytensor.tensor.type import TensorType, integer_dtypes
 class RFFTOp(Op):
     __props__ = ()
 
-    def output_type(self, inp):
+    def output_type(self, inp, s):
         # add extra dim for real/imag
-        return TensorType(inp.dtype, shape=((None,) * inp.type.ndim) + (2,))
+        batch = inp.type.shape[0] if s.type.shape == (inp.ndim - 1,) else None
+        shape = (batch,) + (None,) * (inp.ndim - 1) + (2,)
+        return TensorType(inp.dtype, shape=shape)
 
     def make_node(self, a, s=None):
         a = as_tensor_variable(a)
@@ -33,7 +35,7 @@ class RFFTOp(Op):
                     f"{self.__class__.__name__}: length of the transformed axis must be"
                     " of type integer"
                 )
-        return Apply(self, [a, s], [self.output_type(a)()])
+        return Apply(self, [a, s], [self.output_type(a, s)()])
 
     def perform(self, node, inputs, output_storage):
         a = inputs[0]
@@ -72,9 +74,11 @@ rfft_op = RFFTOp()
 class IRFFTOp(Op):
     __props__ = ()
 
-    def output_type(self, inp):
+    def output_type(self, inp, s):
         # remove extra dim for real/imag
-        return TensorType(inp.dtype, shape=(None,) * (inp.type.ndim - 1))
+        batch = inp.type.shape[0] if s.type.shape == (inp.ndim - 2,) else None
+        shape = (batch,) + (None,) * (inp.ndim - 2)
+        return TensorType(inp.dtype, shape=shape)
 
     def make_node(self, a, s=None):
         a = as_tensor_variable(a)
@@ -95,7 +99,7 @@ class IRFFTOp(Op):
                     f"{self.__class__.__name__}: length of the transformed axis must be"
                     " of type integer"
                 )
-        return Apply(self, [a, s], [self.output_type(a)()])
+        return Apply(self, [a, s], [self.output_type(a, s)()])
 
     def perform(self, node, inputs, output_storage):
         a = inputs[0]

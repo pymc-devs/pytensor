@@ -212,3 +212,19 @@ class TestFFT:
         rng = np.random.default_rng(213)
         inputs_val = rng.random((N,)).astype(pytensor.config.floatX)
         utt.verify_grad(test_func, [inputs_val], rng=rng)
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_fft_singleton_batch_broadcast(inverse):
+    x = matrix("x")
+    spectrum = fft.rfft(x)
+    result = fft.irfft(spectrum[0][None]) if inverse else fft.rfft(x[0][None])
+    reference = x if inverse else spectrum
+    f = pytensor.function([x], result + reference)
+    values = np.arange(12, dtype=x.dtype).reshape(3, 4)
+    expected = (
+        values
+        if inverse
+        else np.stack([np.fft.rfft(values).real, np.fft.rfft(values).imag], axis=-1)
+    )
+    utt.assert_allclose(f(values), expected[:1] + expected)
