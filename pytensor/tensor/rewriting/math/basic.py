@@ -3493,121 +3493,19 @@ def isclose(x, ref, rtol=0, atol=0, num_ulps=10):
     return np.allclose(x, ref, rtol=rtol, atol=atol)
 
 
-def is_1pexp(t, only_process_constants=True):
-    """
-
-    Returns
-    -------
-    object
-        If 't' is of the form (1+exp(x)), return (False, x).
-        Else return None.
-
-    """
-    if t.owner and t.owner.op == add:
-        scalars, _scalar_inputs, nonconsts = scalarconsts_rest(
-            t.owner.inputs, only_process_constants=only_process_constants
-        )
-        # scalar_inputs are potentially dimshuffled and filled with scalars
-        if len(nonconsts) == 1:
-            maybe_exp = nonconsts[0]
-            if maybe_exp.owner and maybe_exp.owner.op == exp:
-                # Verify that the constant terms sum to 1.
-                if scalars:
-                    scal_sum = scalars[0]
-                    for s in scalars[1:]:
-                        scal_sum = scal_sum + s
-                    if isclose(scal_sum, 1):
-                        return False, maybe_exp.owner.inputs[0]
-    return None
-
-
-def is_exp(var):
-    """
-    Match a variable with either of the `exp(x)` or `-exp(x)` patterns.
-
-    Parameters
-    ----------
-    var
-        The Variable to analyze.
-
-    Returns
-    -------
-    tuple
-        A pair (b, x) with `b` a boolean set to True if `var` is of the
-        form `-exp(x)` and False if `var` is of the form `exp(x)`. If `var`
-        cannot be cast into either form, then return `None`.
-
-    """
-    _neg = False
-    neg_info = is_neg(var)
-    if neg_info is not None:
-        _neg = True
-        var = neg_info
-    if var.owner and var.owner.op == exp:
-        return _neg, var.owner.inputs[0]
-
-
-def is_mul(var):
-    """
-    Match a variable with `x * y * z * ...`.
-
-    Parameters
-    ----------
-    var
-        The Variable to analyze.
-
-    Returns
-    -------
-    object
-        A list [x, y, z, ...] if `var` is of the form `x * y * z * ...`,
-        or None if `var` cannot be cast into this form.
-
-    """
-    if var.owner and var.owner.op == mul:
-        return var.owner.inputs
-    else:
+def is_1pexp(var):
+    """Return the argument of an exponential added to an exact one."""
+    if var.owner_op != add or var.owner.nin != 2:
         return None
-
-
-def is_neg(var):
-    """
-    Match a variable with the `-x` pattern.
-
-    Parameters
-    ----------
-    var
-        The Variable to analyze.
-
-    Returns
-    -------
-    object
-        `x` if `var` is of the form `-x`, or None otherwise.
-
-    """
-    var_node = var.owner
-    if not var_node:
-        return None
-    # First match against `neg`.
-    if var_node.op == neg:
-        return var_node.inputs[0]
-    # Then match against a multiplication by -1.
-    if var_node.op == mul and len(var_node.inputs) >= 2:
-        for idx, mul_input in enumerate(var_node.inputs):
-            try:
-                constant = get_underlying_scalar_constant_value(mul_input)
-                is_minus_1 = isclose(constant, -1)
-            except NotScalarConstantError:
-                is_minus_1 = False
-            if is_minus_1:
-                # Found a multiplication by -1.
-                if len(var_node.inputs) == 2:
-                    # Only return the other input.
-                    return var_node.inputs[1 - idx]
-                else:
-                    # Return the multiplication of all other inputs.
-                    return mul(*(var_node.inputs[0:idx] + var_node.inputs[idx + 1 :]))
-    # No match.
-    return None
+    one, exponential = var.owner.inputs
+    if one.owner_op == exp:
+        one, exponential = exponential, one
+    if (
+        isinstance(one, TensorConstant)
+        and one.unique_value == 1
+        and exponential.owner_op == exp
+    ):
+        return exponential.owner.inputs[0]
 
 
 @register_stabilize
@@ -3677,6 +3575,7 @@ local_polygamma_to_tri_gamma = PatternNodeRewriter(
 )
 
 register_specialize(local_polygamma_to_tri_gamma)
+
 
 local_log_kv = PatternNodeRewriter(
     # Rewrite log(kv(v, x)) = log(kve(v, x) * exp(-x)) -> log(kve(v, x)) - x
