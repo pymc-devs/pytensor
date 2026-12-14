@@ -254,7 +254,9 @@ def norm(
                 )
             else:
                 sqnorm = ptb.transpose(x, batch_T_dim_order) @ x
-            ret = ptm.sqrt(sqnorm).squeeze()
+            ret = ptm.sqrt(sqnorm)
+            if core_ndim == 2:
+                ret = ret.squeeze(axis=(-2, -1))
             if keepdims:
                 ret = ptb.shape_padright(ret, core_ndim)
             return ret

@@ -136,6 +136,16 @@ class TestNorm:
             assert result.shape == expected.shape
             utt.assert_allclose(result, expected)
 
+    @pytest.mark.parametrize("keepdims", [True, False])
+    def test_default_norm_static_unit_batch(self, keepdims):
+        rng = np.random.default_rng(utt.fetch_seed())
+        x = tensor("x", shape=(1, 2, 3))
+        out = norm(x, keepdims=keepdims)
+        values = rng.standard_normal((1, 2, 3)).astype(config.floatX)
+        expected = np.linalg.norm(values, axis=(-2, -1), keepdims=keepdims)
+        assert out.type.shape == expected.shape
+        utt.assert_allclose(out.eval({x: values}), expected)
+
     @pytest.mark.parametrize(
         "ord",
         [None, np.inf, -np.inf, 1, -1, 2, -2],
