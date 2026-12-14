@@ -204,11 +204,13 @@ class PatternNode:
 
     __slots__ = (
         "asterisk",
+        "has_nested_permutations",
         "inputs",
         "match_order",
         "n_fixed",
         "needs_commutative",
         "op_match",
+        "retry_nested_permutations",
     )
 
     def __init__(self, op_match, inputs: tuple):
@@ -248,12 +250,35 @@ class PatternNode:
                 getattr(op_match, "commutative", False)
                 or getattr(getattr(op_match, "scalar_op", None), "commutative", False)
             )
+        self.has_nested_permutations = any(
+            isinstance(child, PatternNode)
+            and (child.needs_commutative or child.has_nested_permutations)
+            for child in inputs
+        )
+        self.retry_nested_permutations = False
+        if self.has_nested_permutations:
+            captures = tuple(_pattern_captures(self))
+            # A locally valid assignment only conflicts with another branch
+            # when the branches bind at least one of the same captures.
+            self.retry_nested_permutations = len(set(captures)) != len(captures)
 
     def __repr__(self) -> str:
         return f"PatternNode({self.op_match!r}, {self.inputs!r})"
 
 
 type PatternElement = PatternVar | PatternNode | Variable | Any
+
+
+def _pattern_captures(pattern):
+    if isinstance(pattern, PatternVar | Asterisk):
+        yield pattern
+    elif isinstance(pattern, PatternNode):
+        yield from _pattern_captures(pattern.op_match)
+        for child in pattern.inputs:
+            yield from _pattern_captures(child)
+    elif isinstance(pattern, OpPattern):
+        for _, param in pattern.parameters:
+            yield from _pattern_captures(param)
 
 
 def convert_strs_to_vars(
@@ -351,10 +376,19 @@ def match_pattern(
 
     Returns a dict mapping pattern variables to the matched values, or None if
     there is no match. A provided ``subs`` mapping seeds the match and is never mutated.
+    Nested commutative matches can retry their input order to satisfy the whole pattern.
     """
-    subs = {} if subs is None else dict(subs)
-    if _match_node(pattern, node, subs):
-        return subs
+    bindings = {} if subs is None else dict(subs)
+    if _match_node(pattern, node, bindings):
+        return bindings
+    if pattern.retry_nested_permutations:
+        # A child may have matched locally but made a later sibling impossible.
+        # Retry with each child's choices open until the entire pattern matches.
+        bindings.clear()
+        if subs is not None:
+            bindings.update(subs)
+        if _match_node(pattern, node, bindings, on_match=lambda: True):
+            return bindings
     return None
 
 
@@ -362,10 +396,12 @@ def _match_node(
     pattern: PatternNode,
     node,
     subs: dict[PatternVar | Asterisk, Any],
+    on_match: Callable[[], bool] | None = None,
 ) -> bool:
     """Match a PatternNode against an Apply node, binding into ``subs`` as it recurses.
 
     Children are matched positionally first, then by permutation for commutative ops.
+    In a retry, ``on_match`` checks the remaining pattern before accepting a match.
     """
     op_match = pattern.op_match
     node_op = node.op
@@ -390,61 +426,78 @@ def _match_node(
         return False
 
     saved_subs = dict(subs) if pattern.needs_commutative else None
-    ok = True
-    for i in pattern.match_order:
-        if not _match_element(pattern_inputs[i], node_inputs[i], subs):
-            ok = False
-            break
-    if ok:
-        if asterisk_pat is not None:
-            return _bind_asterisk(asterisk_pat, tuple(node_inputs[n_fixed:]), subs)
-        return True
+    if on_match is not None and pattern.has_nested_permutations:
+        if _match_children(pattern, node_inputs, None, 0, subs, on_match):
+            return True
+    else:
+        for i in pattern.match_order:
+            if not _match_element(pattern_inputs[i], node_inputs[i], subs):
+                break
+        else:
+            if asterisk_pat is None or _bind_asterisk(
+                asterisk_pat, tuple(node_inputs[n_fixed:]), subs
+            ):
+                if on_match is None or on_match():
+                    return True
 
     if saved_subs is None:
         return False
 
     subs.clear()
     subs.update(saved_subs)
-    return _commutative_backtrack(
-        tuple(pattern_inputs[i] for i in pattern.match_order),
+    return _match_children(
+        pattern,
         node_inputs,
         [False] * len(node_inputs),
         0,
         subs,
-        asterisk_pat,
+        on_match,
     )
 
 
-def _commutative_backtrack(
-    fixed_pats,
+def _match_children(
+    pattern,
     node_inputs,
     used,
     idx,
     subs,
-    asterisk_pat,
+    on_match,
 ) -> bool:
-    """Depth-first search assigning each pattern in ``fixed_pats`` to any unused node input."""
-    if idx == len(fixed_pats):
-        if asterisk_pat is not None:
-            remainder = tuple(v for v, u in zip(node_inputs, used) if not u)
-            return _bind_asterisk(asterisk_pat, remainder, subs)
-        return True
-    pat = fixed_pats[idx]
-    for j, var in enumerate(node_inputs):
-        if used[j]:
+    """Try children in order, or search unused inputs when ``used`` is provided."""
+    if idx == pattern.n_fixed:
+        if pattern.asterisk is not None:
+            remainder = (
+                tuple(node_inputs[pattern.n_fixed :])
+                if used is None
+                else tuple(var for var, taken in zip(node_inputs, used) if not taken)
+            )
+            if not _bind_asterisk(pattern.asterisk, remainder, subs):
+                return False
+        return on_match is None or on_match()
+
+    def match_remaining():
+        return _match_children(pattern, node_inputs, used, idx + 1, subs, on_match)
+
+    i = pattern.match_order[idx]
+    pat = pattern.inputs[i]
+    candidates = (i,) if used is None else range(len(node_inputs))
+    for j in candidates:
+        if used is not None and used[j]:
             continue
         saved_subs = dict(subs)
-        used[j] = True
-        if _match_element(pat, var, subs) and _commutative_backtrack(
-            fixed_pats,
-            node_inputs,
-            used,
-            idx + 1,
-            subs,
-            asterisk_pat,
-        ):
+        if used is not None:
+            used[j] = True
+        var = node_inputs[j]
+        if on_match is not None and isinstance(pat, PatternNode):
+            matched = var.owner is not None and _match_node(
+                pat, var.owner, subs, on_match=match_remaining
+            )
+        else:
+            matched = _match_element(pat, var, subs) and match_remaining()
+        if matched:
             return True
-        used[j] = False
+        if used is not None:
+            used[j] = False
         subs.clear()
         subs.update(saved_subs)
     return False
