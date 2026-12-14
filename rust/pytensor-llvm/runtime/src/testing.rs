@@ -116,7 +116,8 @@ pub struct Out {
     dtype: DType,
     /// provided: `GUARD` bytes, the array, `GUARD` bytes; None: allocated
     memory: Option<Vec<u64>>,
-    /// the header: for an allocated output, storage the kernel fills
+    /// the `PtArray`'s shape and strides: for an allocated output, storage the kernel
+    /// fills
     shape: Vec<i64>,
     strides: Vec<i64>,
 }
@@ -231,14 +232,14 @@ pub fn call_in<K: Kernel>(
     mut outputs: Vec<Out>,
 ) -> Result<Vec<Array>, String> {
     let before: Vec<Vec<u64>> = inputs.iter().map(|i| i.memory.clone()).collect();
-    // headers of their own for the inputs: the kernel must not write those either, but
-    // they are not ours to lend mutably
-    let mut headers: Vec<(Vec<i64>, Vec<i64>)> = inputs
+    // shapes and strides of their own for the inputs: the kernel must not write those
+    // either, but they are not ours to lend mutably
+    let mut shapes_and_strides: Vec<(Vec<i64>, Vec<i64>)> = inputs
         .iter()
         .map(|i| (i.shape.clone(), i.strides.clone()))
         .collect();
     let mut args = Vec::with_capacity(inputs.len() + outputs.len());
-    for (input, (shape, strides)) in inputs.iter().zip(&mut headers) {
+    for (input, (shape, strides)) in inputs.iter().zip(&mut shapes_and_strides) {
         args.push(PtArray {
             data: (input.memory.as_ptr() as *mut u8).wrapping_offset(input.offset as isize),
             shape: shape.as_mut_ptr(),
@@ -271,10 +272,10 @@ pub fn call_in<K: Kernel>(
     // SAFETY: a live context used by nobody else, `kernel` as the config of its own
     // entry, and `inputs.len()` inputs, then `outputs.len()` outputs. Every input is an
     // array of its dtype in memory of its own (aligned, its strides inside it), which
-    // nothing writes during the call. Every output has header storage of its number of
-    // axes, and either provided memory of its shape and strides, inside its own
-    // allocation and overlapping nothing else, or none (null) for the kernel to
-    // produce.
+    // nothing writes during the call. Every output has shape and strides storage of
+    // its number of axes, and either provided memory of its shape and strides, inside
+    // its own allocation and overlapping nothing else, or none (null) for the kernel
+    // to produce.
     let code = unsafe {
         entry::<K>(
             ctx,
@@ -320,7 +321,7 @@ pub fn call_in<K: Kernel>(
             continue;
         }
         // SAFETY: after a call that succeeded, the output is an array of its dtype with
-        // this header: the provided memory, or the buffer `buf` holds.
+        // this shape and these strides: the provided memory, or the buffer `buf` holds.
         let bytes = unsafe { gather(raw.data, &out.shape, &out.strides, out.dtype.itemsize()) };
         drop(buf);
         results.push(Array {

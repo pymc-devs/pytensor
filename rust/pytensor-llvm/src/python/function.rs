@@ -149,9 +149,9 @@ impl Function {
         // the arrays to call with, kept alive until the call is over, and their
         let mut keep: Vec<Bound<'_, PyAny>> = Vec::with_capacity(args.len());
         // data, shapes and strides (per array: its data, and where its lengths start in
-        // `headers`; its strides follow them)
+        // `shapes_and_strides`; its strides follow them)
         let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(args.len());
-        let mut headers: Vec<i64> = Vec::with_capacity(8 * args.len());
+        let mut shapes_and_strides: Vec<i64> = Vec::with_capacity(8 * args.len());
         let res = (|| -> PyResult<Vec<OwnedArray>> {
             for (k, a) in args.iter().enumerate() {
                 let want = f.inputs[k].dtype;
@@ -190,14 +190,15 @@ impl Function {
                 let arr = a.cast::<PyUntypedArray>()?;
                 // SAFETY: reading the data pointer of a live array.
                 let data = unsafe { (*arr.as_array_ptr()).fields.data as usize };
-                parts.push((data, headers.len(), arr.ndim()));
-                headers.extend(arr.shape().iter().map(|&n| n as i64));
-                headers.extend(arr.strides().iter().map(|&s| s as i64));
+                parts.push((data, shapes_and_strides.len(), arr.ndim()));
+                shapes_and_strides.extend(arr.shape().iter().map(|&n| n as i64));
+                shapes_and_strides.extend(arr.strides().iter().map(|&s| s as i64));
                 keep.push(a);
             }
             let run = move |session: &mut Session| -> Result<Vec<OwnedArray>, CallFailed> {
                 let ins = parts.iter().enumerate().map(|(k, &(data, start, ndim))| {
-                    let (shape, strides) = headers[start..start + 2 * ndim].split_at(ndim);
+                    let (shape, strides) =
+                        shapes_and_strides[start..start + 2 * ndim].split_at(ndim);
                     // SAFETY: the memory of a numpy array of the input's dtype
                     // (converted above), which `keep` keeps alive until the call is
                     // over. Nothing here writes it; as everywhere with numpy, that no

@@ -1626,8 +1626,10 @@ impl Cx<'_> {
         // given), with a constant i32 mask whose indices are in range.
         let r = unsafe {
             let i32t = self.lt(&Ty::Int(32));
-            let mut lanes: Vec<_> =
-                mask.iter().map(|&i| c::LLVMConstInt(i32t, i as u64, 0)).collect();
+            let mut lanes: Vec<_> = mask
+                .iter()
+                .map(|&i| c::LLVMConstInt(i32t, i as u64, 0))
+                .collect();
             let mask = c::LLVMConstVector(lanes.as_mut_ptr(), lanes.len() as u32);
             let second = match &b {
                 Some(b) => self.v(b)?,

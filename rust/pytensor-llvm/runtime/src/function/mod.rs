@@ -128,13 +128,13 @@ pub struct Function {
     pub outputs: Vec<ArgType>,
     /// per output: the kernel writes it into provided memory (else returns a buffer)
     provided: Vec<bool>,
-    /// per provided output: its static shape, then its C-contiguous strides (the
-    /// header the kernel gets; empty for returned outputs)
-    provided_headers: Vec<Vec<i64>>,
+    /// per provided output: its static shape, then its C-contiguous strides (what the
+    /// kernel gets as its shape and strides; empty for returned outputs)
+    provided_shapes_and_strides: Vec<Vec<i64>>,
     /// per provided output: its size in bytes
     provided_bytes: Vec<usize>,
     /// how many i64s the shapes and strides of the returned outputs take
-    returned_header_size: usize,
+    returned_shapes_and_strides_len: usize,
     /// may the kernel run work on the runtime's thread pool (`runs_on_pool`)?
     uses_pool: bool,
     /// check after every successful call that the kernel released all memory it took
@@ -175,14 +175,14 @@ impl Function {
         if contiguous_inputs.len() != inputs.len() || provided.len() != outputs.len() {
             return Err("one flag per argument".into());
         }
-        let mut provided_headers = vec![];
+        let mut provided_shapes_and_strides = vec![];
         let mut provided_bytes = vec![];
-        let mut returned_header_size = 0;
+        let mut returned_shapes_and_strides_len = 0;
         for (o, t) in outputs.iter().enumerate() {
             if !provided[o] {
-                provided_headers.push(vec![]);
+                provided_shapes_and_strides.push(vec![]);
                 provided_bytes.push(0);
-                returned_header_size += 2 * t.ndim();
+                returned_shapes_and_strides_len += 2 * t.ndim();
                 continue;
             }
             let Some(shape) = t.static_shape() else {
@@ -194,7 +194,7 @@ impl Function {
                     .ok_or_else(|| crate::abi::bad_size("output", &shape))?,
             );
             let strides = c_strides(&shape, itemsize as i64);
-            provided_headers.push([shape, strides].concat());
+            provided_shapes_and_strides.push([shape, strides].concat());
         }
         Ok(Function {
             kernel,
@@ -203,9 +203,9 @@ impl Function {
             contiguous_inputs,
             outputs,
             provided,
-            provided_headers,
+            provided_shapes_and_strides,
             provided_bytes,
-            returned_header_size,
+            returned_shapes_and_strides_len,
             uses_pool,
             check_memory: std::sync::atomic::AtomicBool::new(false),
         })
@@ -377,9 +377,10 @@ impl Function {
     /// them checked, and the arrays they describe are borrowed until we return.
     unsafe fn run(&self, s: &mut Session) -> Result<(), CallFailed> {
         let (n_in, n_out) = (self.n_inputs(), self.n_outputs());
-        s.headers.clear();
-        s.headers.resize(self.returned_header_size, 0);
-        let headers = s.headers.as_mut_ptr();
+        s.shapes_and_strides.clear();
+        s.shapes_and_strides
+            .resize(self.returned_shapes_and_strides_len, 0);
+        let returned_storage = s.shapes_and_strides.as_mut_ptr();
         let mut at = 0;
         s.staged.clear();
         for (o, t) in self.outputs.iter().enumerate() {
@@ -395,11 +396,11 @@ impl Function {
             };
             let mut staged = None;
             if self.provided[o] {
-                // (kernels don't write the headers of provided outputs)
-                let header = self.provided_headers[o].as_ptr() as *mut i64;
-                arg.shape = header;
-                // SAFETY: the header has 2 * nd entries.
-                arg.strides = unsafe { header.add(nd) };
+                // (kernels don't write the shapes and strides of provided outputs)
+                let storage = self.provided_shapes_and_strides[o].as_ptr() as *mut i64;
+                arg.shape = storage;
+                // SAFETY: the storage has 2 * nd entries.
+                arg.strides = unsafe { storage.add(nd) };
                 arg.flags = PT_PROVIDED;
                 let target = &s.targets[o];
                 arg.data = if target.direct {
@@ -417,11 +418,11 @@ impl Function {
                     data
                 };
             } else {
-                // SAFETY: `headers` has `returned_header_size` entries, 2 * nd of them
-                // this output's.
+                // SAFETY: `returned_storage` has `returned_shapes_and_strides_len`
+                // entries, 2 * nd of them this output's.
                 unsafe {
-                    arg.shape = headers.add(at);
-                    arg.strides = headers.add(at + nd);
+                    arg.shape = returned_storage.add(at);
+                    arg.strides = returned_storage.add(at + nd);
                 }
                 at += 2 * nd;
             }
@@ -495,8 +496,8 @@ impl Function {
                     .ok_or("the function returned no buffer".to_string())
                     .map_err(internal)?;
                 let nd = t.ndim();
-                // SAFETY: the header's storage: nd lengths and nd strides, which the
-                // kernel wrote (returned) or we did (provided).
+                // SAFETY: the output's shape and strides storage: nd lengths and nd
+                // strides, which the kernel wrote (returned) or we did (provided).
                 let (shape, strides) = unsafe {
                     (
                         std::slice::from_raw_parts(raw.shape, nd).to_vec(),
@@ -556,7 +557,7 @@ pub struct Session {
     /// kernel can't write directly
     staged: Vec<Option<OwnedBuf>>,
     /// the shapes and strides of the returned outputs (the kernel writes them)
-    headers: Vec<i64>,
+    shapes_and_strides: Vec<i64>,
     /// byte ranges of the inputs and of the memory for outputs of the call
     in_ranges: Vec<(usize, usize)>,
     out_ranges: Vec<(usize, usize)>,

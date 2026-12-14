@@ -30,20 +30,25 @@ static double now_ns(void) {
     return (double)t.tv_sec * 1e9 + (double)t.tv_nsec;
 }
 
-/* Write the error of the last call of `s` to `err`: the site, the detail and the path,
- * as "<exception> in <origin>: <message>: <detail> [recoverable] path step/iteration ...".
- * Returns the site's kind. */
+/* Write the error of the last call of `s` to `err`, from its parts and then as one
+ * line: "<exception> in <origin>[ recoverable] path step/iteration ... | <last_error>".
+ * Returns its kind. */
 static int describe_error(const PtFunctionApi *api, const PtSession *s, char *err,
                           size_t errlen) {
-    const PtError *e = api->last_error(s);
-    const PtErrorSite *site = e->site;
-    int n = snprintf(err, errlen, "%s in %s: %s: %s%s path", site->exception.data,
-                     site->origin.data, site->message.data, e->detail.data,
-                     site->flags & PT_RECOVERABLE ? " [recoverable]" : "");
-    for (size_t k = 0; k < e->path_len && n >= 0 && (size_t)n < errlen; k++)
-        n += snprintf(err + n, errlen - (size_t)n, " %lld/%lld", (long long)e->path[k].step,
-                      (long long)e->path[k].iteration);
-    return site->kind;
+    int n = snprintf(err, errlen, "%s in %s%s path", api->error_exception(s),
+                     api->error_origin(s),
+                     api->error_flags(s) & PT_RECOVERABLE ? " recoverable" : "");
+    size_t len = api->error_path_len(s);
+    int64_t step, iteration;
+    for (size_t k = 0; k < len && n >= 0 && (size_t)n < errlen; k++) {
+        if (api->error_frame(s, k, &step, &iteration) != 0) return -2;
+        n += snprintf(err + n, errlen - (size_t)n, " %lld/%lld", (long long)step,
+                      (long long)iteration);
+    }
+    if (api->error_frame(s, len, &step, &iteration) == 0) return -3;
+    if (n >= 0 && (size_t)n < errlen)
+        snprintf(err + n, errlen - (size_t)n, " | %s", api->last_error(s));
+    return api->error_kind(s);
 }
 
 /* One call; outputs as given by the caller (provided or data == NULL). Returns 0, or
@@ -53,7 +58,9 @@ EXPORT int pt_run_once(const PtFunctionApi *api, const PtFunction *fn, const PtA
     PtSession *s = api->session_new(fn);
     int rc = api->call(s, inputs, outputs);
     if (rc != 0) rc = describe_error(api, s, err, errlen);
-    else if (api->last_error(s) != NULL) rc = -1;
+    else if (api->last_error(s) != NULL || api->error_kind(s) != 0 ||
+             api->error_exception(s) != NULL || api->error_path_len(s) != 0)
+        rc = -1;
     api->session_free(s);
     return rc;
 }

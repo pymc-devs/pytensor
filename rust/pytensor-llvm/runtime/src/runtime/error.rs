@@ -240,6 +240,32 @@ impl ErrorState {
             Some(site) => join(site.message.as_str(), &self.detail),
         }
     }
+
+    /// Everything about the error as one line, for C callers (`last_error`):
+    /// "<exception> in <origin>: <message>: <detail> (at step 2, iteration 37 > step 0)",
+    /// the path outermost first and left out if empty. Empty if there is no error.
+    pub fn report(&self) -> String {
+        use std::fmt::Write;
+        let Some(site) = self.site() else {
+            return String::new();
+        };
+        let mut s = format!("{} in {}", site.exception.as_str(), site.origin.as_str());
+        let text = self.describe();
+        if !text.is_empty() {
+            let _ = write!(s, ": {text}");
+        }
+        for (k, frame) in self.path.iter().enumerate() {
+            s.push_str(if k == 0 { " (at " } else { " > " });
+            let _ = write!(s, "step {}", frame.step);
+            if frame.iteration >= 0 {
+                let _ = write!(s, ", iteration {}", frame.iteration);
+            }
+        }
+        if !self.path.is_empty() {
+            s.push(')');
+        }
+        s
+    }
 }
 
 /// "message: detail", or whichever of them isn't empty.

@@ -999,11 +999,14 @@ iteration whose until flag is set and returns the flag as its last output.
 `pytensor_llvm.runtime.c_api_table()` (also `program.c_api_table()`) the matching
 `PtFunctionApi`; the header is `pytensor_llvm.c_header()` (a `PtSession` per caller, provided or runtime-allocated
 outputs, `last_error`, no GIL; `seed(session, n)` since API version 2). Since API
-version 5 a failed `call` returns 1, and `last_error` the error: its site (the kind of
-failure, `PT_ERR_*`, with `PT_ERR_ARGUMENT` for arguments that don't match the function;
-whether it is `PT_RECOVERABLE`; the exception class, message and node), a detail known
-only at run time, and the path of failing steps. A sampler rejects the point after a
-recoverable error and stops after the others.
+version 5 a failed `call` returns 1, and the session's error functions say what failed:
+`last_error` everything as one line (exception, node, message, a detail known only at
+run time, and the path of failing steps), and `error_kind` (`PT_ERR_*`, with
+`PT_ERR_ARGUMENT` for arguments that don't match the function), `error_flags`
+(`PT_RECOVERABLE`), `error_exception`, `error_origin`, `error_path_len` and
+`error_frame` its parts (`program.path_nodes` maps a path to the nodes). The error's
+structs stay internal to the runtime. A sampler rejects the point after a recoverable
+error and stops after the others.
 The arguments are the function's in `program.input_positions` /
 `program.output_positions` (positions in the graph's inputs and outputs: random
 generators aren't arguments). The handle holds the function and the objects that own

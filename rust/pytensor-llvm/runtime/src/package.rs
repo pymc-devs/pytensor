@@ -31,6 +31,7 @@ use crate::dtype::DType;
 use crate::function::capi::Function as CFunction;
 use crate::function::{ArgType, Destination, Session as FunctionSession};
 use crate::runtime::PT_RECOVERABLE;
+use crate::runtime::error::{ErrorState, PtErrorSite, SITE_ARGUMENT, SITE_INTERNAL};
 use std::ffi::{c_char, c_void};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -66,22 +67,57 @@ elements!(
 /// NULL with a message in the buffer of the given length.
 pub type Entry = unsafe extern "C" fn(*mut c_char, usize) -> *const c_void;
 
-/// A failed call: what failed, from its error site.
-#[derive(Debug)]
+/// A failed call: what failed, from its error site. The same as the C API's error
+/// functions (`last_error`, `error_kind`, ...) report.
+#[derive(Debug, Clone)]
 pub struct CallError {
-    /// e.g. "ValueError in Add: shape mismatch"
-    pub message: String,
+    /// the kind of failure: `ERR_VALUE`, ..., with `ERR_ARGUMENT` for arguments that
+    /// don't fit the function
+    pub kind: i32,
     /// May the caller reject the point and go on (`PT_RECOVERABLE`)? For a sampler, a
     /// divergence, as when a parameter leaves its support.
     pub recoverable: bool,
+    /// the qualified name of the exception class, e.g.
+    /// "pymc.logprob.utils.ParameterValueError", or the builtin's, e.g. "ValueError"
+    pub exception: String,
+    /// the node that failed, e.g. "Cholesky{lower=True}"; "call" for the arguments
+    pub origin: String,
+    /// the path to the failure, outermost first: per level, the failing step and the
+    /// iteration of its loop that failed (-1 if none). The first level is a step of the
+    /// function, each further one a step of the inner graph of the node before.
+    /// Empty if the error is outside the function's steps, e.g. in the arguments.
+    pub path: Vec<(i64, i64)>,
+    /// everything as one line (`ErrorState::report`), e.g.
+    /// "ValueError in Add: shape mismatch: ... (at step 0)"
+    pub message: String,
 }
 
 impl CallError {
-    fn arguments(message: String) -> CallError {
+    /// The error `error` of a call that failed.
+    fn from_state(error: &ErrorState) -> CallError {
+        let Some(site) = error.site() else {
+            return CallError::from_site(&SITE_INTERNAL, "the call failed and reported nothing");
+        };
         CallError {
-            message: format!("invalid arguments of the call: {message}"),
-            recoverable: false,
+            kind: site.kind,
+            recoverable: site.flags & PT_RECOVERABLE != 0,
+            exception: site.exception.as_str().to_string(),
+            origin: site.origin.as_str().to_string(),
+            path: error.path.iter().map(|f| (f.step, f.iteration)).collect(),
+            message: error.report(),
         }
+    }
+
+    /// A failure of the wrapper itself, at one of the runtime's static sites.
+    fn from_site(site: &PtErrorSite, detail: &str) -> CallError {
+        let mut error = ErrorState::default();
+        error.set(site, detail);
+        CallError::from_state(&error)
+    }
+
+    /// Arguments that don't fit the function; `detail` says how.
+    fn arguments(detail: String) -> CallError {
+        CallError::from_site(&SITE_ARGUMENT, &detail)
     }
 }
 
@@ -334,8 +370,9 @@ impl Session {
             // SAFETY: a new C-contiguous array of the result's shape and dtype, ours.
             let mut copy =
                 unsafe { PtArrayMut::new(words.as_mut_ptr() as *mut u8, &shape, &strides, dtype) };
-            copy.copy_from(&result.as_ref())
-                .map_err(|e| CallError::arguments(format!("copying an output: {e}")))?;
+            copy.copy_from(&result.as_ref()).map_err(|e| {
+                CallError::from_site(&SITE_INTERNAL, &format!("copying an output: {e}"))
+            })?;
             arrays.push(OwnedArray {
                 shape,
                 dtype,
@@ -348,26 +385,6 @@ impl Session {
 
     /// The error of the call that just failed, from the session's context.
     fn error(&self) -> CallError {
-        let error = &self.session.ctx.error;
-        let Some(site) = error.site() else {
-            return CallError {
-                message: "the call failed and reported nothing".into(),
-                recoverable: false,
-            };
-        };
-        let detail = if error.detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {}", error.detail)
-        };
-        CallError {
-            message: format!(
-                "{} in {}: {}{detail}",
-                site.exception.as_str(),
-                site.origin.as_str(),
-                site.message.as_str()
-            ),
-            recoverable: site.flags & PT_RECOVERABLE != 0,
-        }
+        CallError::from_state(&self.session.ctx.error)
     }
 }

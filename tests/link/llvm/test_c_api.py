@@ -56,29 +56,6 @@ DTYPE_CODES = {
 }
 
 
-class PtStr(ctypes.Structure):
-    _fields_ = [("data", ctypes.c_char_p), ("len", ctypes.c_size_t)]
-
-
-class PtErrorSite(ctypes.Structure):
-    _fields_ = [
-        ("kind", ctypes.c_int32),
-        ("flags", ctypes.c_uint32),
-        ("exception", PtStr),
-        ("message", PtStr),
-        ("origin", PtStr),
-    ]
-
-
-class PtError(ctypes.Structure):
-    _fields_ = [
-        ("site", ctypes.POINTER(PtErrorSite)),
-        ("detail", PtStr),
-        ("path", ctypes.POINTER(ctypes.c_int64)),
-        ("path_len", ctypes.c_size_t),
-    ]
-
-
 class PtTypeInfo(ctypes.Structure):
     _fields_ = [
         ("dtype", ctypes.c_int32),
@@ -156,6 +133,12 @@ class Api(ctypes.Structure):
             "buffer_decref",
             "seed",
             "set_parallel",
+            "error_kind",
+            "error_flags",
+            "error_exception",
+            "error_origin",
+            "error_path_len",
+            "error_frame",
         ]
     ]
 
@@ -254,16 +237,20 @@ def test_c_errors_are_reported(harness):
     rt = pytensor_llvm.runtime
     # a failure of the computation: its site, and the step it failed in
     rc = harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512)
-    assert rc == rt.ERR_VALUE
-    assert err.value.startswith(b"ValueError in Add: shape mismatch")
-    assert err.value.endswith(b"path 0/-1")
+    assert rc == rt.ERR_VALUE, err.value
+    assert err.value.startswith(
+        b"ValueError in Add path 0/-1 | ValueError in Add: shape mismatch"
+    )
+    assert err.value.endswith(b" (at step 0)")
     # wrong provided output shape: the arguments
     ins, _keep = as_ptarrays([np.zeros(3), np.zeros(3)])
     outs, _keep2 = as_ptarrays([np.empty(5)])
     rc = harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512)
-    assert rc == rt.ERR_ARGUMENT
-    assert err.value.startswith(b"ValueError in call: invalid arguments")
-    assert b"provided output" in err.value and err.value.endswith(b"path")
+    assert rc == rt.ERR_ARGUMENT, err.value
+    assert err.value.startswith(
+        b"ValueError in call path | ValueError in call: invalid arguments"
+    )
+    assert b"provided output" in err.value and b"(at " not in err.value
     ctypes.CFUNCTYPE(None, ctypes.c_void_p)(a.function_decref)(fn)
 
 

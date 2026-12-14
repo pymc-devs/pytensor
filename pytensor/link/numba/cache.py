@@ -10,7 +10,10 @@ from numba.core.bytecode import FunctionIdentity
 from numba.core.caching import CacheImpl, _CacheLocator
 
 from pytensor.configdefaults import config
-from pytensor.link.utils import write_generated_src
+from pytensor.link.utils import (  # noqa: F401  (hash_from_pickle_dump is re-exported)
+    hash_from_pickle_dump,
+    write_generated_src,
+)
 
 
 NUMBA_CACHE_PATH = config.base_compiledir / "numba"

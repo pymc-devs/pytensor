@@ -84,7 +84,7 @@ fn main() {
         .collect();
     // Outputs in memory the runtime allocates: it fills in their shapes and strides.
     let n_out = unsafe { (api.n_outputs)(f) };
-    let mut headers: Vec<(Vec<i64>, Vec<i64>)> = vec![];
+    let mut shapes_and_strides: Vec<(Vec<i64>, Vec<i64>)> = vec![];
     let mut dtypes = vec![];
     for o in 0..n_out {
         let mut info = PtTypeInfo {
@@ -94,10 +94,10 @@ fn main() {
         };
         assert_eq!(unsafe { (api.output_type)(f, o, &mut info) }, 0);
         let n = (info.ndim as usize).max(1);
-        headers.push((vec![0; n], vec![0; n]));
+        shapes_and_strides.push((vec![0; n], vec![0; n]));
         dtypes.push((info.dtype, info.ndim));
     }
-    let mut outputs: Vec<PtArray> = headers
+    let mut outputs: Vec<PtArray> = shapes_and_strides
         .iter_mut()
         .zip(&dtypes)
         .map(|((shape, strides), &(dtype, ndim))| PtArray {
@@ -114,23 +114,9 @@ fn main() {
     let session = unsafe { (api.session_new)(f) };
     let rc = unsafe { (api.call)(session, inputs.as_ptr(), outputs.as_mut_ptr()) };
     if rc != 0 {
-        // SAFETY: the error of the failed call, valid until the next one.
-        let e = unsafe { &*(api.last_error)(session) };
-        let text = |s: &pytensor_llvm_runtime::runtime::error::PtStr| {
-            // SAFETY: the API's strings are NUL-terminated.
-            unsafe { CStr::from_ptr(s.data) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        // SAFETY: a failed call's error has a site.
-        let site = unsafe { &*e.site };
-        eprintln!(
-            "{} in {}: {} {}",
-            text(&site.exception),
-            text(&site.origin),
-            text(&site.message),
-            text(&e.detail)
-        );
+        // SAFETY: the error of the failed call, NUL-terminated, valid until the next one.
+        let e = unsafe { CStr::from_ptr((api.last_error)(session)) };
+        eprintln!("{}", e.to_string_lossy());
         std::process::exit(1);
     }
     for (o, out) in outputs.iter().enumerate() {
