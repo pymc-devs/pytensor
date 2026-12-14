@@ -199,6 +199,17 @@ def test_softmax_stability(constructor, scipy_fn, mode):
     assert np.isnan(out[2:]).all()
 
 
+def test_softmax_large_integer_offset():
+    # A large common offset should leave the probabilities for adjacent logits unchanged.
+    x = vector("x", dtype="int64")
+    f = function([x], [softmax(x), log_softmax(x)])
+    probs, log_probs = f(np.array([2**53, 2**53 + 1], dtype="int64"))
+
+    shifted = np.array([-1.0, 0.0])
+    np.testing.assert_allclose(probs, scipy_softmax(shifted))
+    np.testing.assert_allclose(log_probs, scipy_log_softmax(shifted))
+
+
 @pytest.mark.parametrize("op", [logaddexp, xlogy, xlog1py])
 @pytest.mark.parametrize("floatX", ["float32", "float64"])
 @config.change_flags(cast_policy="numpy+floatX")
