@@ -3,7 +3,6 @@
 Author: Christof Angermueller <cangermueller@gmail.com>
 """
 
-from functools import reduce
 from pathlib import Path
 
 import numpy as np
@@ -184,14 +183,10 @@ class PyDotFormatter:
                     graph.add_node(pd_var)
 
                 edge_params = {}
-                if node.op.view_map and id in reduce(
-                    list.__add__, node.op.view_map.values(), []
-                ):
-                    edge_params["color"] = self.node_colors["output"]
-                elif node.op.destroy_map and id in reduce(
-                    list.__add__, node.op.destroy_map.values(), []
-                ):
+                if id in node.op.destroyed_inputs:
                     edge_params["color"] = "red"
+                elif any(id in inputs for inputs in node.op.view_map.values()):
+                    edge_params["color"] = self.node_colors["output"]
 
                 edge_label = vparams["dtype"]
                 if len(node.inputs) > 1:

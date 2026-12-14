@@ -7,7 +7,6 @@ have if it understood Scan's input categories.
 """
 
 from copy import copy
-from itertools import chain
 
 from pytensor.compile.ops import deep_copy_op
 from pytensor.graph.basic import Apply
@@ -163,23 +162,10 @@ class ScanInplaceOptimizer(GraphRewriter):
 
                 # If the input is not from an eligible allocation node, only
                 # attempt to be inplace on it if nothing else is currently inplace on it.
-                input_used_inplace = False
-                for c in fgraph.clients[inp]:
-                    client = c[0]
-
-                    # Get the indices of this client's inputs on which it operates inplace
-                    if client.op.destroy_map:
-                        # This flattens the content of destroy_map.values()
-                        # which is a list of lists
-                        inplace_inp_indices = chain.from_iterable(
-                            client.op.destroy_map.values()
-                        )
-
-                        if inp in (client.inputs[i] for i in inplace_inp_indices):
-                            input_used_inplace = True
-                            break
-
-                if not input_used_inplace:
+                if not any(
+                    idx in client.op.destroyed_inputs
+                    for client, idx in fgraph.clients[inp]
+                ):
                     out_indices.append(out_idx)
 
             if len(out_indices) == 0:

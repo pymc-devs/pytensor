@@ -2,6 +2,7 @@ import inspect
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -93,20 +94,50 @@ class Op(MetaObject):
 
     """
 
-    destroy_map: dict[int, list[int]] = {}
+    destroy_map: tuple[int, ...] | Mapping[int, Sequence[int]] = {}
     """
-    A ``dict`` that maps output indices to the input indices upon which they
-    operate in-place.
+    The input indices that the Op may overwrite. When using a tuple, declare
+    every output that may share storage with an input in :attr:`view_map`,
+    including outputs that reuse overwritten storage.
+
+    A legacy mapping from output indices to overwritten input indices also
+    declares that those outputs may alias the corresponding inputs.
 
     Examples
     ========
 
     .. code-block:: python
 
-        destroy_map = {0: [1]} # first output operates in-place on second input
-        destroy_map = {1: [0]} # second output operates in-place on first input
+        destroy_map = (1,)  # the second input may be overwritten
+        view_map = {0: [1]}  # the first output may share its storage
 
     """
+
+    @property
+    def destroyed_inputs(self) -> tuple[int, ...]:
+        """Input positions that the Op may overwrite."""
+        destroy_map = self.destroy_map
+        if not destroy_map:
+            return ()
+        if isinstance(destroy_map, tuple):
+            return destroy_map
+        return tuple(chain.from_iterable(destroy_map.values()))
+
+    @property
+    def output_aliases(self) -> Mapping[int, Sequence[int]]:
+        """Input positions that each output may share storage with."""
+        view_map = self.view_map
+        destroy_map = self.destroy_map
+        if not destroy_map or isinstance(destroy_map, tuple):
+            return view_map
+        if not view_map:
+            return destroy_map
+        aliases = {**destroy_map, **view_map}
+        for output in destroy_map.keys() & view_map.keys():
+            aliases[output] = tuple(
+                dict.fromkeys((*destroy_map[output], *view_map[output]))
+            )
+        return aliases
 
     itypes: Sequence["Type"] | None = None
     otypes: Sequence["Type"] | None = None

@@ -40,18 +40,18 @@ class SolveBase(Op):
             self.gufunc_signature = "(m,m),(m,n)->(m,n)"
         self.overwrite_a = overwrite_a
         self.overwrite_b = overwrite_b
-        destroy_map = {}
+        self._set_inplace_metadata()
+
+    def _set_inplace_metadata(self):
         if self.overwrite_a and self.overwrite_b:
-            # An output destroying two inputs is not yet supported
-            # destroy_map[0] = [0, 1]
             raise NotImplementedError(
-                "It's not yet possible to overwrite_a and overwrite_b simultaneously"
+                f"{type(self).__name__} must declare both overwritten inputs"
             )
-        elif self.overwrite_a:
-            destroy_map[0] = [0]
+        self.destroy_map = {}
+        if self.overwrite_a:
+            self.destroy_map[0] = [0]
         elif self.overwrite_b:
-            destroy_map[0] = [1]
-        self.destroy_map = destroy_map
+            self.destroy_map[0] = [1]
 
     def perform(self, node, inputs, outputs):
         raise NotImplementedError(

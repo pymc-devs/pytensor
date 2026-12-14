@@ -7,7 +7,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
-from functools import reduce, singledispatch
+from functools import singledispatch
 from io import StringIO
 from pathlib import Path
 from typing import Any, Literal, TextIO
@@ -2415,14 +2415,10 @@ def pydotprint(
             param = {}
             if label:
                 param["label"] = label
-            if node.op.view_map and idx in reduce(
-                list.__add__, node.op.view_map.values(), []
-            ):
-                param["color"] = colorCodes["Output"]
-            elif node.op.destroy_map and idx in reduce(
-                list.__add__, node.op.destroy_map.values(), []
-            ):
+            if idx in node.op.destroyed_inputs:
                 param["color"] = "red"
+            elif any(idx in inputs for inputs in node.op.view_map.values()):
+                param["color"] = colorCodes["Output"]
             if var.owner is None:
                 color = "green"
                 if isinstance(var, SharedVariable):

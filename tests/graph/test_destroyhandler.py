@@ -341,6 +341,52 @@ def test_multi_destroyers():
 
 
 @assertFailure_fast
+def test_destroyed_buffer_versions():
+    x, y, _ = inputs()
+    write = MyOp(2, "Write", dmap=(0,), vmap={0: [0], 1: [0]}, nout=2)
+    left, right = write(x, y)
+    old_read = sigmoid(transpose_view(x))
+    sibling_view = transpose_view(right)
+    sibling_read = sigmoid(sibling_view)
+    last_write = add_in_place(left, y)
+    graph = create_fgraph([x, y], [last_write, sibling_read, old_read])
+
+    orderings = graph.orderings()
+    assert old_read.owner in orderings[left.owner]
+    assert sibling_read.owner not in orderings[left.owner]
+    assert sibling_read.owner in orderings[last_write.owner]
+    assert graph.destroyers(x) == [left.owner]
+    assert graph.destroyers(right) == [last_write.owner]
+    assert not graph.destroyers(last_write)
+
+    with pytest.raises(InconsistencyError, match="cycles"):
+        graph.replace_validate(sibling_read, add(x, right))
+
+    assert graph.outputs[1] is sibling_read
+    assert graph.orderings() == orderings
+
+    checkpoint = graph.checkpoint()
+    graph.change_node_input(sibling_view.owner, 0, x)
+    graph.validate()
+    assert sibling_read.owner in graph.orderings()[left.owner]
+    assert sibling_read.owner not in graph.orderings().get(last_write.owner, ())
+    graph.revert(checkpoint)
+    assert graph.orderings() == orderings
+
+
+@assertFailure_fast
+def test_destroyed_inputs_without_aliased_outputs():
+    x, y, _ = inputs()
+    write = MyOp(2, "Write", dmap=(0, 1))(x, y)
+    read_x = sigmoid(x)
+    read_y = sigmoid(y)
+    graph = create_fgraph([x, y], [write, read_x, read_y])
+
+    assert set(graph.orderings()[write.owner]) == {read_x.owner, read_y.owner}
+    assert not graph.destroyers(write)
+
+
+@assertFailure_fast
 def test_multi_destroyers_through_views():
     x, y, z = inputs()
     e = dot(add(transpose_view(z), y), add(z, x))

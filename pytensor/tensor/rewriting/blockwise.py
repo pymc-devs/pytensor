@@ -319,14 +319,23 @@ class InplaceBlockwiseOptimizer(InplaceGraphOptimizer):
         allowed_inplace_inputs = [
             i for i, inp in enumerate(inputs) if inp in candidate_inputs
         ]
-        destroy_map = blockwise_op.core_op.inplace_on_inputs(
+        inplace_op = blockwise_op.core_op.inplace_on_inputs(
             allowed_inplace_inputs=allowed_inplace_inputs
-        ).destroy_map
+        )
+        destroy_map = inplace_op.destroy_map
 
         if not destroy_map:
             return []
 
         outputs = node.outputs
+        if isinstance(destroy_map, tuple):
+            outputs_by_input = {
+                i: outputs[o]
+                for o, indices in inplace_op.view_map.items()
+                for i in indices
+            }
+            # Plan by input, since overwriting scratch storage may produce no alias.
+            return [((i, outputs_by_input.get(i)), (i, inputs[i])) for i in destroy_map]
         return [
             ((out_idx, outputs[out_idx]), (inp_idx, inputs[inp_idx]))
             for out_idx, inp_idxs in destroy_map.items()
@@ -344,12 +353,12 @@ class InplaceBlockwiseOptimizer(InplaceGraphOptimizer):
             return node
 
         # Check Op is not trying to inplace on non-candidate inputs
-        for destroyed_inputs in inplace_core_op.destroy_map.values():
-            for destroyed_input in destroyed_inputs:
-                if destroyed_input not in allowed_inplace_inputs:
-                    raise ValueError(
-                        f"Op {blockwise_op.core_op} destroy_map does not respect allowed_inplace_inputs {allowed_inplace_inputs}"
-                    )
+        if any(
+            i not in allowed_inplace_inputs for i in inplace_core_op.destroyed_inputs
+        ):
+            raise ValueError(
+                f"Op {blockwise_op.core_op} destroy_map does not respect allowed_inplace_inputs {allowed_inplace_inputs}"
+            )
 
         # Recreate core_op with inplace
         inplace_blockwise_op = type(blockwise_op)(

@@ -653,17 +653,12 @@ class TestInplace:
             assert isinstance(op, Blockwise | BlockwiseWithCoreShape) and isinstance(
                 op.core_op, SolveBase
             )
-            if batched_A and not batched_b:
-                if solve_fn == solve:
-                    assert op.destroy_map == {0: [0]}
-                else:
-                    # SolveTriangular does not destroy A
-                    assert op.destroy_map == {}
-            else:
-                assert op.destroy_map == {0: [1]}
         else:
             assert isinstance(op, SolveBase)
-            assert op.destroy_map == {0: [1]}
+        overwrite_a = solve_fn == solve and (batched_A or not batched_b)
+        overwrite_b = batched_b or not batched_A
+        expected = ((0,) if overwrite_a else ()) + ((1,) if overwrite_b else ())
+        assert op.destroyed_inputs == expected
 
         # We test with an F_CONTIGUOUS (core) A as only that will be destroyed by scipy
         rng = np.random.default_rng(
@@ -690,8 +685,8 @@ class TestInplace:
         )
 
         # Confirm input was destroyed
-        assert (A_val == A_val_copy).all() == (op.destroy_map.get(0, None) != [0])
-        assert (b_val == b_val_copy).all() == (op.destroy_map.get(0, None) != [1])
+        assert (A_val == A_val_copy).all() == (not overwrite_a)
+        assert (b_val == b_val_copy).all() == (not overwrite_b)
 
 
 def test_gradient_mixed_discrete_output_core_op():
@@ -818,6 +813,35 @@ def test_partial_inplace():
     add_supervisor_to_fgraph(fgraph, [In(inp, mutable=True) for inp in fgraph.inputs])
     rewrite_graph(fgraph, include=("inplace",))
     assert fgraph.outputs[0].owner.op.destroy_map == {1: [1]}
+
+
+def test_inplace_scratch_inputs():
+    class ScratchOp(Op):
+        __props__ = ("destroy_map",)
+
+        def __init__(self, destroy_map=()):
+            self.destroy_map = destroy_map
+
+        def inplace_on_inputs(self, allowed_inplace_inputs):
+            return type(self)(tuple(allowed_inplace_inputs))
+
+        def make_node(self, x, y):
+            return Apply(self, [x, y], [x.type()])
+
+        def perform(self, node, inputs, outputs):
+            outputs[0][0] = inputs[0] + inputs[1]
+            for i in self.destroy_map:
+                inputs[i].fill(0)
+
+    x, y = matrices("xy")
+    out = Blockwise(ScratchOp(), signature="(m),(m)->(m)")(x, y)
+    fgraph = FunctionGraph([x, y], [out])
+    add_supervisor_to_fgraph(fgraph, [In(inp, mutable=True) for inp in fgraph.inputs])
+    rewrite_graph(fgraph, include=("inplace",))
+
+    op = fgraph.outputs[0].owner.op
+    assert op.destroy_map == (0, 1)
+    assert not op.output_aliases
 
 
 def test_eig_blockwise():

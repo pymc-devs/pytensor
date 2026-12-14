@@ -1,7 +1,6 @@
 """View, alias, and destroy handling for compiled functions."""
 
 from collections.abc import Sequence
-from itertools import chain
 
 from pytensor.compile.io import SymbolicInput
 from pytensor.compile.ops import deep_copy_op, view_op
@@ -20,10 +19,8 @@ def alias_root(v):
     """
     if v.owner is None:
         return v
-    vmap = v.owner.op.view_map
-    dmap = v.owner.op.destroy_map
     outpos = v.owner.outputs.index(v)
-    v_views = vmap.get(outpos, []) + dmap.get(outpos, [])
+    v_views = v.owner.op.output_aliases.get(outpos, ())
     if len(v_views) > 1:
         raise NotImplementedError(
             f"{v} is a view/destroyed version of more then one inputs. "
@@ -44,9 +41,7 @@ def view_tree_set(fgraph, v, treeset):
     """
     treeset.add(v)
     for cl, v_input_pos_to_cl in fgraph.clients[v]:
-        vmap = cl.op.view_map
-        dmap = cl.op.destroy_map
-        for opos, iposlist in chain(vmap.items(), dmap.items()):
+        for opos, iposlist in cl.op.output_aliases.items():
             if v_input_pos_to_cl in iposlist:
                 if cl.outputs[opos] not in treeset:
                     view_tree_set(fgraph, cl.outputs[opos], treeset)

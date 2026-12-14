@@ -463,7 +463,7 @@ def raise_with_op(
                         total_size_inputs += sz
                     else:
                         # If it is a view, don't count it twice.
-                        vmap = k.owner.op.view_map
+                        vmap = k.owner.op.output_aliases
                         if vmap:
                             out_idx = k.owner.outputs.index(k)
                             data = storage_map[k][0]
@@ -471,21 +471,6 @@ def raise_with_op(
                                 assert len(vmap[out_idx]) == 1
                                 input_data = storage_map[
                                     k.owner.inputs[vmap[out_idx][0]]
-                                ][0]
-                                if k.type.may_share_memory(data, input_data):
-                                    total_size -= sz
-                        # If it is a destroyed input, the input
-                        # shouldn't be in the storage_map anymore
-                        # except if there is a special flag used. So
-                        # we still must check it.
-                        dmap = k.owner.op.destroy_map
-                        if dmap:
-                            out_idx = k.owner.outputs.index(k)
-                            data = storage_map[k][0]
-                            if out_idx in dmap:
-                                assert len(dmap[out_idx]) == 1
-                                input_data = storage_map[
-                                    k.owner.inputs[dmap[out_idx][0]]
                                 ][0]
                                 if k.type.may_share_memory(data, input_data):
                                     total_size -= sz

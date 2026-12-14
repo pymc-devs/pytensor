@@ -88,8 +88,10 @@ def rewrite_inner_graph(fgraph, match, rewrite):
             key = (
                 inner_op,
                 tuple(i.type for i in inner_node.inputs),
-                tuple((o, tuple(v)) for o, v in sorted(inner_op.destroy_map.items())),
-                tuple((o, tuple(v)) for o, v in sorted(inner_op.view_map.items())),
+                tuple(sorted(inner_op.destroyed_inputs)),
+                tuple(
+                    (o, tuple(v)) for o, v in sorted(inner_op.output_aliases.items())
+                ),
             )
             groups[key].append(node)
             node_meta[node] = meta

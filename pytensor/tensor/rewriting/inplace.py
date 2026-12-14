@@ -21,8 +21,15 @@ from pytensor.tensor.variable import TensorVariable
 
 
 def _root_and_readers(fgraph, var):
-    """The variable `var` views (its root) and the nodes that read the root or a view of it."""
-    view_i, view_o = fgraph.destroy_handler.view_i, fgraph.destroy_handler.view_o
+    """The representative and readers of `var`'s buffer version."""
+    destroy_handler = fgraph.destroy_handler
+    droot, impact, _ = destroy_handler.refresh_droot_impact()
+    if var in droot:
+        root = droot[var]
+        readers = {c for v in impact[root] for c, _ in fgraph.clients[v]}
+        return root, readers
+
+    view_i, view_o = destroy_handler.view_i, destroy_handler.view_o
     while var in view_i:
         var = view_i[var]
     tree, readers = [var], set()
@@ -51,6 +58,14 @@ def _descendants(fgraph, node):
     return seen
 
 
+def _matches_inplace_pattern(op, pattern):
+    if isinstance(op.destroy_map, tuple):
+        return set(op.destroy_map) == {
+            i for indices in pattern.values() for i in indices
+        }
+    return op.destroy_map == pattern
+
+
 class InplaceGraphOptimizer(GraphRewriter):
     op: type[Op]
 
@@ -60,7 +75,7 @@ class InplaceGraphOptimizer(GraphRewriter):
     @abc.abstractmethod
     def filter_candidate_pairs(
         self, fgraph: FunctionGraph, node: Apply, protected_inputs: Sequence[Variable]
-    ) -> Sequence[tuple[tuple[int, Variable], tuple[int, Variable]]]:
+    ) -> Sequence[tuple[tuple[int, Variable | None], tuple[int, Variable]]]:
         pass
 
     @abc.abstractmethod
@@ -95,9 +110,10 @@ class InplaceGraphOptimizer(GraphRewriter):
         Parameters
         ----------
         candidate_pairs
-            Pre-filtered and sorted list of ``((out_idx, out), (in_idx, inp))``
-            pairs. If None, computed from ``filter_candidate_pairs`` using
-            the standard protections plus ``extra_protected_inputs``.
+            Pre-filtered and sorted list of ``((slot, out), (in_idx, inp))`` pairs.
+            ``slot`` identifies the placement and ``out`` is its associated
+            output, if any. If None, compute the pairs with
+            ``filter_candidate_pairs`` and the usual input protections.
         extra_protected_inputs
             Additional variables that must not be used as in-place targets,
             only used when ``candidate_pairs`` is None.
@@ -135,7 +151,7 @@ class InplaceGraphOptimizer(GraphRewriter):
                 tried_inputs.add(i)
 
         inplace_node = self.create_inplace_node(node, inplace_pattern)
-        if inplace_node.op.destroy_map == inplace_pattern:
+        if _matches_inplace_pattern(inplace_node.op, inplace_pattern):
             replacements = tuple(zip(node.outputs, inplace_node.outputs))
             try:
                 fgraph.replace_all_validate(replacements, reason=reason)
@@ -160,7 +176,7 @@ class InplaceGraphOptimizer(GraphRewriter):
                     continue
 
                 inplace_node = self.create_inplace_node(node, inplace_pattern)
-                if inplace_node.op.destroy_map != inplace_pattern:
+                if not _matches_inplace_pattern(inplace_node.op, inplace_pattern):
                     # This Op can't respect this partial inplace pattern,
                     # We assume it can't support any other cases
                     break
@@ -292,7 +308,7 @@ class InplaceGraphOptimizer(GraphRewriter):
                 for n, _, p in batch
             ]
             if any(
-                new.op.destroy_map != {o: [i] for o, i in p.items()}
+                not _matches_inplace_pattern(new.op, {o: [i] for o, i in p.items()})
                 for new, (_, _, p) in zip(new_nodes, batch)
             ):
                 return False

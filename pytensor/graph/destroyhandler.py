@@ -4,8 +4,8 @@ and inplace operations.
 
 """
 
-import itertools
-from collections import deque
+from collections import defaultdict, deque
+from itertools import chain
 
 from pytensor.configdefaults import config
 from pytensor.graph.basic import Constant
@@ -176,48 +176,51 @@ def _contains_cycle(fgraph, orderings):
 
 
 def _build_droot_impact(destroy_handler):
-    droot = {}  # destroyed view + nonview variables -> foundation
-    impact = {}  # destroyed nonview variable -> it + all views of it
-    root_destroyer = {}  # root -> destroyer apply
+    if not destroy_handler._destroying_apps:
+        return {}, {}, {}
 
-    for app in destroy_handler._destroying_apps:
-        for input_idx_list in app.op.destroy_map.values():
-            if len(input_idx_list) != 1:
-                raise NotImplementedError()
-            input_idx = input_idx_list[0]
-            input = app.inputs[input_idx]
+    view_i, view_o = destroy_handler.view_i, destroy_handler.view_o
+    buffer_roots = {}
+    writes_by_buffer = defaultdict(set)
+    writes = []
+    for app, destroyed_inputs in destroy_handler._destroying_apps.items():
+        for input_idx in destroyed_inputs:
+            inp = app.inputs[input_idx]
+            buffer = inp
+            path = []
+            while buffer not in buffer_roots and buffer in view_i:
+                buffer_roots[buffer] = None
+                path.append(buffer)
+                buffer = view_i[buffer]
+            buffer = buffer_roots.get(buffer, buffer)
+            if buffer is None:
+                raise InconsistencyError("View graph contains cycles")
+            for view in path:
+                buffer_roots[view] = buffer
+            writes_by_buffer[buffer].add(app)
+            writes.append((app, inp))
 
-            # Find non-view variable which is ultimately viewed by input.
-            view_i = destroy_handler.view_i
-            _r = input
-            while _r is not None:
-                r = _r
-                _r = view_i.get(r)
-            input_root = r
+    droot = {}
+    impact = defaultdict(list)
+    for buffer, writers in writes_by_buffer.items():
+        post_write_versions = {}
+        views = deque([(buffer, buffer)])
+        while views:
+            var, version = views.popleft()
+            if var.owner in writers:
+                # All of a writer's aliases of this buffer expose the new value.
+                version = post_write_versions.setdefault(var.owner, var)
+            droot[var] = version
+            impact[version].append(var)
+            for view in view_o.get(var, ()):
+                views.append((view, version))
 
-            if input_root in droot:
-                raise InconsistencyError(f"Multiple destroyers of {input_root}")
-            droot[input_root] = input_root
-            root_destroyer[input_root] = app
-
-            # The code here add all the variables that are views of r into
-            # an OrderedSet input_impact
-            input_impact = OrderedSet()
-
-            q = deque()
-            q.append(input_root)
-            while len(q) > 0:
-                v = q.popleft()
-                for n in destroy_handler.view_o.get(v, []):
-                    input_impact.add(n)
-                    q.append(n)
-
-            for v in input_impact:
-                assert v not in droot
-                droot[v] = input_root
-
-            impact[input_root] = input_impact
-            impact[input_root].add(input_root)
+    root_destroyer = {}
+    for app, inp in writes:
+        version = droot[inp]
+        if version in root_destroyer:
+            raise InconsistencyError(f"Multiple destroyers of {version}")
+        root_destroyer[version] = app
 
     return droot, impact, root_destroyer
 
@@ -237,14 +240,16 @@ def inplace_candidates(fgraph, inputs, protected_inputs=None):
         from pytensor.compile.aliasing import Supervisor
 
         protected_inputs = set(
-            itertools.chain.from_iterable(
+            chain.from_iterable(
                 f.protected for f in fgraph._features if isinstance(f, Supervisor)
             )
         )
         protected_inputs.update(fgraph.outputs)
 
     has_destroyers = fgraph.has_destroyers
-    view_i = fgraph.destroy_handler.view_i
+    destroy_handler = fgraph.destroy_handler
+    view_i = destroy_handler.view_i
+    droot, impact, _ = destroy_handler.refresh_droot_impact()
     candidate_roots = {}
     candidate_inputs = []
     for inp in inputs:
@@ -255,13 +260,17 @@ def inplace_candidates(fgraph, inputs, protected_inputs=None):
         # Find the root of the view chain, and while traversing check if it passes on any protected inputs.
         view_of_protected = False
         root = inp
-        try:
+        if root in droot:
+            root = droot[root]
+            view_of_protected = not protected_inputs.isdisjoint(impact[root])
+        else:
             while True:
                 if root in protected_inputs:
                     view_of_protected = True
-                root = view_i[root]
-        except KeyError:
-            pass
+                parent = view_i.get(root)
+                if parent is None:
+                    break
+                root = parent
 
         if root in candidate_roots:
             # Another input views on the same root, we can't destroy either
@@ -283,41 +292,10 @@ class DestroyHandler(Bookkeeper):
     The DestroyHandler class detects when a graph is impossible to evaluate
     because of aliasing and destructive operations.
 
-    Several data structures are used to do this.
-
-    An Op can use its view_map property to declare that an output may be
-    aliased to an input. If that output is destroyed, the input is also
-    considered to be destroyed. The view_maps of several Ops can feed into
-    one another and form a directed graph. The consequence of destroying any
-    variable in such a graph is that all variables in the graph must be
-    considered to be destroyed, because they could all be referring to the
-    same underlying storage.
-
-    In the current implementation, that graph is a tree, and the root of that
-    tree is called the foundation.
-
-    TODO: why "in the current implementation" ? is there another implementation
-          planned?
-    TODO: why is the graph a tree? isn't it possible that one variable could
-          be aliased to many variables? for example, don't switch and ifelse
-          have to do this?
-
-    The original DestroyHandler (if 0'ed out above) computed several data
-    structures from scratch each time it was asked to validate the graph.
-    Because this happens potentially thousands of times and each graph to
-    validate is extremely similar to the previous one, computing the
-    data structures from scratch repeatedly was wasteful and resulted in
-    high compile times for large graphs.
-
-    This implementation computes the data structures once at initialization
-    and then incrementally updates them.
-
-    It is a work in progress. The following data structures have been
-    converted to use the incremental strategy:
-        <none>
-
-    The following data structures remain to be converted:
-        <unknown>
+    ``view_i`` and ``view_o`` track physical aliases, with one source per output.
+    A writer must run after every other reader of the value it overwrites.
+    Its outputs that alias the buffer begin a new version, with their own
+    readers and potential writer.
 
     """
 
@@ -327,31 +305,11 @@ class DestroyHandler(Bookkeeper):
         self.fgraph = None
         self.do_imports_on_attach = do_imports_on_attach
 
-        """
-        Maps every variable in the graph to its "foundation" (deepest
-        ancestor in view chain).
-        TODO: change name to var_to_vroot.
-
-        """
+        # Variables in buffers touched by writes -> their version representative.
         self.droot = {}
-
-        """
-        Maps a variable to all variables that are indirect or direct views of it
-        (including itself) essentially the inverse of droot.
-        TODO: do all variables appear in this dict, or only those that are
-              foundations?
-        TODO: do only destroyed variables go in here? one old docstring said so.
-        TODO: rename to x_to_views after reverse engineering what x is
-
-        """
+        # Version representative -> all variables of that version.
         self.impact = {}
-
-        """
-        If a var is destroyed, then this dict will map
-        droot[var] to the apply node that destroyed var
-        TODO: rename to vroot_to_destroyer
-
-        """
+        # Overwritten version representative -> its writer.
         self.root_destroyer = {}
         if algo is None:
             algo = config.cycle_detection
@@ -360,6 +318,16 @@ class DestroyHandler(Bookkeeper):
 
     def clone(self):
         return type(self)(self.do_imports_on_attach, self.algo)
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if isinstance(state.get("_destroying_apps"), OrderedSet):
+            self._destroying_apps = {
+                app: app.op.destroyed_inputs for app in self._destroying_apps
+            }
+            for app in self._destroying_apps:
+                self._add_aliases(app)
+            self.stale_droot = True
 
     def on_attach(self, fgraph):
         """
@@ -390,7 +358,7 @@ class DestroyHandler(Bookkeeper):
 
         fgraph.destroy_handler = self
         self.fgraph = fgraph
-        self._destroying_apps = OrderedSet()
+        self._destroying_apps = {}
         self.view_i = {}
         self.view_o = {}
         self.clients = {}
@@ -419,8 +387,7 @@ class DestroyHandler(Bookkeeper):
 
         def recursive_destroys_finder(protected_var):
             for app, idx in fgraph.clients[protected_var]:
-                destroy_maps = app.op.destroy_map.values()
-                if idx in [dmap for sublist in destroy_maps for dmap in sublist]:
+                if idx in app.op.destroyed_inputs:
                     return True
                 for var_idx in app.op.view_map:
                     if idx in app.op.view_map[var_idx]:
@@ -436,7 +403,7 @@ class DestroyHandler(Bookkeeper):
     def refresh_droot_impact(self):
         """
         Makes sure self.droot, self.impact, and self.root_destroyer are up to
-        date, and returns them (see docstrings for these properties above).
+        date, and returns them.
 
         """
         if self.stale_droot:
@@ -466,13 +433,7 @@ class DestroyHandler(Bookkeeper):
         - Allow sequence of view.
         - But don't allow to destroy view
         """
-        dm = app.op.destroy_map
-        if not dm:
-            return
-        inputs = set(
-            itertools.chain.from_iterable(dm.values())
-        )  # list of app's destroyed inputs
-        for inp_idx in inputs:
+        for inp_idx in app.op.destroyed_inputs:
             inp = app.inputs[inp_idx]
             if getattr(inp.tag, "indestructible", False) or isinstance(inp, Constant):
                 self.fail_validate[app] = InconsistencyError(
@@ -485,25 +446,10 @@ class DestroyHandler(Bookkeeper):
             elif inp.owner:
                 app2 = inp.owner
                 inp_idx2 = app2.outputs.index(inp)
-                v = app2.op.view_map
-                d = app2.op.destroy_map
-                if v:
-                    v = v.get(inp_idx2, [])
-                    if len(v) > 0:
-                        self.fail_validate[app] = InconsistencyError(
-                            "Destroyed variable has view_map. " + str(reason)
-                        )
-                elif d:
-                    d = d.get(inp_idx2, [])
-                    if len(d) > 0:
-                        self.fail_validate[app] = InconsistencyError(
-                            "Destroyed variable has destroy_map. " + str(reason)
-                        )
-
-                # These 2 assertions are commented since this function is called so many times
-                # but they should be true.
-                # assert len(v) <= 1
-                # assert len(d) <= 1
+                if inp_idx2 in app2.op.output_aliases:
+                    self.fail_validate[app] = InconsistencyError(
+                        "Destroyed variable is an alias. " + str(reason)
+                    )
 
     def on_import(self, fgraph, app, reason):
         """
@@ -516,23 +462,13 @@ class DestroyHandler(Bookkeeper):
         # print 'DH IMPORT', app, id(app), id(self), len(self.debug_all_apps)
 
         # If it's a destructive op, add it to our watch list
-        dmap = app.op.destroy_map
-        vmap = app.op.view_map
-        if dmap:
-            self._destroying_apps.add(app)
+        destroyed_inputs = app.op.destroyed_inputs
+        if destroyed_inputs:
+            self._destroying_apps[app] = destroyed_inputs
             if self.algo == "fast":
                 self.fast_destroy(fgraph, app, reason)
 
-        # add this symbol to the forward and backward maps
-        for o_idx, i_idx_list in vmap.items():
-            if len(i_idx_list) > 1:
-                raise NotImplementedError(
-                    "destroying this output invalidates multiple inputs", (app.op)
-                )
-            o = app.outputs[o_idx]
-            i = app.inputs[i_idx_list[0]]
-            self.view_i[o] = i
-            self.view_o.setdefault(i, OrderedSet()).add(o)
+        self._add_aliases(app)
 
         # update self.clients
         for i, input in enumerate(app.inputs):
@@ -543,6 +479,17 @@ class DestroyHandler(Bookkeeper):
             self.clients.setdefault(output, {})
 
         self.stale_droot = True
+
+    def _add_aliases(self, app):
+        for o_idx, i_idx_list in app.op.output_aliases.items():
+            if len(i_idx_list) > 1:
+                raise NotImplementedError(
+                    "destroying this output invalidates multiple inputs", app.op
+                )
+            o = app.outputs[o_idx]
+            i = app.inputs[i_idx_list[0]]
+            self.view_i[o] = i
+            self.view_o.setdefault(i, OrderedSet()).add(o)
 
     def on_prune(self, fgraph, app, reason):
         """
@@ -557,15 +504,14 @@ class DestroyHandler(Bookkeeper):
         for input in set(app.inputs):
             del self.clients[input][app]
 
-        if app.op.destroy_map:
-            self._destroying_apps.remove(app)
+        self._destroying_apps.pop(app, None)
 
         # Note: leaving empty client dictionaries in the struct.
         # Why? It's a pain to remove them. I think they aren't doing any harm, they will be
         # deleted on_detach().
 
         # UPDATE self.view_i, self.view_o
-        for o_idx, i_idx_list in app.op.view_map.items():
+        for o_idx, i_idx_list in app.op.output_aliases.items():
             if len(i_idx_list) > 1:
                 # destroying this output invalidates multiple inputs
                 raise NotImplementedError()
@@ -604,7 +550,7 @@ class DestroyHandler(Bookkeeper):
             self.clients[new_r][app] += 1
 
             # UPDATE self.view_i, self.view_o
-            for o_idx, i_idx_list in app.op.view_map.items():
+            for o_idx, i_idx_list in app.op.output_aliases.items():
                 if len(i_idx_list) > 1:
                     # destroying this output invalidates multiple inputs
                     raise NotImplementedError()
@@ -690,12 +636,13 @@ class DestroyHandler(Bookkeeper):
             # BUILD DATA STRUCTURES
             # CHECK for multiple destructions during construction of variables
 
-            droot, impact, __ignore = self.refresh_droot_impact()
+            droot, impact, root_destroyer = self.refresh_droot_impact()
 
             # check for destruction of constants
             illegal_destroy = [
                 r
-                for r in droot
+                for version in root_destroyer
+                for r in impact[version]
                 if getattr(r.tag, "indestructible", False) or isinstance(r, Constant)
             ]
             if illegal_destroy:
@@ -704,15 +651,13 @@ class DestroyHandler(Bookkeeper):
                 )
 
             # add destroyed variable clients as computational dependencies
-            for app in self._destroying_apps:
+            for app, destroyed_inputs in self._destroying_apps.items():
                 # keep track of clients that should run before the current Apply
                 root_clients = set_type()
                 # for each destroyed input...
-                for input_idx_list in app.op.destroy_map.values():
-                    destroyed_idx = input_idx_list[0]
+                for destroyed_idx in destroyed_inputs:
                     destroyed_variable = app.inputs[destroyed_idx]
                     root = droot[destroyed_variable]
-                    root_impact = impact[root]
                     # we generally want to put all clients of things which depend on root
                     # as pre-requisites of app.
                     # But, app is itself one such client!
@@ -764,7 +709,7 @@ class DestroyHandler(Bookkeeper):
                     for i, input in enumerate(app.inputs):
                         if i in ignored:
                             continue
-                        if input in root_impact and (
+                        if droot.get(input) is root and (
                             i not in tolerated or input is not destroyed_variable
                         ):
                             raise InconsistencyError(
@@ -773,11 +718,8 @@ class DestroyHandler(Bookkeeper):
 
                     # add the rule: app must be preceded by all other Apply instances that
                     # depend on destroyed_input
-                    for r in root_impact:
-                        assert not [a for a, c in self.clients[r].items() if not c]
-                        root_clients.update(
-                            [a for a, c in self.clients[r].items() if c]
-                        )
+                    for r in impact[root]:
+                        root_clients.update(self.clients[r])
 
                 # app itself is a client of the destroyed inputs,
                 # but should not run before itself
