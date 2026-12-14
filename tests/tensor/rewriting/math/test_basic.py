@@ -2684,6 +2684,23 @@ class TestLocalErfc:
         f = function([x], erfc(-1.0 * x) + (-1), mode=self.mode)
         assert [n.op for n in f.maker.fgraph.toposort()] == [erf]
 
+    def test_unsigned_integer_negation(self):
+        x = scalar("x", dtype="uint8")
+        outputs = [1 + erf(x), -1 + erfc(-x)]
+        result = RewriteTester(
+            [x], outputs, include=("canonicalize", "stabilize", "specialize")
+        )
+        result.assert_graph(*outputs)
+
+    def test_complex_erf(self):
+        x = scalar("x", dtype="complex64")
+        outputs = [1 + erf(x), 1 - erf(x), -1 + erf(x)]
+        with config.change_flags(on_opt_error="raise"):
+            result = RewriteTester(
+                [x], outputs, include=("canonicalize", "stabilize", "specialize")
+            )
+        result.assert_graph(*outputs)
+
     def test_local_log_erfc(self):
         val = [-30, -27, -26, -11, -10, -3, -2, -1, 0, 1, 2, 3, 10, 11, 26, 27, 28, 30]
         if config.mode in ["DebugMode", "DEBUG_MODE", "FAST_COMPILE"]:
@@ -4685,6 +4702,13 @@ def test_logdiffexp_stabilization():
         f([[-np.inf, -np.inf, -1]], [[-1, -np.inf, -np.inf]]),
         [[np.nan, -np.inf, -1]],
     )
+
+    # The difference y - x would wrap in uint8.
+    x = scalar("x", dtype="uint8")
+    y = scalar("y", dtype="uint8")
+    out = log(exp(x) - exp(y))
+    result = RewriteTester([x, y], [out], include="stabilize")
+    result.assert_graph(out)
 
 
 def test_polygamma_specialization():
