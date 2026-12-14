@@ -115,7 +115,6 @@ from pytensor.tensor.rewriting.math.basic import (
     local_log_sqrt_sqr,
     local_mul_canonizer,
     local_mul_switch_sink,
-    local_neg_to_mul,
     local_reduce_broadcastable,
     local_reduce_chain,
     local_sum_prod_of_mul_or_div,
@@ -266,6 +265,31 @@ class TestGreedyDistribute:
 
 class TestAlgebraicCanonizer:
     x, y, z = matrices("xyz")
+
+    def test_nested_quotients(self):
+        # Previously, canceling w in (x * w) / y / z / w produced x / (y * z),
+        # but x / y / z alone stayed nested. Use the same form in both cases.
+        # Neither grouping is uniformly more stable in floating point. Either
+        # x / y or y * z can overflow while the other stays finite.
+        x, y, z, w = pt.dscalars("x", "y", "z", "w")
+        result = RewriteTester([x, y, z], [x / y / z])
+        result.assert_graph(x / (y * z))
+        result.assert_eval(2.0, 3.0, 4.0)
+        # Here x / y overflows, while y * z is 1.
+        result.assert_allclose([1e200, 1e-200, 1e200], [1e200])
+
+        outputs = [
+            x / (y / z),
+            (x / y) * (z / w),
+            w * ((x * y) / z) / z,
+        ]
+        result = RewriteTester([x, y, z, w], outputs)
+        result.assert_graph(
+            (x * z) / y,
+            (x * z) / (y * w),
+            pt.mul(w, x, y) / (z * z),
+        )
+        result.assert_eval(2.0, 3.0, 4.0, 5.0)
 
     @pytest.mark.parametrize(
         "e, exp_g",
@@ -1510,24 +1534,30 @@ class TestLocalUselessElemwiseComparison:
         assert check_stack_trace(f, ops_to_check="last")
 
 
-class TestLocalNegToMul:
-    """`neg(x)` becomes a multiplication by -1, already in canonical form."""
+class TestMulCanonizerNegation:
+    """Keep a single negation outside products and quotients."""
 
-    def test_neg_of_neg(self):
-        x = matrix("x")
-        assert rewrite_graph(-(-x), include=("canonicalize",)) is x
+    def test_negation_is_canonical(self):
+        x, y = pt.dscalars("x", "y")
+        result = RewriteTester(
+            [x, y],
+            [-x, -(-x), -1.0 * x, (-x * y) / y, x / (-y)],
+            include=("canonicalize",),
+        )
+        result.assert_graph(-x, x, -x, -x, -(x / y))
 
-    def test_neg_of_mul_absorbs_constant(self):
-        """neg(mul(c, x)) -> mul(-c, x), rather than mul(-1, mul(c, x))."""
-        x = matrix("x")
-        out = rewrite_graph(-(2.0 * x), include=("canonicalize",))
+    def test_broadcast_negation_is_canonical(self):
+        x = pt.dvector("x")
+        a, b = pt.dscalars("a", "b")
+        result = RewriteTester([x, a, b], [-a / x, -x / (a * b)])
+        result.assert_graph(-(a[None] / x), -(x / (a[None] * b[None])))
+        result.assert_eval(np.array([1.0, 2.0]), 3.0, 4.0)
 
-        assert isinstance(out.owner.op, Elemwise)
-        assert isinstance(out.owner.op.scalar_op, ps.Mul)
-        # Just the negated constant and `x` -- no leftover -1 factor.
-        assert len(out.owner.inputs) == 2
-        [const] = [i for i in out.owner.inputs if isinstance(i, TensorConstant)]
-        assert np.all(const.data == -2.0)
+    def test_neg_of_mul_preserves_product(self):
+        x, y = pt.dmatrices("xy")
+        negative = -(x * y)
+        result = RewriteTester([x, y], [negative, -x * y, pt.mul(-1.0, x, y), -2.0 * x])
+        result.assert_graph(negative, negative, negative, -(pt.constant([[2.0]]) * x))
 
     @pytest.mark.parametrize("dtype, value", [("uint8", 2), ("int8", -128)])
     def test_neg_of_mul_wrapping_int_constant(self, dtype, value):
@@ -1536,50 +1566,34 @@ class TestLocalNegToMul:
         Negating uint8(2) wraps to 254 and negating int8(-128) wraps to -128,
         neither of which is the negation under the wider output dtype.
         """
-        x = pt.vector("x")  # float64
+        x = pt.dvector("x")
         c = pt.constant(np.array([value], dtype=dtype))
 
-        result = RewriteTester(
-            [x], [-pt.mul(c, x)], include=None, custom_rewrite=local_neg_to_mul
-        )
-        result.assert_graph(pt.mul(np.array(-1.0), c, x))
+        result = RewriteTester([x], [-pt.mul(c, x)], include=("canonicalize",))
+        product = pt.mul(pt.constant([abs(float(value))], dtype=x.dtype), x)
+        result.assert_graph(-product if value > 0 else product)
         result.assert_eval(np.array([1.0, 2.0]))
 
-    def test_neg_of_mul_same_int_dtype_folds(self):
-        """Same-dtype integer constants wrap consistently, so the fold fires."""
+    def test_integer_negation_stays_unary(self):
         x = pt.vector("x", dtype="int8")
+        y = pt.vector("y", dtype="float64")
         c = pt.constant(np.array([3], dtype="int8"))
+        outputs = [-pt.mul(c, x), pt.mul(-x, y)]
 
         result = RewriteTester(
-            [x], [-pt.mul(c, x)], include=None, custom_rewrite=local_neg_to_mul
+            [x, y], outputs, include=None, custom_rewrite=local_mul_canonizer
         )
-        result.assert_graph(pt.mul(pt.constant(np.array([-3], dtype="int8")), x))
-        result.assert_eval(np.array([1, 2], dtype="int8"))
-
-    def test_neg_of_mul_stays_flat(self):
-        """neg(mul(x, y)) -> mul(-1, x, y), rather than mul(-1, mul(x, y))."""
-        x, y = matrices("xy")
-        out = rewrite_graph(-(x * y), include=("canonicalize",))
-
-        assert isinstance(out.owner.op, Elemwise)
-        assert isinstance(out.owner.op.scalar_op, ps.Mul)
-        assert len(out.owner.inputs) == 3
-        assert not any(
-            var.owner is not None
-            and isinstance(var.owner.op, Elemwise)
-            and isinstance(var.owner.op.scalar_op, ps.Mul)
-            for var in out.owner.inputs
-        )
+        result.assert_graph(*outputs)
 
     def test_values(self):
         x, y = matrices("xy")
-        xv = np.random.random((3, 3))
-        yv = np.random.random((3, 3))
-        f = function([x, y], [-(-x), -(2.0 * x), -(x * y)])
-        neg_neg, neg_mul_const, neg_mul = f(xv, yv)
-        np.testing.assert_allclose(neg_neg, xv)
-        np.testing.assert_allclose(neg_mul_const, -2.0 * xv)
-        np.testing.assert_allclose(neg_mul, -(xv * yv))
+        xv = np.random.random((3, 3)).astype(x.dtype)
+        yv = np.random.random((3, 3)).astype(y.dtype)
+        outputs = [-(-x), -(2.0 * x), -(x * y), (-x) * (-y), x / (-y)]
+        f = function([x, y], outputs)
+        np.testing.assert_allclose(
+            f(xv, yv), [xv, -2.0 * xv, -(xv * yv), xv * yv, -(xv / yv)]
+        )
 
 
 def test_local_mul_specialize():
@@ -1587,7 +1601,7 @@ def test_local_mul_specialize():
     if mode == "FAST_COMPILE":
         mode = "FAST_RUN"
     mode = get_mode(mode)
-    mode = mode.excluding("fusion")
+    mode = mode.excluding("fusion", "inplace")
 
     v = vector()
     m = vector()
@@ -1606,7 +1620,7 @@ def test_local_mul_specialize():
 
     f = function([v, m], v * 1 * (-m), mode=mode)
     nodes = [node.op for node in f.maker.fgraph.toposort()]
-    assert nodes == [mul]
+    assert nodes == [mul, neg]
 
     f = function([v, m], v * 0 * (-m), mode=mode)
     nodes = [node.op for node in f.maker.fgraph.toposort()]
@@ -1618,7 +1632,7 @@ def test_local_mul_specialize():
 
     f = function([v, m], v * (-1) * m, mode=mode)
     nodes = [node.op for node in f.maker.fgraph.toposort()]
-    assert nodes == [mul]
+    assert nodes == [mul, neg]
 
 
 def speed_local_pow_specialize_range():
@@ -2775,19 +2789,20 @@ class TestLocalErfc:
         log_erfc_grad = pytensor.gradient.grad(log(erfc(x)).sum(), x)
         f = function([x], log_erfc_grad, mode=mode)
 
-        # The resulting graph should be `mul(switch(...), y)`
-        assert f.maker.fgraph.outputs[0].owner.op == mul
-        assert f.maker.fgraph.outputs[0].owner.inputs[0].owner.op == switch
-        assert all(np.isfinite(f(val)))
-        assert f.maker.fgraph.outputs[0].dtype == config.floatX
+        def assert_stable_product(f):
+            [out] = f.maker.fgraph.outputs
+            assert out.owner_op == neg
+            [product] = out.owner.inputs
+            assert product.owner_op == mul
+            assert product.owner.inputs[0].owner_op == switch
+            assert out.dtype == config.floatX
+            assert np.isfinite(f(val)).all()
 
-        # Test with a different `mul` and `constant`
+        assert_stable_product(f)
+
+        # Test with a different mul and constant
         f = function([x], mul(exp(neg(sqr(x))), -10.12837917) / erfc(x), mode=mode)
-
-        assert f.maker.fgraph.outputs[0].owner.op == mul
-        assert f.maker.fgraph.outputs[0].owner.inputs[0].owner.op == switch
-        assert f.maker.fgraph.outputs[0].dtype == config.floatX
-        assert all(np.isfinite(f(val)))
+        assert_stable_product(f)
 
         # Test it works without the `mul`
         f = function([x], exp(neg(sqr(x))) / erfc(x), mode=mode)
@@ -2803,13 +2818,9 @@ class TestLocalErfc:
         assert f.maker.fgraph.outputs[0].dtype == config.floatX
         assert all(np.isfinite(f(val)))
 
-        # Test that it works correctly when `x` is multiplied by a constant
+        # Test that it works correctly when x is multiplied by a constant
         f = function([x], pytensor.gradient.grad(log(erfc(2 * x)).sum(), x), mode=mode)
-
-        assert f.maker.fgraph.outputs[0].owner.op == mul
-        assert f.maker.fgraph.outputs[0].owner.inputs[0].owner.op == switch
-        assert np.isfinite(f(val)).all()
-        assert f.maker.fgraph.outputs[0].dtype == config.floatX
+        assert_stable_product(f)
 
         # I suppose this tests whether or not the transform is applied before
         # fusion?
@@ -3644,7 +3655,7 @@ class TestLocalSumProd:
         f = function([vect, ds], Prod()(vect * ds), mode=m0)
         assert check_stack_trace(f, ops_to_check=[Prod])
 
-        f = function([vect], Prod()(-vect), mode=m0)
+        f = function([vect], Prod()(2.0 * vect), mode=m0)
         assert check_stack_trace(f, ops_to_check=[Prod])
 
         f = function([mat, ds], pt_sum(mat * ds), mode=m0)
@@ -4342,12 +4353,12 @@ def test_local_mul_exp_to_exp_add():
     assert any(isinstance(n.op.scalar_op, ps.Add) for n in graph)
     assert not any(isinstance(n.op.scalar_op, ps.Mul) for n in graph)
 
-    # checking whether further rewrites can proceed after this one as one would expect
-    # e^x * e^(-x) = e^(x-x) = e^0 = 1
-    f = function([x], expx * exp(neg(x)), mode)
-    utt.assert_allclose(f(42), 1)
-    graph = f.maker.fgraph.toposort()
-    assert isinstance(graph[0].inputs[0], TensorConstant)
+    # Specialization simplifies the sum of opposite exponents.
+    result = RewriteTester(
+        [x], [expx * exp(-x)], include=("canonicalize", "specialize")
+    )
+    result.assert_graph(constant(1.0, dtype=x.dtype), strict_dtype=True)
+    result.assert_eval(42.0)
 
     # e^x / e^x = e^(x-x) = e^0 = 1
     f = function([x], expx / expx, mode)
@@ -4372,6 +4383,24 @@ def test_local_div_exp_to_mul_exp():
     expected = exp(neg(x))
     rewritten = rewrite_graph(out, include=("specialize",))
     assert_equal_computations([rewritten], [expected])
+
+
+def test_power_quotient_products():
+    a, b, x, y, z, w = pt.fscalars("a", "b", "x", "y", "z", "w")
+    outputs = [
+        (a**x / a**y) * (b**z / b**w),
+        (b * a**x * a**z) / (x * a**y * a**w),
+    ]
+    result = RewriteTester(
+        [a, b, x, y, z, w], outputs, include=("canonicalize", "specialize")
+    )
+    result.assert_graph(
+        a ** (x - y) * b ** (z - w),
+        b * a ** ((x + z) - (y + w)) / x,
+    )
+    result.assert_eval(2, 3, 5, 4, 3, 2)
+    # The individual powers fit in float32, but their products overflow.
+    result.assert_allclose([2, 3, 100, 99, 75, 74], [6, 0.12])
 
 
 def test_local_mul_pow_to_pow_add():
@@ -4818,6 +4847,12 @@ def test_log_kv_stabilization():
         out.eval({x: 1000.0}, mode=mode),
         -1003.2180912984705,
     )
+
+    x = pt.bscalar("x")
+    out = log(kv(4.5, x))
+    result = RewriteTester([x], [out], include=("canonicalize", "stabilize"))
+    result.assert_graph(log(pt.kve(4.5, x)) - x)
+    result.assert_eval(np.int8(1))
 
 
 def test_log_iv_stabilization():

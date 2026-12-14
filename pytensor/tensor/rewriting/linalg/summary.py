@@ -16,7 +16,7 @@ from pytensor.graph.rewriting.basic import (
     dfs_rewriter,
     node_rewriter,
 )
-from pytensor.scalar.basic import Abs, Log, Mul, Sign, Sqr
+from pytensor.scalar.basic import Abs, Log, Mul, Neg, Sign, Sqr
 from pytensor.tensor.basic import atleast_Nd, ones
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.elemwise import Elemwise
@@ -45,7 +45,15 @@ from pytensor.tensor.subtensor import _is_provably_non_negative
 @register_specialize
 @node_rewriter([log])
 def local_log_prod_to_sum_log(fgraph, node):
-    """Stabilize product logarithms, preserving the sign or phase when needed."""
+    """Compute the logarithm of a product without forming the product first.
+
+    For nonnegative x, log(prod(x)) becomes sum(log(x)).
+    For arbitrary x, log(abs(prod(x))) becomes sum(log(abs(x))).
+
+    For p = -(u * prod(x)) with abs(u) == 1, the minus sign and u drop
+    out of log(abs(p)). For log(p), use sign(p) to return NaN for negative
+    real p or add log(sign(p)) to the log magnitude for complex p.
+    """
     [p] = node.inputs
     match p.owner_op_and_inputs:
         case (Prod(axis=axis), x):
@@ -62,10 +70,14 @@ def local_log_prod_to_sum_log(fgraph, node):
                 case (Prod(axis=axis), x):
                     return [log(abs(x)).sum(axis=axis)]
 
-        case (Elemwise(Mul()), *factors):
-            unit = [x for x in factors if check_assumption(fgraph, x, UNIT_MAGNITUDE)]
-            rest = [x for x in factors if x not in unit]
-            if not (unit and len(rest) == 1 and isinstance(rest[0].owner_op, Prod)):
+        case (Elemwise(Mul() | Neg()), *factors):
+            # For -(u * prod(x)), test abs(u) == 1 on u alone.
+            if p.owner_op == pt.neg and factors[0].owner_op == pt.mul:
+                factors = factors[0].owner.inputs
+            rest = [
+                x for x in factors if not check_assumption(fgraph, x, UNIT_MAGNITUDE)
+            ]
+            if len(rest) != 1 or not isinstance(rest[0].owner_op, Prod):
                 return
             [product] = rest
             [product_input] = product.owner.inputs

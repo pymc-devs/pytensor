@@ -2,7 +2,7 @@ r"""Rewrites for the `Op`\s in :mod:`pytensor.tensor.math`."""
 
 import itertools
 from collections import defaultdict
-from functools import partial, reduce
+from functools import cache, partial, reduce
 
 import numpy as np
 
@@ -118,7 +118,6 @@ from pytensor.tensor.subtensor import (
 from pytensor.tensor.type import (
     complex_dtypes,
     discrete_dtypes,
-    uint_dtypes,
     values_eq_approx_remove_inf,
     values_eq_approx_remove_inf_nan,
     values_eq_approx_remove_nan,
@@ -504,12 +503,7 @@ for pair in (
             allow_cast=True,
             name=f"useless_{op}_of_{inv_op}",
         )
-        if op is not neg:
-            # `local_neg_to_mul` already cancels neg(neg(x)) during
-            # canonicalize, so matching the pattern there as well is wasted
-            # work in the equilibrium loop. It is still needed in specialize,
-            # where `local_neg_to_mul` does not run.
-            register_canonicalize(rewrite)
+        register_canonicalize(rewrite)
         register_specialize(rewrite)
 
         if op is inv_op:
@@ -625,19 +619,28 @@ def local_abs_mul_unit(fgraph, node):
 @register_specialize
 @node_rewriter([sign])
 def local_sign_unit(fgraph, node):
-    """sign(u) -> u and sign(u * x) -> u * sign(x), when abs(u) == 1."""
+    """Rewrite ``sign(u)`` to u and ``sign(u * x)`` to ``u * sign(x)`` when abs(u) == 1.
+
+    Match through Neg so ``sign(-(u * x))`` becomes ``-(u * sign(x))``.
+    Without a unit factor, leave ``sign(-x)`` alone.
+    """
     [inp] = node.inputs
     if check_assumption(fgraph, inp, UNIT_MAGNITUDE):
         return [inp]
     if inp.type.numpy_dtype.kind not in "fc":
         return
-    match inp.owner_op_and_inputs:
-        case (Elemwise(ps.Mul()), *factors):
-            unit = [x for x in factors if check_assumption(fgraph, x, UNIT_MAGNITUDE)]
-            if not unit:
-                return
-            rest = [x for x in factors if x not in unit]
-            return [variadic_mul(*unit) * sign(variadic_mul(*rest).astype(inp.dtype))]
+    negative = inp.owner_op == neg
+    if negative:
+        [inp] = inp.owner.inputs
+    if inp.owner_op != mul:
+        return
+    factors = inp.owner.inputs
+    unit = [x for x in factors if check_assumption(fgraph, x, UNIT_MAGNITUDE)]
+    if not unit:
+        return
+    rest = [x for x in factors if x not in unit]
+    new = variadic_mul(*unit) * sign(variadic_mul(*rest).astype(inp.dtype))
+    return [-new if negative else new]
 
 
 @register_stabilize
@@ -840,12 +843,16 @@ def local_useless_sign(fgraph, node):
 @register_specialize
 @node_rewriter([sign])
 def local_sign_prod(fgraph, node):
-    """sign(prod(x)) -> prod(sign(x)); sign(sqr(x)) -> sqr(sign(x)).
+    """Rewrite ``sign(prod(x))`` to ``prod(sign(x))`` and ``sign(sqr(x))`` to ``sqr(sign(x))``.
 
-    Stabilize floating-point signs/phases without forming the magnitude first.
-    Look through one DimShuffle, preserving accumulation and output dtype guards.
+    Look through an outer Neg and one DimShuffle. For example,
+    ``sign(-prod(x))`` becomes ``-prod(sign(x))`` so an underflowing
+    product of nonzero values retains its sign.
     """
     [arg] = node.inputs
+    negative = arg.owner_op == neg
+    if negative:
+        [arg] = arg.owner.inputs
     dimshuffle = None
     match arg.owner_op_and_inputs:
         case (DimShuffle() as dimshuffle, inner):
@@ -865,6 +872,8 @@ def local_sign_prod(fgraph, node):
             new = sqr(sign(inner))
         case _:
             return
+    if negative:
+        new = -new
     if dimshuffle is not None:
         new = dimshuffle(new)
     if new.dtype != node.out.dtype:
@@ -915,46 +924,52 @@ def local_sumsqr2dot(fgraph, node):
                     return [new_out]
 
 
+def mul_div_factors(node):
+    """Return the flat factors on each side after multiplication canonicalization."""
+    if node.op == mul:
+        return node.inputs, ()
+    numerator, denominator = node.inputs
+    num = numerator.owner.inputs if numerator.owner_op == mul else (numerator,)
+    den = denominator.owner.inputs if denominator.owner_op == mul else (denominator,)
+    return num, den
+
+
 @register_specialize
 @node_rewriter([mul, true_div])
 def local_mul_exp_to_exp_add(fgraph, node):
+    """Combine exponentials across a product or quotient.
+
+    For example, ``a * exp(x) / (exp(y) * z)`` becomes ``a * exp(x - y) / z``.
     """
-    This rewrite detects e^x * e^y and converts it to e^(x+y).
-    Similarly, e^x / e^y becomes e^(x-y).
-    """
-    exps = [
-        n.owner.inputs[0]
-        for n in node.inputs
-        if n.owner
-        and isinstance(n.owner.op, Elemwise)
-        and isinstance(n.owner.op.scalar_op, ps.Exp)
-    ]
-    # Can only do any rewrite if there are at least two exp-s
-    if len(exps) >= 2:
-        # Mul -> add; TrueDiv -> sub
-        orig_op, new_op = mul, add
-        if isinstance(node.op.scalar_op, ps.TrueDiv):
-            orig_op, new_op = true_div, sub
-        new_out = exp(new_op(*exps))
-        if new_out.dtype != node.outputs[0].dtype:
-            new_out = cast(new_out, dtype=node.outputs[0].dtype)
-        # The original Mul may have more than two factors, some of which may not be exp nodes.
-        # If so, we keep multiplying them with the new exp(sum) node.
-        # E.g.: e^x * y * e^z * w --> e^(x+z) * y * w
-        rest = [
-            n
-            for n in node.inputs
-            if not (
-                n.owner
-                and isinstance(n.owner.op, Elemwise)
-                and isinstance(n.owner.op.scalar_op, ps.Exp)
-            )
-        ]
-        if len(rest) > 0:
-            new_out = orig_op(new_out, *rest)
-            if new_out.dtype != node.outputs[0].dtype:
-                new_out = cast(new_out, dtype=node.outputs[0].dtype)
-        return [new_out]
+    # Canonicalization flattens each side. Collect exponents separately so
+    # only those from the denominator are subtracted.
+    num, den = mul_div_factors(node)
+    positive, negative = [], []
+    new_num, new_den = [], []
+    for factors, args, rest in ((num, positive, new_num), (den, negative, new_den)):
+        for factor in factors:
+            if (
+                factor.owner_op == exp
+                and factor.owner.inputs[0].type.numpy_dtype.kind not in "ub"
+            ):
+                args.append(factor.owner.inputs[0])
+            else:
+                rest.append(factor)
+
+    if len(positive) + len(negative) < 2:
+        return None
+
+    # If all exponentials are in the denominator, keep exp(sum) there.
+    exponent = variadic_add(*(positive or negative))
+    if positive and negative:
+        exponent -= variadic_add(*negative)
+    (new_num if positive else new_den).append(exp(exponent))
+
+    # Keep unmatched factors on their original side and drop empty denominators.
+    out = variadic_mul(*new_num)
+    if new_den:
+        out = out / variadic_mul(*new_den)
+    return [broadcast_like_elemwise(out, node, fgraph=fgraph, stack_trace=True)]
 
 
 @register_specialize
@@ -976,6 +991,8 @@ def local_div_exp_to_mul_exp(fgraph, node):
         return None
 
     exp_arg = denom.owner.inputs[0]
+    if exp_arg.type.numpy_dtype.kind in "ub":
+        return None
     new_out = num * exp(neg(exp_arg))
     if new_out.dtype != node.outputs[0].dtype:
         new_out = cast(new_out, dtype=node.outputs[0].dtype)
@@ -986,55 +1003,52 @@ def local_div_exp_to_mul_exp(fgraph, node):
 @register_specialize
 @node_rewriter([mul, true_div])
 def local_mul_pow_to_pow_add(fgraph, node):
-    """
-    This rewrite detects a^x * a^y and converts it to a^(x+y).
-    Similarly, a^x / a^y becomes a^(x-y).
-    """
-    # search for pow-s and group them by their bases
-    pow_nodes = defaultdict(list)
-    rest = []
-    for n in node.inputs:
-        if (
-            n.owner
-            and isinstance(n.owner.op, Elemwise)
-            and isinstance(n.owner.op.scalar_op, ps.Pow)
-        ):
-            base_node = n.owner.inputs[0]
-            # exponent is at n.owner.inputs[1], but we need to store the full node
-            # in case this particular power node remains alone and can't be rewritten
-            pow_nodes[base_node].append(n)
-        else:
-            rest.append(n)
+    """Combine powers with the same base across a product or quotient.
 
-    # Can only do any rewrite if there are at least two pow-s with the same base
-    can_rewrite = [k for k, v in pow_nodes.items() if len(v) >= 2]
-    if len(can_rewrite) >= 1:
-        # Mul -> add; TrueDiv -> sub
-        orig_op, new_op = mul, add
-        if isinstance(node.op.scalar_op, ps.TrueDiv):
-            orig_op, new_op = true_div, sub
-        pow_factors = []
-        # Rewrite pow-s having the same base for each different base
-        # E.g.: a^x * a^y --> a^(x+y)
-        for base in can_rewrite:
-            exponents = [n.owner.inputs[1] for n in pow_nodes[base]]
-            new_node = base ** new_op(*exponents)
-            if new_node.dtype != node.outputs[0].dtype:
-                new_node = cast(new_node, dtype=node.outputs[0].dtype)
-            pow_factors.append(new_node)
-        # Don't forget about those sole pow-s that couldn't be rewriten
-        sole_pows = [v[0] for k, v in pow_nodes.items() if k not in can_rewrite]
-        # Combine the rewritten pow-s and other, non-pow factors of the original Mul
-        # E.g.: a^x * y * b^z * a^w * v * b^t --> a^(x+z) * b^(z+t) * y * v
-        if len(pow_factors) > 1 or len(sole_pows) > 0 or len(rest) > 0:
-            new_out = orig_op(*pow_factors, *sole_pows, *rest)
-            if new_out.dtype != node.outputs[0].dtype:
-                new_out = cast(new_out, dtype=node.outputs[0].dtype)
-        else:
-            # if all factors of the original mul were pows-s with the same base,
-            # we can get rid of the mul completely.
-            new_out = pow_factors[0]
-        return [new_out]
+    For example, ``(a**x * b**z) / (a**y * b**w)`` becomes
+    ``a**(x - y) * b**(z - w)``.
+    """
+    num, den = mul_div_factors(node)
+
+    # Group powers by base, keeping numerator and denominator exponents separate.
+    # Other factors stay on their original side of the quotient.
+    powers = defaultdict(lambda: ([], []))
+    new_num, new_den = [], []
+    for side, factors, rest in ((0, num, new_num), (1, den, new_den)):
+        for factor in factors:
+            # Integer powers cannot represent a negative exponent after division.
+            if factor.owner_op == pt_pow and (
+                not den or factor.dtype not in discrete_dtypes
+            ):
+                base, _ = factor.owner.inputs
+                powers[base][side].append(factor)
+            else:
+                rest.append(factor)
+
+    # Reuse lone powers and combine all occurrences of each repeated base.
+    changed = False
+    for base, (positive, negative) in powers.items():
+        if len(positive) + len(negative) == 1:
+            new_num.extend(positive)
+            new_den.extend(negative)
+            continue
+
+        # Sum exponents on each side and subtract only when the base occurs
+        # on both sides. A denominator-only base stays in the denominator.
+        exponent = variadic_add(*(p.owner.inputs[1] for p in positive or negative))
+        if positive and negative:
+            exponent -= variadic_add(*(p.owner.inputs[1] for p in negative))
+        (new_num if positive else new_den).append(base**exponent)
+        changed = True
+
+    if not changed:
+        return None
+
+    # Rebuild once, omitting the division if no denominator factors remain.
+    out = variadic_mul(*new_num)
+    if new_den:
+        out = out / variadic_mul(*new_den)
+    return [broadcast_like_elemwise(out, node, fgraph=fgraph, stack_trace=True)]
 
 
 @register_stabilize
@@ -1232,6 +1246,14 @@ def local_div_switch_sink(fgraph, node):
             return [fct]
 
 
+@cache
+def _neg_one(dtype):
+    """Share the sign coefficient across graphs without retaining a caller's trace."""
+    coef = constant(-1, dtype=dtype)
+    coef.tag.trace = []
+    return coef
+
+
 class AlgebraicCanonizer(NodeRewriter):
     r"""A `Rewriter` that rewrites algebraic expressions.
 
@@ -1291,6 +1313,14 @@ class AlgebraicCanonizer(NodeRewriter):
         | x * y * z -> Elemwise(mul){x,y,z} #only one pass over the memory.
         |           !-> Elemwise(mul){x,Elemwise(mul){y,z}}
 
+    For floating-point products and quotients, combine signs from both
+    sides of the division and keep any remaining Neg outside the result.
+    This lets ``sigmoid(z)`` and ``sigmoid(-z)`` share the computation of z.
+
+        | (-x) / (-y) -> x / y
+        | x / (-y) -> -(x / y)
+        | -2.0 * x * y -> -(2.0 * x * y)
+
     """
 
     def __init__(
@@ -1315,7 +1345,10 @@ class AlgebraicCanonizer(NodeRewriter):
         self.external_simplifiers.append((reason, simplifier))
 
     def tracks(self):
-        return [self.main, self.inverse, self.reciprocal]
+        ops = [self.main, self.inverse]
+        if self.reciprocal is not neg:
+            ops.append(self.reciprocal)
+        return ops
 
     @staticmethod
     def _strip_left_padding(var):
@@ -1348,13 +1381,22 @@ class AlgebraicCanonizer(NodeRewriter):
         | x**y -> ([x**y], [])
         | x * y * z -> ([x, y, z], [])
 
+        For floating-point inputs, a single -1 in the numerator records
+        an odd number of negations, e.g. ``x / (-y) -> ([-1, x], [y])``.
+
         """
+        num, denum, _ = self._get_num_denum(inp)
+        return num, denum
+
+    def _get_num_denum(self, inp):
         # The graph is walked with an explicit stack of (variable, inverted)
         # pairs, where inverted variables accumulate into denum. Children are
         # pushed in reverse so elements land in left-to-right traversal order.
         # Op dispatch checks identity before (the much slower) equality, since
         # graphs are almost always built from the singleton mul/div/... ops.
         main, inverse, reciprocal = self.main, self.inverse, self.reciprocal
+        collect_sign = main is mul and inp.type.numpy_dtype.kind == "f"
+        absorbed_negation = negative = False
         num, denum = [], []
         stack = [(inp, False)]
         while stack:
@@ -1375,6 +1417,11 @@ class AlgebraicCanonizer(NodeRewriter):
             elif op is reciprocal or op == reciprocal:
                 # reciprocal(x) contributes x with num/denum flipped
                 stack.append((apply.inputs[0], not inverted))
+            elif collect_sign and op == neg and v.type.numpy_dtype.kind == "f":
+                # A floating-point sign contributes -1 on either side of a division.
+                absorbed_negation = True
+                negative = not negative
+                stack.append((apply.inputs[0], inverted))
             elif (
                 isinstance(op, DimShuffle)
                 and (unpadded := self._strip_left_padding(v)) is not v
@@ -1382,7 +1429,9 @@ class AlgebraicCanonizer(NodeRewriter):
                 stack.append((unpadded, inverted))
             else:
                 (denum if inverted else num).append(v)
-        return num, denum
+        if negative:
+            num.insert(0, _neg_one(inp.dtype))
+        return num, denum, absorbed_negation
 
     def merge_num_denum(self, num, denum):
         r"""
@@ -1424,8 +1473,7 @@ class AlgebraicCanonizer(NodeRewriter):
                 # num[0] should always be a variable
                 assert isinstance(num[0], Variable)
                 return num[0]
-            else:
-                return self.main(*num)
+            return self.main(*num)
         return self.inverse(
             self.merge_num_denum(num, []), self.merge_num_denum(denum, [])
         )
@@ -1526,6 +1574,18 @@ class AlgebraicCanonizer(NodeRewriter):
             # element and everything below would be a no-op.
             return num, denum
 
+        # A lone sign is already in canonical position and has the output dtype.
+        # Avoid folding it into another -1 just to discard the new constant.
+        if (
+            self.main is mul
+            and len(numct) == 1
+            and not denumct
+            and isinstance(orig_num[0], TensorConstant)
+            and orig_num[0].dtype == out_type.dtype
+            and orig_num[0].unique_value == -1
+        ):
+            return orig_num, orig_denum
+
         if self.use_reciprocal or num:
             # This will calculate either:
             # [inverse(main(*numct), main(*denumct))]
@@ -1595,6 +1655,18 @@ class AlgebraicCanonizer(NodeRewriter):
             new = second(inp, new)
         return new
 
+    def _is_flat_product(self, var, factors):
+        """Check the existing product, ignoring leading broadcast dimensions."""
+        if len(factors) == 1:
+            return var is factors[0] or self._strip_left_padding(var) is factors[0]
+        var = self._strip_left_padding(var)
+        if var.owner_op != self.main:
+            return False
+        inputs = var.owner.inputs
+        return factors == inputs or factors == [
+            self._strip_left_padding(factor) for factor in inputs
+        ]
+
     def transform(self, fgraph, node, enforce_tracks=True):
         # Op checks test identity before (the much slower) equality, since
         # graphs are almost always built from the singleton mul/div/... ops.
@@ -1603,10 +1675,10 @@ class AlgebraicCanonizer(NodeRewriter):
         if enforce_tracks and not (
             op is main
             or op is inverse
-            or op is reciprocal
+            or (reciprocal is not neg and op is reciprocal)
             or op == main
             or op == inverse
-            or op == reciprocal
+            or (reciprocal is not neg and op == reciprocal)
         ):
             return False
 
@@ -1621,7 +1693,7 @@ class AlgebraicCanonizer(NodeRewriter):
 
         # check if any of the clients of this node would be part of
         # this canonized graph...  if so, we do nothing and wait for
-        # them to be transformed.
+        # them to be transformed. An outer negation can stay unary.
         for c, _ in out_clients:
             c_op = c.op
             while isinstance(c_op, DimShuffle):
@@ -1633,10 +1705,11 @@ class AlgebraicCanonizer(NodeRewriter):
             if (
                 c_op is main
                 or c_op is inverse
-                or c_op is reciprocal
                 or c_op == main
                 or c_op == inverse
-                or c_op == reciprocal
+                or (
+                    reciprocal is not neg and (c_op is reciprocal or c_op == reciprocal)
+                )
             ):
                 return False
 
@@ -1683,36 +1756,47 @@ class AlgebraicCanonizer(NodeRewriter):
                 )
                 if new.type.broadcastable != out_type.broadcastable:
                     new = self._broadcast_like_output(new, node)
-                copy_stack_trace(out, new)
+                    copy_stack_trace(out, new)
                 return [new]
 
         # Here we make the canonical version of the graph around this node
         # See the documentation of get_num_denum and simplify
-        orig_num, orig_denum = self.get_num_denum(out)
+        orig_num, orig_denum, absorbed_negation = self._get_num_denum(out)
         num, denum = self.simplify(list(orig_num), list(orig_denum), out.type)
 
-        # With the same terms, only rebuild to combine more inputs in one main Op.
-        if orig_num == num and orig_denum == denum:
-            if not orig_denum:
-                term_count = len(orig_num)
-                existing_node = node
-            elif (
-                not orig_num
-                and self.use_reciprocal
-                and (op is reciprocal or op == reciprocal)
-            ):
-                term_count = len(orig_denum)
-                existing_node = self._strip_left_padding(node.inputs[0]).owner
-            else:
-                return False
+        # Keep the product or quotient shared between z and -z.
+        negative = False
+        if main is mul and num and (len(num) > 1 or denum):
+            coefficient = num[0]
             if (
-                term_count < 2
-                or existing_node is None
-                or term_count <= len(existing_node.inputs)
+                isinstance(coefficient, TensorConstant)
+                and coefficient.type.numpy_dtype.kind == "f"
+                and all(coefficient.type.broadcastable)
+                and coefficient.unique_value < 0
+            ):
+                if coefficient.unique_value != -1 or len(num) == 1:
+                    num[0] = constant(-coefficient.data, dtype=coefficient.dtype)
+                    negative = True
+                elif any(factor.dtype == coefficient.dtype for factor in num[1:]):
+                    # Dropping -1 must preserve the dtype of the product.
+                    num = num[1:]
+                    negative = True
+
+        # Even without cancellations, flatten both sides of a quotient.
+        if orig_num == num and orig_denum == denum and not absorbed_negation:
+            if not denum:
+                if len(num) <= len(node.inputs):
+                    return False
+            elif main is not mul or (
+                op == inverse
+                and self._is_flat_product(node.inputs[0], num)
+                and self._is_flat_product(node.inputs[1], denum)
             ):
                 return False
 
         new = self.merge_num_denum(num, denum)
+        if negative:
+            new = neg(new)
         if new.type.dtype != out.type.dtype:
             new = cast(new, out.type.dtype)
 
@@ -1723,7 +1807,8 @@ class AlgebraicCanonizer(NodeRewriter):
             new.type.broadcastable == out.type.broadcastable
         ):
             new.tag.values_eq_approx = values_eq_approx_remove_inf_nan
-            copy_stack_trace(out, new)
+            if not isinstance(new, TensorConstant):
+                copy_stack_trace(out, new)
             return [new]
         else:
             return False
@@ -1766,47 +1851,6 @@ local_mul_canonizer = AlgebraicCanonizer(
 register_canonicalize(local_mul_canonizer, "shape_unsafe", name="local_mul_canonizer")
 
 
-@register_canonicalize
-@node_rewriter([neg])
-def local_neg_to_mul(fgraph, node):
-    """Rewrite neg(x) as a multiplication by -1.
-
-    The naive emission `mul(-1, x)` hands `local_mul_canonizer` a fresh `Mul`
-    to flatten and re-fold on the next canonicalize iteration. The cases below
-    emit the already-canonical form directly, so that hand-off never happens.
-    """
-    [x] = node.inputs
-
-    match x.owner_op_and_inputs:
-        case Elemwise(ps.Neg()), y:
-            # neg(neg(y)) -> y
-            return [y]
-
-        case Elemwise(ps.Mul()), *factors:
-            for i, factor in enumerate(factors):
-                # neg(mul(c, *rest)) -> mul(-c, *rest): fold the sign into the
-                # constant rather than adding a factor. Only valid when negating the
-                # constant in its own dtype is exact under the output dtype:
-                # floats/complex always are; matching integer dtypes wrap
-                # consistently (-(c*x) == (-c)*x mod 2^n), but a narrow int constant
-                # in a wider mul is not (e.g. uint8 2 must become -2.0, not 254).
-                if isinstance(factor, TensorConstant) and (
-                    factor.type.numpy_dtype.kind in "fc" or factor.dtype == x.dtype
-                ):
-                    new_factors = list(factors)
-                    new_factors[i] = constant(-factor.data, dtype=factor.dtype)
-                    return [mul(*new_factors)]
-            # neg(mul(*xs)) -> mul(-1, *xs), flat rather than mul(-1, mul(*xs)).
-            return [mul(np.array(-1, dtype=x.dtype), *factors)]
-
-        case (None,) if isinstance(x, TensorConstant) and x.dtype != "bool":
-            # neg(c) -> -c
-            return [constant(-x.data, dtype=x.dtype)]
-
-        case _:
-            return [mul(np.array(-1, dtype=x.dtype), x)]
-
-
 @register_specialize
 @node_rewriter([Sum, Prod])
 def local_sum_prod_of_mul_or_div(fgraph, node):
@@ -1817,6 +1861,11 @@ def local_sum_prod_of_mul_or_div(fgraph, node):
 
     prod(a * X) -> (a ** size(X)) * prod(X)
 
+    For a product of n elements, each element contributes its own minus
+    sign. Rewrite ``prod(-(a * X))`` to ``(-a)**n * prod(X)`` and
+    ``prod(-(X / a))`` to ``prod(-X) / a**n``. A separate rewrite handles
+    ``sum(-X)`` by negating the sum once.
+
     It also applies to reduction of X / a,
     but not a / X, as that would still require inverting every value in X before the reduction
 
@@ -1826,11 +1875,15 @@ def local_sum_prod_of_mul_or_div(fgraph, node):
     """
 
     [node_inps] = node.inputs
-    if node_inps.owner is None:
-        return None
-
-    inner_op = node_inps.owner.op
-    if not (inner_op == mul or inner_op == true_div):
+    negative = (
+        isinstance(node.op, Prod)
+        and node_inps.owner_op == neg
+        and node_inps.type.numpy_dtype.kind in "fc"
+    )
+    if negative:
+        [node_inps] = node_inps.owner.inputs
+    inner_op = node_inps.owner_op
+    if inner_op not in (mul, true_div):
         return None
 
     reduced_axes = node.op.axis
@@ -1868,6 +1921,12 @@ def local_sum_prod_of_mul_or_div(fgraph, node):
             inner_term = numerator
         else:
             return None
+
+    if negative:
+        if inner_op == mul:
+            outer_term = -outer_term.astype(node_inps.dtype)
+        else:
+            inner_term = -inner_term.astype(node_inps.dtype)
 
     # If we have a `Prod`, then the outside terms need to be raised to the power of the number of elements
     # that were contracted in the input
@@ -2530,9 +2589,6 @@ def local_add_neg_to_sub(fgraph, node):
     x + (-y) -> x - y
 
     """
-    # This rewrite is only registered during specialization, because the
-    # `local_neg_to_mul` rewrite modifies the relevant pattern during canonicalization
-
     # Rewrite is only applicable when there are two inputs to add
     if len(node.inputs) == 2:
         # Look for pattern with either input order
@@ -2784,10 +2840,8 @@ def local_mul_specialize(fgraph, node):
     mul(1, x, y) -> mul(x, y)
     mul(0, ...) -> alloc(0, shapes...)
 
-    This is not done if we would add more nodes in the graph, like with:
-
-    mul(-1, x, y) -/-> neg(mul(x, y))
-
+    For floating-point products, both ``mul(-1, x, y)`` and ``mul(-x, y)``
+    become ``neg(mul(x, y))`` when removing the sign preserves the dtype.
     """
 
     has_neg = False
@@ -2824,10 +2878,16 @@ def local_mul_specialize(fgraph, node):
             new_out = np.array(0, dtype=old_out.type.dtype)
         elif len(new_inputs) == 0:
             new_out = np.array(-1 if has_neg else 1, dtype=old_out.type.dtype)
+        elif (
+            has_neg
+            and old_out.type.numpy_dtype.kind == "f"
+            and any(x.dtype == old_out.dtype for x in new_inputs)
+        ):
+            new_out = -variadic_mul(*new_inputs)
         else:
             if len(new_inputs) == 1:
                 if has_neg:
-                    if new_inputs[0].dtype in (*uint_dtypes, "bool"):
+                    if new_inputs[0].type.numpy_dtype.kind in "ub":
                         return None
                     new_out = -new_inputs[0]
                 else:
@@ -2915,19 +2975,19 @@ local_mul_canonizer.add_simplifier(check_for_x_over_absX, "X_over_absX")
 @register_canonicalize
 @node_rewriter([pt_abs])
 def local_abs_lift(fgraph, node):
-    """
-    Move the abs toward the input.
+    """Distribute abs over products and quotients to expose cancellations.
 
-    This is needed for check_for_x_over_absX to apply in more case.
-
+    Drop Neg first so ``abs(-(x * y)) / abs(y)`` can simplify to ``abs(x)``.
+    Unsigned negation wraps, so ``abs(-x)`` can differ from ``abs(x)``.
     """
-    if node.inputs[0].owner:
-        assert node.nin == 1
-        if node.inputs[0].owner.op == mul:
-            return [mul(*[pt_abs(i) for i in node.inputs[0].owner.inputs])]
-        if node.inputs[0].owner.op == true_div:
-            i = node.inputs[0].owner.inputs
-            return [true_div(pt_abs(i[0]), pt_abs(i[1]))]
+    [x] = node.inputs
+    match x.owner_op_and_inputs:
+        case (Elemwise(ps.Neg()), inner) if x.type.numpy_dtype.kind != "u":
+            return [pt_abs(inner)]
+        case (Elemwise(ps.Mul()), *factors):
+            return [mul(*(pt_abs(i) for i in factors))]
+        case (Elemwise(ps.TrueDiv()), num, den):
+            return [true_div(pt_abs(num), pt_abs(den))]
 
 
 @register_specialize
@@ -3197,6 +3257,10 @@ def local_greedy_distributor(fgraph, node):
     return [rval]
 
 
+def signed_real_var(x: str):
+    return dict(pattern=x, constraint=lambda var: var.type.numpy_dtype.kind in "fi")
+
+
 get_clients_at_depth1 = partial(get_clients_at_depth, depth=1)
 get_clients_at_depth2 = partial(get_clients_at_depth, depth=2)
 
@@ -3314,189 +3378,100 @@ def local_log_erfc(fgraph, node):
     return [ret]
 
 
+def _is_negative_square(exponent, x):
+    """Match -x**2, including -(c**2 * y * y) when x is c * y."""
+    if exponent.owner_op == neg:
+        [inner] = exponent.owner.inputs
+        if inner.owner_op == sqr and inner.owner.inputs[0] is x:
+            return True
+    elif exponent.owner_op != mul:
+        return False
+
+    # Recover the coefficient and base from either -c * sqr(y) or -(c * y * y).
+    factors, denominators = local_mul_canonizer.get_num_denum(exponent)
+    if denominators:
+        return False
+    coefficients, _, rest = scalarconsts_rest(factors, only_process_constants=True)
+    if not coefficients:
+        return False
+    match rest:
+        case [square] if square.owner_op == sqr:
+            [base] = square.owner.inputs
+        case [base, other] if base is other:
+            pass
+        case _:
+            return False
+
+    # For erfc(±a * y), the coefficient of y**2 must be exactly -(a**2).
+    coefficient = np.prod(coefficients, dtype=exponent.dtype)
+    if x.owner_op == neg and x.type.numpy_dtype.kind == "f":
+        [x] = x.owner.inputs
+    if base is x:
+        return coefficient == -1
+    if x.owner_op != mul or x.owner.nin != 2 or x.owner.inputs[1] is not base:
+        return False
+    scale = x.owner.inputs[0]
+    if not isinstance(scale, TensorConstant) or scale.unique_value is None:
+        return False
+    scale = np.asarray(scale.unique_value, dtype=x.dtype)
+    return coefficient == -(scale * scale)
+
+
 @register_stabilize
 @register_specialize
 @node_rewriter([true_div])
 def local_grad_log_erfc_neg(fgraph, node):
-    """Stability rewrite for the grad of ``log(erfc(x))``.
+    """Stabilize ``exp(-x**2) / erfc(x)`` in the gradient of ``log(erfc(x))``.
 
-    Notes
-    -----
-        ([y*]exp(-(x**2)))/erfc(x)  # The y* is optional
-        ([y*]exp(x**2))/erfc(-x) => [y*](when x > threshold,
-                                sqrt(pi)*-x/(1-1/(2*x**2)+3/(4*x**4)-15/(8*x**6)))
-
-        for float64: threshold=26.63 see at the end of the fct for the explanation
-        for float32: threshold=9.3 see at the end of the fct for the explanation
-
-    TODO: remove the constraint that there are only 2 inputs to exp(x**2)
-    is the second.
-
-    TODO: at the test point 10 in float32, there is instability in the original
-    value. The original gives -30.0, the stab -20.1 and in float64 -18.1.
-    Make it so that the test does not generate an error in that case!
-
+    For ``x = 2 * y``, match both ``exp(-4 * y * y)`` and ``exp(-(4 * y * y))``.
+    The latter is the canonical form with Neg outside the product.
+    Keep other factors on their original side of the quotient, as in
+    ``exp(-x**2) / (erfc(x) * z)``.
     """
-    if not (node.inputs[1].owner and node.inputs[1].owner.op == erfc):
-        return False
-
-    erfc_in = node.inputs[1]
-    erfc_x = erfc_in.owner.inputs[0]
-
-    if node.inputs[0].owner is None:
-        return False
-
-    # TODO: All of this should be replaced with a single, simple unification
-    # The mul is optional.
-    if node.inputs[0].owner.op != mul:
-        mul_in = None
-        y = []
-        if not (node.inputs[0].owner and node.inputs[0].owner.op == exp):
-            return False
-        exp_in = node.inputs[0]
-    else:
-        mul_in = node.inputs[0]
-        exp_in = None
-        for idx, inp in enumerate(mul_in.owner.inputs):
-            if inp.owner and inp.owner.op == exp:
-                exp_in = inp
-                break
-        else:
-            return False
-
-        if len(mul_in.owner.inputs) == 2:
-            y = [mul_in.owner.inputs[1 - idx]]
-        else:
-            y = mul_in.owner.inputs[:]
-            del y[idx]
-
-    if exp_in.owner.inputs[0].owner is None:
-        return False
-
-    if exp_in.owner.inputs[0].owner.op == neg:
-        neg_in = exp_in.owner.inputs[0]
-        if not (
-            neg_in.owner.inputs[0].owner and neg_in.owner.inputs[0].owner.op == sqr
-        ):
-            return False
-        sqr_in = neg_in.owner.inputs[0]
-        x = sqr_in.owner.inputs[0]
-    elif exp_in.owner.inputs[0].owner.op == mul:
-        # We should compare that -(erfc_x**2) is equivalent to mul_neg.
-        # There is currently no easy way to do this in the general case,
-        # so we implement some common case for now.
-
-        # In many cases the neg are replaced by mul in the graph.
-        # This also allows to stabilize log(erfc(cst*x)).
-        mul_neg = exp_in.owner.inputs[0]
-
-        # In case that multiple mul are not fused together, we do it here.
-        def check_input(inputs):
-            new_inputs = []
-            for i in inputs:
-                if i.owner and i.owner.op == mul:
-                    new_inputs.extend(check_input(i.owner.inputs))
-                else:
-                    new_inputs.append(i)
-            return new_inputs
-
-        mul_inputs = check_input(mul_neg.owner.inputs)
-
-        # Put the constant first.
-        for i in range(len(mul_inputs)):
-            if isinstance(i, Constant):
-                if i == 0:
-                    break
-                else:
-                    tmp = mul_inputs[0]
-                    mul_inputs[0] = mul_inputs[i]
-                    mul_inputs[i] = tmp
-                    break
-        mul_neg = mul(*mul_inputs)
-
-        try:
-            cst2 = get_underlying_scalar_constant_value(
-                mul_neg.owner.inputs[0], only_process_constants=True
-            )
-        except NotScalarConstantError:
-            return False
-
-        if len(mul_neg.owner.inputs) == 2:
-            if not (
-                mul_neg.owner.inputs[1].owner
-                and mul_neg.owner.inputs[1].owner.op == sqr
-            ):
-                return False
-            sqr_in = mul_neg.owner.inputs[1]
-            x = sqr_in.owner.inputs[0]
-        elif len(mul_neg.owner.inputs) == 3:
-            if mul_neg.owner.inputs[1] is not mul_neg.owner.inputs[2]:
-                return False
-            x = mul_neg.owner.inputs[1]
-        else:
-            return False
-
-        if cst2 != -1:
-            if not (
-                erfc_x.owner
-                and erfc_x.owner.op == mul
-                and len(erfc_x.owner.inputs) == 2
-            ):
-                # todo implement that case
-                return False
-            if erfc_x.owner.inputs[1] is not mul_neg.owner.inputs[1]:
-                return False
-
-            x = erfc_x
-            try:
-                cst = get_underlying_scalar_constant_value(
-                    erfc_x.owner.inputs[0], only_process_constants=True
-                )
-            except NotScalarConstantError:
-                return False
-            if cst2 != -cst * 2:
-                return False
-
-            # The constant is valid. Must check that the
-        elif erfc_x is not x:
-            return False
-
-    else:
-        return False
-
     if hasattr(node.tag, "local_grad_log_erfc_neg"):
-        # We use that flag to don't apply the rewrite recursively
-        # TODO FIXME: We shouldn't need to use tags for this.
         return False
 
-    if erfc_x is not x:
-        return None
+    # After flattening, erfc(x) can occur anywhere in the denominator.
+    # Pair it with one exp(-x**2) in the numerator.
+    num, den = mul_div_factors(node)
+    for j, erfc_in in enumerate(den):
+        if erfc_in.owner_op != erfc:
+            continue
+        [x] = erfc_in.owner.inputs
+        # An integer square can wrap before exp converts it to floating point.
+        if x.type.numpy_dtype.kind != "f":
+            continue
+        for i, exp_in in enumerate(num):
+            if exp_in.owner_op != exp or not _is_negative_square(
+                exp_in.owner.inputs[0], x
+            ):
+                continue
+            # Stabilize just the matched pair, preserving all other factors.
+            ratio = _stable_exp_over_erfc(exp_in, erfc_in)
+            out = variadic_mul(ratio, *num[:i], *num[i + 1 :])
+            if len(den) > 1:
+                out = out / variadic_mul(*den[:j], *den[j + 1 :])
+            out.tag.values_eq_approx = values_eq_approx_remove_inf_nan
+            return [out]
 
-    # we move the y outside the div.
+
+def _stable_exp_over_erfc(exp_in, erfc_in):
+    [x] = erfc_in.owner.inputs
+    # Leave the original quotient in the small-x branch without rewriting it again.
     true_div_no_mul = true_div(exp_in, erfc_in)
     true_div_no_mul.owner.tag.local_grad_log_erfc_neg = True
 
-    # aaron value
+    # For large positive x both terms underflow. Use the asymptotic expansion
+    # of erfc(x) to cancel exp(-x**2) before evaluating the ratio.
     stab_value = (
         x
         * pt_pow(1 - 1 / (2 * (x**2)) + 3 / (4 * (x**4)) - 15 / (8 * (x**6)), -1)
         * cast(sqrt(np.pi), dtype=x.dtype)
     )
 
-    if x.dtype == "float32" or x.dtype == "float16":
-        threshold = 9.3
-        # threshold = 10.1
-    elif x.dtype == "float64":
-        threshold = 26.641747557
+    threshold = 26.641747557 if x.dtype == "float64" else 9.3
 
-    ret = switch(x < threshold, true_div_no_mul, stab_value)
-
-    if y:
-        ret = mul(ret, *y)
-
-    ret.tag.values_eq_approx = values_eq_approx_remove_inf_nan
-
-    return [ret]
+    return switch(x < threshold, true_div_no_mul, stab_value)
 
 
 def isclose(x, ref, rtol=0, atol=0, num_ulps=10):
@@ -3634,36 +3609,30 @@ def is_neg(var):
 @register_stabilize
 @node_rewriter([log1p])
 def local_log1p_plusminus_exp(fgraph, node):
-    """Transforms log1p of ±exp(x) into log1pexp (aka softplus) / log1mexp
-    ``log1p(exp(x))  -> log1pexp(x)``
+    """Stabilize log1p of an exponential or its negation.
+
+    ``log1p(exp(x)) -> log1pexp(x)``
     ``log1p(-exp(x)) -> log1mexp(x)``
-    where "-" can be "neg" or any other expression detected by "is_neg"
     """
     (log1p_arg,) = node.inputs
-    exp_info = is_exp(log1p_arg)
-    if exp_info is not None:
-        exp_neg, exp_arg = exp_info
-        if exp_neg:
-            return [log1mexp(exp_arg)]
-        else:
-            return [log1pexp(exp_arg)]  # aka softplus
+    if log1p_arg.owner_op == exp:
+        return [log1pexp(log1p_arg.owner.inputs[0])]
+    if log1p_arg.owner_op == neg:
+        (exp_out,) = log1p_arg.owner.inputs
+        if exp_out.owner_op == exp:
+            return [log1mexp(exp_out.owner.inputs[0])]
 
 
-@register_stabilize
-@node_rewriter([expm1])
-def logmexpm1_to_log1mexp(fgraph, node):
-    """``log(-expm1(x)) -> log1mexp(x)``
-    where "-" can be "neg" or any other expression detected by "is_neg"
-    """
-    rewrites = {}
-    for node in get_clients_at_depth(fgraph, node, depth=2):
-        if node.op == log:
-            (log_arg,) = node.inputs
-            neg_arg = is_neg(log_arg)
-            if neg_arg is not None and neg_arg.owner and neg_arg.owner.op == expm1:
-                (expm1_arg,) = neg_arg.owner.inputs
-                rewrites[node.outputs[0]] = log1mexp(expm1_arg)
-    return rewrites
+# log(-expm1(x)) -> log1mexp(x)
+logmexpm1_to_log1mexp = PatternNodeRewriter(
+    (log, (neg, (expm1, "x"))),
+    (log1mexp, "x"),
+    allow_multiple_clients=True,
+    tracks=[expm1],
+    get_nodes=get_clients_at_depth2,
+    name="logmexpm1_to_log1mexp",
+)
+register_stabilize(logmexpm1_to_log1mexp)
 
 
 # log(exp(a) - exp(b)) -> a + log1mexp(b - a)
@@ -3707,8 +3676,7 @@ register_specialize(local_polygamma_to_tri_gamma)
 
 local_log_kv = PatternNodeRewriter(
     # Rewrite log(kv(v, x)) = log(kve(v, x) * exp(-x)) -> log(kve(v, x)) - x
-    # During stabilize -x is converted to -1.0 * x
-    (log, (mul, (kve, "v", "x"), (exp, (mul, -1.0, "x")))),
+    (log, (mul, (kve, "v", "x"), (exp, (neg, signed_real_var("x"))))),
     (sub, (log, (kve, "v", "x")), "x"),
     allow_multiple_clients=True,
     name="local_log_kv",
@@ -3718,6 +3686,18 @@ local_log_kv = PatternNodeRewriter(
 )
 
 register_stabilize(local_log_kv)
+
+# For kv(v, -x), the double negation in exp(-(-x)) cancels.
+# log(kve(v, -x) * exp(x)) -> log(kve(v, -x)) + x
+local_log_kv_neg = PatternNodeRewriter(
+    (log, (mul, (kve, "v", (neg, signed_real_var("x"))), (exp, "x"))),
+    (add, (log, (kve, "v", (neg, "x"))), "x"),
+    allow_multiple_clients=True,
+    name="local_log_kv_neg",
+    tracks=[kve],
+    get_nodes=get_clients_at_depth2,
+)
+register_stabilize(local_log_kv_neg)
 
 
 local_log_iv = PatternNodeRewriter(

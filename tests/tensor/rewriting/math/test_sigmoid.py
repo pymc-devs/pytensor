@@ -154,18 +154,21 @@ class TestSigmoidRewrites:
         )
         # todo: solve issue #4589 first
         # assert check_stack_trace(f, ops_to_check=[sigmoid, mul])
-        assert [node.op for node in f.maker.fgraph.toposort()] == [sigmoid, mul]
+        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] == [
+            ps.sigmoid,
+            ps.mul,
+            ps.neg,
+        ]
         f(data)
         f = pytensor.function(
             [x],
             (pt.fill(x, -1.1) * exp(x)) / ((1 + exp(x)) * (1 + exp(-x))),
             mode=m,
         )
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] != [
-            ps.sigmoid,
-            ps.mul,
-            ps.neg,
-        ]
+        # The extra factor 1.1 survives in the product of the two sigmoids.
+        nodes = f.maker.fgraph.toposort()
+        assert [node.op.scalar_op for node in nodes] == [ps.sigmoid, ps.mul, ps.neg]
+        assert nodes[1].nin == 3
         f(data)
         f = pytensor.function(
             [x],
@@ -278,7 +281,7 @@ class TestSigmoidRewrites:
             mode=m,
         )
         topo = f.maker.fgraph.toposort()
-        for op, nb in [(sigmoid, 2), (mul, 2), (neg, 1), (exp, 1)]:
+        for op, nb in [(sigmoid, 2), (mul, 2), (neg, 2), (exp, 1)]:
             assert sum(n.op == op for n in topo) == nb
         # assert check_stack_trace(f, ops_to_check=[sigmoid, mul,
         #                                           exp])
@@ -512,7 +515,6 @@ def test_local_odds_sigmoid():
     result.assert_graph(exp(x))
     result.assert_eval(np.array(0.5))
 
-    # canonicalization spells the negation as a mul
     result = RewriteTester([x], [(1 - sigmoid(x)) / sigmoid(x)])
-    result.assert_graph(exp(-1.0 * x))
+    result.assert_graph(exp(-x))
     result.assert_eval(np.array(0.5))
