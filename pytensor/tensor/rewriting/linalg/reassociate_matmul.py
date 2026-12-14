@@ -12,7 +12,7 @@ from pytensor.scalar.basic import Mul
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.math import Dot, _dot, matmul
-from pytensor.tensor.rewriting.math import local_dot_to_mul
+from pytensor.tensor.rewriting.math.basic import local_dot_to_mul
 from pytensor.tensor.rewriting.shape import ShapeFeature
 
 

@@ -463,7 +463,7 @@ class RewriteTester:
     with the ``local_log1p`` node rewriter::
 
         from pytensor.tensor.math import log, log1p
-        from pytensor.tensor.rewriting.math import local_log1p
+        from pytensor.tensor.rewriting.math.basic import local_log1p
 
         x = pt.dscalar("x")
         out = log(1 + x)
