@@ -3261,12 +3261,16 @@ def signed_real_var(x: str):
     return dict(pattern=x, constraint=lambda var: var.type.numpy_dtype.kind in "fi")
 
 
+def real_var(x: str):
+    return dict(pattern=x, constraint=lambda var: var.dtype not in complex_dtypes)
+
+
 get_clients_at_depth1 = partial(get_clients_at_depth, depth=1)
 get_clients_at_depth2 = partial(get_clients_at_depth, depth=2)
 
 # 1+erf(x)=>erfc(-x)
 local_one_plus_erf = PatternNodeRewriter(
-    (add, 1, (erf, "x")),
+    (add, 1, (erf, signed_real_var("x"))),
     (erfc, (neg, "x")),
     allow_multiple_clients=True,
     name="local_one_plus_erf",
@@ -3279,7 +3283,7 @@ register_specialize(local_one_plus_erf)
 
 # 1-erf(x)=>erfc(x)
 local_one_minus_erf = PatternNodeRewriter(
-    (sub, 1, (erf, "x")),
+    (sub, 1, (erf, real_var("x"))),
     (erfc, "x"),
     allow_multiple_clients=True,
     name="local_one_minus_erf",
@@ -3294,7 +3298,7 @@ register_specialize(local_one_minus_erf)
 # There is no need for erf(x)+(-1) nor erf(x) - 1, as the `local_add_mul`
 # canonicalize will convert those to the matched pattern
 local_erf_minus_one = PatternNodeRewriter(
-    (add, -1, (erf, "x")),
+    (add, -1, (erf, real_var("x"))),
     (neg, (erfc, "x")),
     allow_multiple_clients=True,
     name="local_erf_minus_one",
@@ -3320,7 +3324,7 @@ register_specialize(local_one_minus_erfc)
 
 # -1 + erfc(-x)=>erf(x)
 local_erf_neg_minus_one = PatternNodeRewriter(
-    (add, -1, (erfc, (neg, "x"))),
+    (add, -1, (erfc, (neg, signed_real_var("x")))),
     (erf, "x"),
     allow_multiple_clients=True,
     name="local_erf_neg_minus_one",
@@ -3638,7 +3642,7 @@ register_stabilize(logmexpm1_to_log1mexp)
 # log(exp(a) - exp(b)) -> a + log1mexp(b - a)
 # special care is taken for a == b == -inf, by wrapping -> switch(b == -inf, a, ...)
 logdiffexp_to_log1mexpdiff = PatternNodeRewriter(
-    (log, (sub, (exp, "x"), (exp, "y"))),
+    (log, (sub, (exp, signed_real_var("x")), (exp, signed_real_var("y")))),
     (switch, (eq, "y", -np.inf), "x", (add, "x", (log1mexp, (sub, "y", "x")))),
     allow_multiple_clients=True,
     name="logdiffexp_to_log1mexpdiff",
