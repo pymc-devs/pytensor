@@ -396,16 +396,11 @@ TestAbsBroadcast = makeBroadcastTester(
 )
 
 
-# in numpy >= 2.0, negating a uint raises an error
-neg_good = _good_broadcast_unary_normal.copy()
-neg_bad = {"uint8": neg_good.pop("uint8"), "uint16": neg_good.pop("uint16")}
-
 TestNegBroadcast = makeBroadcastTester(
     op=neg,
     expected=lambda x: -x,
-    good=neg_good,
+    good=_good_broadcast_unary_normal,
     grad=_grad_broadcast_unary_normal,
-    bad_compile=neg_bad,
 )
 
 TestSgnBroadcast = makeBroadcastTester(

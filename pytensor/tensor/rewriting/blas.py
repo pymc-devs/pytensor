@@ -52,7 +52,6 @@ instead. This optimization is `local_gemm_to_gemv`.
 
 """
 
-import copy
 import logging
 import time
 
@@ -101,6 +100,7 @@ from pytensor.tensor.math import (
     neg,
     sub,
     variadic_add,
+    variadic_mul,
 )
 from pytensor.tensor.rewriting.elemwise import local_dimshuffle_lift
 from pytensor.tensor.type import (
@@ -718,9 +718,16 @@ optdb.register(
 )
 
 
-@node_rewriter([mul])
+@node_rewriter([mul, neg])
 def local_dot22_to_dot22scalar(fgraph, node):
-    """
+    """Fold a scalar factor or Neg into the matrix product's BLAS scale.
+
+    ``-(X @ Y)`` uses a scale of -1. If Neg is the only client of a
+    multiplication, fold it into the scale along with the scalar factor.
+    For example, ``-(a * (X @ Y) * Z)`` becomes ``Dot22Scalar(X, Y, -a) * Z``.
+    Keep the outer operation if another client needs the original product
+    so BLAS only computes it once.
+
     Notes
     -----
     Previous attempts to alter this optimization to replace dot22 with
@@ -743,8 +750,15 @@ def local_dot22_to_dot22scalar(fgraph, node):
     inputs)
 
     """
-    if node.op != mul:
-        return False
+    if node.op == neg:
+        [dot] = node.inputs
+        if dot.owner_op not in (_dot22, _dot22scalar) or len(fgraph.clients[dot]) > 1:
+            return False
+        if dot.owner_op == _dot22:
+            return [_dot22scalar(*dot.owner.inputs, ptb.constant(-1, dtype=dot.dtype))]
+        x, y, alpha = dot.owner.inputs
+        return [_dot22scalar(x, y, -alpha)]
+
     i_dot22 = [x.owner is not None and x.owner.op == _dot22 for x in node.inputs]
     if not any(i_dot22):
         return False  # no dot22
@@ -754,6 +768,9 @@ def local_dot22_to_dot22scalar(fgraph, node):
         # return False #TODO fix
     dot22_idx = i_dot22.index(True)
     d = node.inputs[dot22_idx]
+    if fgraph is not None and len(fgraph.clients[d]) > 1:
+        return False
+
     i_scalar = [_as_scalar(x, dtype=d.dtype) for x in node.inputs]
     if all(i is None for i in i_scalar):
         # Check if we can reorder the graph as this mul have a mul in inputs.
@@ -791,52 +808,41 @@ def local_dot22_to_dot22scalar(fgraph, node):
                 " matrix type"
             )
             return False
-        a = ptb.cast(
-            _as_scalar(m.owner.inputs[scalar_idx], dtype=d.dtype), d.type.dtype
-        )
-        assert not a.type.ndim
-        dot = _dot22scalar(d.owner.inputs[0], d.owner.inputs[1], a)
-
-        # The other inputs to the original node that were
-        # neither part of the dot22 or this mul should be
-        # factors in the returned "mul" node.
-        assert dot22_idx != mul_idx
+        alpha = _as_scalar(m.owner.inputs[scalar_idx], dtype=d.dtype)
         other_factors = [
-            inpt for i, inpt in enumerate(node.inputs) if i not in (dot22_idx, mul_idx)
+            x for i, x in enumerate(node.inputs) if i not in (dot22_idx, mul_idx)
         ]
-        other_m_inputs = [
-            inpt for i, inpt in enumerate(m.owner.inputs) if i != scalar_idx
-        ]
-
-        return [mul(dot, *(other_factors + other_m_inputs))]
-
-    scalar_idx = -1
-    for i, x in enumerate(node.inputs):
-        if (
-            i != dot22_idx
-            and i_scalar[i] is not None
-            and (pytensor.scalar.upcast(x.type.dtype, d.type.dtype) == d.type.dtype)
-        ):
-            scalar_idx = i
-            break
-    if scalar_idx < 0:
-        _logger.info(
-            f"Not optimizing dot22 with inputs {node.inputs} {[x.type for x in node.inputs]}, as the type "
-            "of the scalar cannot be upcasted to the matrix type"
-        )
-        return False
-    assert scalar_idx < len(node.inputs)
-    s = node.inputs[scalar_idx]
-    o = copy.copy(node.inputs)
-    o.remove(d)
-    o.remove(s)
-
-    a = ptb.cast(i_scalar[scalar_idx], d.type.dtype)
-    assert not a.type.ndim
-    if len(o) == 0:
-        return [_dot22scalar(d.owner.inputs[0], d.owner.inputs[1], a)]
+        other_factors.extend(x for i, x in enumerate(m.owner.inputs) if i != scalar_idx)
     else:
-        return [mul(_dot22scalar(d.owner.inputs[0], d.owner.inputs[1], a), *o)]
+        for i, x in enumerate(node.inputs):
+            if (
+                i != dot22_idx
+                and i_scalar[i] is not None
+                and pytensor.scalar.upcast(x.dtype, d.dtype) == d.dtype
+            ):
+                alpha = i_scalar[i]
+                scalar_idx = i
+                break
+        else:
+            _logger.info(
+                f"Not optimizing dot22 with inputs {node.inputs} {[x.type for x in node.inputs]}, as the type "
+                "of the scalar cannot be upcasted to the matrix type"
+            )
+            return False
+        other_factors = [
+            x for i, x in enumerate(node.inputs) if i not in (dot22_idx, scalar_idx)
+        ]
+
+    alpha = ptb.cast(alpha, d.dtype)
+    assert not alpha.ndim
+    out = node.out
+    clients = fgraph.clients[out] if fgraph is not None else ()
+    # Replace the Neg itself when no other client needs the positive product.
+    if len(clients) == 1 and clients[0][0].op == neg:
+        out = clients[0][0].out
+        alpha = -alpha
+    dot = _dot22scalar(*d.owner.inputs, alpha)
+    return {out: variadic_mul(dot, *other_factors)}
 
 
 # must happen after gemm as the gemm optimizer don't understant

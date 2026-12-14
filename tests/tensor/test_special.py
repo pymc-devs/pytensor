@@ -337,11 +337,11 @@ def test_logsumexp_logaddexp_stable_grad(mode):
 def test_logaddexp_second_grad_inf(mode):
     """The second derivative should approach zero as the other input goes to +inf.
 
-    Applying local_neg_to_mul, local_mul_switch_sink and local_div_switch_sink
-    to a fixed point on the derivative's inner graph before fusion inlining fixes
-    this case. Negation normalization exposes switches to the sinking rewrites,
-    which move invalid arithmetic inside zero-valued switch guards, avoiding
-    0 * inf -> NaN. It is unclear whether the extra rewriting of every derivative
+    Rewriting negation as multiplication and applying local_mul_switch_sink and
+    local_div_switch_sink to a fixed point on the derivative's inner graph before
+    fusion inlining fixes this case. Negation normalization exposes switches to
+    these rewrites, which move invalid arithmetic inside zero-valued switch guards
+    and avoid 0 * inf -> NaN. It is unclear whether the extra rewriting of every derivative
     graph is worth supporting this limiting case, where the output is already +inf.
     """
     if mode == "NUMBA":
