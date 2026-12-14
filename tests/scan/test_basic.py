@@ -30,7 +30,7 @@ from pytensor.gradient import NullTypeGradError, disconnected_grad, grad, pushfo
 from pytensor.graph.basic import Apply, Variable
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.op import Op
-from pytensor.graph.replace import vectorize_graph
+from pytensor.graph.replace import clone_replace, vectorize_graph
 from pytensor.graph.rewriting.basic import MergeOptimizer
 from pytensor.graph.traversal import ancestors, apply_ancestors
 from pytensor.graph.utils import MissingInputError
@@ -505,6 +505,18 @@ class TestScan:
         out1, out2 = fun(inputs)
         utt.assert_allclose(out1, expected_out1)
         utt.assert_allclose(out2, expected_out2)
+
+    def test_replace_nonseq_input_with_static_length_one(self):
+        inp = vector()
+        singleton = pt.vector(shape=(1,))
+        outputs = scan(
+            lambda x: x.sum(), non_sequences=[inp], n_steps=2, return_updates=False
+        )
+
+        [replaced] = clone_replace([outputs], {inp: singleton}, rebuild_strict=False)
+        f = function([singleton], replaced)
+        values = np.array([3], dtype=singleton.dtype)
+        np.testing.assert_array_equal(f(values), [3, 3])
 
     def test_one_sequence_one_output_weights(self):
         """
