@@ -70,11 +70,19 @@ def test_fused_elemwise_benchmark_numba(benchmark):
     _test_fused_elemwise_benchmark("NUMBA", benchmark)
 
 
-def test_shared_exp_benchmark(benchmark):
+@pytest.mark.parametrize(
+    "with_grad", [False, True], ids=["forward", "forward_and_grad"]
+)
+def test_shared_exp_benchmark(benchmark, with_grad):
     x = vector("x", dtype="float64")
     x_val = np.random.default_rng(42).normal(size=100_000)
-    out = softplus(x) + softplus(-x) + sigmoid(x)
-    expected = np.logaddexp(0, x_val) + np.logaddexp(0, -x_val) + expit(x_val)
+    p = sigmoid(x)
+    p_val = expit(x_val)
+    out = softplus(x) + softplus(-x) + p
+    expected = np.logaddexp(0, x_val) + np.logaddexp(0, -x_val) + p_val
+    if with_grad:
+        out = [out, grad(p.sum(), x)]
+        expected = [expected, p_val * expit(-x_val)]
 
     func = function([x], out, mode="NUMBA", trust_input=True)
     assert len(func.maker.fgraph.apply_nodes) == 1

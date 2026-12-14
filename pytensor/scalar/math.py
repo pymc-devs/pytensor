@@ -18,6 +18,7 @@ from pytensor.scalar.basic import (
     _resolve_float_dtypes,
     _resolve_float_no_complex_dtypes,
     as_scalar,
+    cast,
     complex_types,
     discrete_dtypes,
     discrete_types,
@@ -1223,8 +1224,9 @@ class Sigmoid(UnaryScalarOp):
     def pullback(self, inp, outputs, grads):
         (x,) = inp
         (gz,) = grads
+        # The complement can still be representable when sigmoid(x) rounds to one.
         y = sigmoid(x)
-        rval = gz * y * (1.0 - y)
+        rval = gz * y * sigmoid(-cast(x, y.type.dtype))
 
         assert rval.type.dtype.find("float") != -1
 

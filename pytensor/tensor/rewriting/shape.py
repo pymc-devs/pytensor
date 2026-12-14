@@ -746,15 +746,7 @@ def local_fuse_expand_dims_reshape(fgraph, node):
 @register_specialize
 @node_rewriter([Reshape])
 def local_reshape_lift(fgraph, node):
-    """
-        Reshape(UnaryElemwise(x)) -> UnaryElemwise(Reshape(x))
-
-    Notes
-    -----
-    This rewrite is needed by `log1msigm_to_softplus` in order to get applied
-    when there is a reshape.
-
-    """
+    """Reshape(UnaryElemwise(x)) -> UnaryElemwise(Reshape(x))."""
     if not (
         node.inputs[0].owner
         and isinstance(node.inputs[0].owner.op, Elemwise)

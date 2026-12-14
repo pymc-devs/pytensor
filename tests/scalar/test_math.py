@@ -8,10 +8,11 @@ import scipy.special as sp
 import pytensor.tensor as pt
 from pytensor import function
 from pytensor.compile.mode import Mode
+from pytensor.gradient import grad
 from pytensor.graph import ancestors
 from pytensor.graph.fg import FunctionGraph
 from pytensor.link.c.basic import CLinker
-from pytensor.scalar import ScalarLoop, float32, float64, int32
+from pytensor.scalar import ScalarLoop, float32, float64, int32, uint8
 from pytensor.scalar.math import (
     betainc,
     betainc_grad,
@@ -19,6 +20,7 @@ from pytensor.scalar.math import (
     gammaincc,
     hyp2f1,
     psi,
+    sigmoid,
 )
 from tests.link.test_link import make_function
 
@@ -185,3 +187,28 @@ def test_psi(linker):
     for x_test in [0.7, 1.5, 6.3, 51.7]:
         np.testing.assert_allclose(fn(x_test), scipy.special.psi(x_test), rtol=1e-13)
     np.testing.assert_allclose(fn(-0.7), scipy.special.psi(-0.7), rtol=1e-13)
+
+
+def test_sigmoid_grad_precision():
+    x = float64("x")
+    grad_fn = function([x], grad(sigmoid(x), x))
+
+    for z in [50.0, 100.0, 500.0]:
+        expected = sp.expit(z) * sp.expit(-z)
+        np.testing.assert_allclose([grad_fn(z), grad_fn(-z)], expected, atol=0)
+
+    # Negating before casting would wrap uint8(1) to 255.
+    x = uint8("x")
+    grad_fn = function([x], grad(sigmoid(x), x))
+    np.testing.assert_allclose(grad_fn(np.uint8(1)), sp.expit(1) * sp.expit(-1))
+
+
+def test_sigmoid_grad_at_zero():
+    x = float64("x")
+    derivatives = []
+    grad_x = sigmoid(x)
+    for _ in range(5):
+        grad_x = grad(grad_x, wrt=x)
+        derivatives.append(grad_x)
+    evaluate = function([x], derivatives)
+    np.testing.assert_allclose(evaluate(0.0), [1 / 4, 0, -1 / 8, 0, 1 / 4])

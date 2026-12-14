@@ -1,520 +1,300 @@
 import numpy as np
+import pytest
 
 import pytensor
-import pytensor.scalar as ps
 import pytensor.tensor as pt
-from pytensor.configdefaults import config
-from pytensor.graph.basic import equal_computations
-from pytensor.graph.fg import FunctionGraph
-from pytensor.graph.rewriting.basic import (
-    check_stack_trace,
-)
-from pytensor.graph.rewriting.utils import rewrite_graph
-from pytensor.tensor.math import (
-    cast,
-    exp,
-    log,
-    log1p,
-    mul,
-    neg,
-    sigmoid,
-)
-from pytensor.tensor.rewriting.math.basic import (
-    is_1pexp,
-)
-from pytensor.tensor.rewriting.math.sigmoid import (
-    compute_mul,
-    parse_mul_tree,
-    perform_sigm_times_exp,
-    simplify_mul,
-)
-from pytensor.tensor.shape import Reshape
-from pytensor.tensor.type import (
-    dscalar,
-    fmatrix,
-    fscalar,
-    matrix,
-    scalar,
-    vector,
-    vectors,
-)
-from tests import unittest_tools as utt
-from tests.tensor.rewriting.math.test_basic import rewrite
+from pytensor.compile.mode import Mode
+from pytensor.graph.rewriting.basic import check_stack_trace
+from pytensor.tensor.rewriting.math.sigmoid import local_sigmoid_from_reciprocal
 from tests.unittest_tools import RewriteTester
 
 
-def test_local_reciprocal_1_plus_exp():
-    x = vector("x")
-    y = pt.reciprocal(1 + exp(x))
-    z = rewrite_graph(y, include=["canonicalization", "stabilize", "specialize"])
-    assert z.owner.op == sigmoid
+# Canonicalize the inputs before stabilization.
+STABILIZATION_PASSES = ("canonicalize", "stabilize")
+SPECIALIZATION_PASSES = (*STABILIZATION_PASSES, "specialize")
 
 
-class TestSigmoidRewrites:
-    def get_mode(self, excluding=None):
-        """
-        Return appropriate mode for the tests.
+def test_sigmoid_quotients():
+    """Stabilize exponential quotients and preserve unmatched factors."""
+    x = pt.dvector("x")
+    exp_x, exp_neg_x = pt.exp(x), pt.exp(-x)
+    denom, neg_denom = 1 + exp_x, 1 + exp_neg_x
+    p = pt.sigmoid(x)
+    outputs = [
+        exp_x / denom,
+        1.0 / neg_denom,
+        pt.fill(x, -1.0) / neg_denom,
+        (pt.fill(x, -1.0) * exp_x) / (denom * neg_denom),
+    ]
+    result = RewriteTester([x], outputs, include=SPECIALIZATION_PASSES)
+    result.assert_graph(p, p, -p, -(p * p))
+    result.assert_eval(np.array([-2.0, 0.5, 2.0]))
 
-        Parameters
-        ----------
-        excluding
-            List of rewrites to exclude.
+    p_tail = np.array([0.0, 1.0])
+    result.assert_allclose(
+        [np.array([-800.0, 800.0])],
+        [p_tail, p_tail, -p_tail, -(p_tail**2)],
+    )
 
-        Returns
-        -------
-        The current default mode unless the `config.mode` option is
-        set to 'FAST_COMPILE' (in which case it is replaced by the 'FAST_RUN'
-        mode), without the rewrites specified in `excluding`.
-        """
-        if excluding is None:
-            excluding = []
-        m = config.mode
-        if m == "FAST_COMPILE":
-            mode = pytensor.compile.mode.get_mode("FAST_RUN")
-        else:
-            mode = pytensor.compile.mode.get_default_mode()
-        if excluding:
-            return mode.excluding(*excluding)
-        else:
-            return mode
-
-    def test_exp_over_1_plus_exp(self):
-        m = self.get_mode(excluding=["local_elemwise_fusion"])
-
-        x = vector()
-        data = np.random.random(54).astype(config.floatX)
-
-        # tests exp_over_1_plus_exp
-        f = pytensor.function([x], exp(x) / (1 + exp(x)), mode=m)
-        assert [node.op for node in f.maker.fgraph.toposort()] == [sigmoid]
-        f(data)
-        f = pytensor.function([x], exp(x) / (2 + exp(x)), mode=m)
-        assert [node.op for node in f.maker.fgraph.toposort()] != [sigmoid]
-        f(data)
-        f = pytensor.function([x], exp(x) / (1 - exp(x)), mode=m)
-        assert [node.op for node in f.maker.fgraph.toposort()] != [sigmoid]
-        f(data)
-        f = pytensor.function([x], exp(x + 1) / (1 + exp(x)), mode=m)
-        assert [node.op for node in f.maker.fgraph.toposort()] != [sigmoid]
-        f(data)
-
-        # tests inv_1_plus_exp
-        f = pytensor.function([x], pt.fill(x, 1.0) / (1 + exp(-x)), mode=m)
-        # todo: solve issue #4589 first
-        # assert check_stack_trace(f, ops_to_check=sigmoid)
-        assert [node.op for node in f.maker.fgraph.toposort()] == [sigmoid]
-        f(data)
-        f = pytensor.function([x], pt.fill(x, 1.0) / (2 + exp(-x)), mode=m)
-        assert [node.op for node in f.maker.fgraph.toposort()] != [sigmoid]
-        f(data)
-        f = pytensor.function([x], pt.fill(x, 1.0) / (1 - exp(-x)), mode=m)
-        assert [node.op for node in f.maker.fgraph.toposort()] != [sigmoid]
-        f(data)
-        f = pytensor.function([x], pt.fill(x, 1.1) / (1 + exp(-x)), mode=m)
-        assert [node.op for node in f.maker.fgraph.toposort()] != [sigmoid]
-        f(data)
-
-        # tests inv_1_plus_exp with neg
-        f = pytensor.function([x], pt.fill(x, -1.0) / (1 + exp(-x)), mode=m)
-        # todo: solve issue #4589 first
-        # assert check_stack_trace(
-        #     f, ops_to_check=[sigmoid, neg_inplace])
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] == [
-            ps.sigmoid,
-            ps.neg,
-        ]
-        f(data)
-        f = pytensor.function([x], pt.fill(x, -1.0) / (1 - exp(-x)), mode=m)
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] != [
-            ps.sigmoid,
-            ps.neg,
-        ]
-        f(data)
-        f = pytensor.function([x], pt.fill(x, -1.0) / (2 + exp(-x)), mode=m)
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] != [
-            ps.sigmoid,
-            ps.neg,
-        ]
-        f(data)
-        f = pytensor.function([x], pt.fill(x, -1.1) / (1 + exp(-x)), mode=m)
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] != [
-            ps.sigmoid,
-            ps.neg,
-        ]
-        f(data)
-
-        # tests double inv_1_plus_exp with neg
-        # (-1)(exp(x)) / (1+exp(x))(1+exp(-x))
-        # = (-1)/(1+exp(-x)) * exp(x)/(1+exp(x))
-        # = - (sigm(x) * sigm(x))
-        f = pytensor.function(
-            [x],
-            (pt.fill(x, -1.0) * exp(x)) / ((1 + exp(x)) * (1 + exp(-x))),
-            mode=m,
-        )
-        # todo: solve issue #4589 first
-        # assert check_stack_trace(f, ops_to_check=[sigmoid, mul])
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] == [
-            ps.sigmoid,
-            ps.mul,
-            ps.neg,
-        ]
-        f(data)
-        f = pytensor.function(
-            [x],
-            (pt.fill(x, -1.1) * exp(x)) / ((1 + exp(x)) * (1 + exp(-x))),
-            mode=m,
-        )
-        # The extra factor 1.1 survives in the product of the two sigmoids.
-        nodes = f.maker.fgraph.toposort()
-        assert [node.op.scalar_op for node in nodes] == [ps.sigmoid, ps.mul, ps.neg]
-        assert nodes[1].nin == 3
-        f(data)
-        f = pytensor.function(
-            [x],
-            (pt.fill(x, -1.0) * exp(x)) / ((2 + exp(x)) * (1 + exp(-x))),
-            mode=m,
-        )
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] != [
-            ps.sigmoid,
-            ps.mul,
-            ps.neg,
-        ]
-        f(data)
-        f = pytensor.function(
-            [x],
-            (pt.fill(x, -1.0) * exp(x)) / ((1 + exp(x)) * (2 + exp(-x))),
-            mode=m,
-        )
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] != [
-            ps.sigmoid,
-            ps.mul,
-            ps.neg,
-        ]
-        f(data)
-        f = pytensor.function(
-            [x],
-            (pt.fill(x, -1.0) * exp(x)) / ((1 + exp(x)) * (1 + exp(x))),
-            mode=m,
-        )
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] != [
-            ps.sigmoid,
-            ps.mul,
-            ps.neg,
-        ]
-        f(data)
-        f = pytensor.function(
-            [x],
-            (pt.fill(x, -1.0) * exp(x)) / ((1 + exp(x)) * (2 + exp(-x))),
-            mode=m,
-        )
-        assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] != [
-            ps.sigmoid,
-            ps.mul,
-            ps.neg,
-        ]
-        f(data)
-
-    def test_local_1msigmoid(self):
-        m = self.get_mode(excluding=["fusion", "inplace", "scalarize"])
-        x = fscalar()
-        xd = dscalar()
-
-        # Test `exp_over_1_plus_exp`
-        f = pytensor.function([x], 1 - exp(x) / (1 + exp(x)), mode=m)
-        # FIXME: PatternNodeRewriter does not copy stack trace
-        #  (see https://github.com/Theano/Theano/issues/4581)
-        # assert check_stack_trace(f, ops_to_check=[neg, sigmoid])
-        assert equal_computations(f.maker.fgraph.outputs, [sigmoid(-x)])
-
-        # Test `inv_1_plus_exp`
-        f = pytensor.function(
-            [x], 1 - pt.full_like(x, 1.0, dtype=x.dtype) / (1 + exp(-x)), mode=m
-        )
-        # assert check_stack_trace(f, ops_to_check=[neg, sigmoid])
-        assert equal_computations(f.maker.fgraph.outputs, [sigmoid(-x)])
-
-        # Test float constant
-        for out, expected in [
-            (np.array(1.0, "float32") - sigmoid(x), sigmoid(-x)),
-            (np.array(1.0, "float64") - pt.sigmoid(x), cast(sigmoid(-x), "float64")),
-            (np.array(1.0, "float32") - sigmoid(xd), sigmoid(-xd)),
-            (np.array(1.0, "float64") - sigmoid(xd), sigmoid(-xd)),
-            (np.sum(1 / np.array([2, 3, 6], "float32")) - sigmoid(x), sigmoid(-x)),
-            (np.sum(1 / np.array([2, 3, 6], "float64")) - sigmoid(xd), sigmoid(-xd)),
-            (np.float32(1 - 9e-6) - sigmoid(x), np.float32(1 - 9e-6) - sigmoid(x)),
-            (np.float64(1 - 1e-9) - sigmoid(xd), np.float64(1 - 1e-9) - sigmoid(xd)),
-        ]:
-            rewritten = rewrite_graph(
-                out, include=["canonicalize", "specialize", "stabilize"]
-            )
-            utt.assert_equal_computations([rewritten], [expected], original=out)
-
-    def test_local_sigm_times_exp(self):
-        """
-        exp(x) * sigm(-x) -> sigm(x)
-        exp(-x) * sigm(x) -> sigm(-x)
-        """
-
-        def match(func, ops):
-            # print [node.op.scalar_op for node in func.maker.fgraph.toposort()]
-            assert [node.op for node in func.maker.fgraph.toposort()] == ops
-
-        m = self.get_mode(excluding=["local_elemwise_fusion", "inplace"])
-        x, y = vectors("x", "y")
-
-        f = pytensor.function([x], sigmoid(-x) * exp(x), mode=m)
-        match(f, [sigmoid])
-        assert check_stack_trace(f, ops_to_check=sigmoid)
-
-        f = pytensor.function([x], sigmoid(x) * exp(-x), mode=m)
-        match(f, [neg, sigmoid])
-        assert check_stack_trace(f, ops_to_check=sigmoid)
-
-        f = pytensor.function([x], -(-(-(sigmoid(x)))) * exp(-x), mode=m)
-        match(f, [neg, sigmoid, neg])
-        # assert check_stack_trace(f, ops_to_check=sigmoid)
-
-        f = pytensor.function(
-            [x, y],
-            (sigmoid(x) * sigmoid(-y) * -exp(-x) * exp(x * y) * exp(y)),
-            mode=m,
-        )
-        topo = f.maker.fgraph.toposort()
-        for op, nb in [(sigmoid, 2), (mul, 2), (neg, 2), (exp, 1)]:
-            assert sum(n.op == op for n in topo) == nb
-        # assert check_stack_trace(f, ops_to_check=[sigmoid, mul,
-        #                                           exp])
-
-    def test_perform_sigm_times_exp(self):
-        """Test the core function doing the `sigm_times_exp` rewrite.
-
-        It is easier to test different graph scenarios this way than by
-        compiling an PyTensor function.
-        """
-
-        x, y, z, t = vectors("x", "y", "z", "t")
-        exp_op = exp
-
-        def check(expr1, expr2):
-            trees = [parse_mul_tree(e) for e in (expr1, expr2)]
-            perform_sigm_times_exp(trees[0])
-            trees[0] = simplify_mul(trees[0])
-            good = equal_computations([compute_mul(trees[0])], [compute_mul(trees[1])])
-            # if not good:
-            #     print(trees[0])
-            #     print(trees[1])
-            #     print("***")
-            #     pytensor.printing.debugprint(compute_mul(trees[0]))
-            #     print("***")
-            #     pytensor.printing.debugprint(compute_mul(trees[1]))
-            assert good
-
-        check(sigmoid(x) * exp_op(-x), sigmoid(-x))
-        check(
-            -x * sigmoid(x) * (y * (-1 * z) * exp_op(-x)),
-            -x * sigmoid(-x) * (y * (-1 * z)),
-        )
-        check(
-            -sigmoid(-x)
-            * (
-                exp_op(y)
-                * (-exp_op(-z) * 3 * -exp_op(x))
-                * (y * 2 * (-sigmoid(-y) * (z + t) * exp_op(z)) * sigmoid(z))
-            )
-            * -sigmoid(x),
-            sigmoid(x)
-            * (-sigmoid(y) * (-sigmoid(-z) * 3) * (y * 2 * ((z + t) * exp_op(z))))
-            * (-sigmoid(x)),
-        )
-        check(
-            exp_op(-x) * -exp_op(-x) * (-sigmoid(x) * -sigmoid(x)),
-            -sigmoid(-x) * sigmoid(-x),
-        )
-        check(-exp_op(x) * -sigmoid(-x) * -exp_op(-x), -sigmoid(-x))
-
-    def test_grad_log1msigm(self):
-        # At some point, this returned nan, because (1 - sigm(x)) was
-        # on both the numerator and the denominator of a fraction,
-        # but the two nodes in question had not been merged.
-        x = matrix("x")
-        lr = scalar("lr")
-
-        s = sigmoid(x)
-        l = log(1 - s)
-        c = l.mean()
-        ux = x - lr * pytensor.grad(c, x)
-
-        # Before the rewriting, inf and NaN will be produced in the graph,
-        # and DebugMode will complain. Everything is fine afterwards.
-        mode = self.get_mode()
-        if not isinstance(mode, pytensor.compile.debug.debugmode.DebugMode):
-            f = pytensor.function([x, lr], ux, mode=mode)
-            ux_v = f([[50]], 0.1)
-            assert not np.isnan(ux_v)
+    x, c, d = pt.dscalars("x", "c", "d")
+    exp_x, exp_neg_x = pt.exp(x), pt.exp(-x)
+    p = pt.sigmoid(x)
+    almost_one = np.nextafter(1.0, 0.0)
+    outputs = [
+        exp_x / (2 + exp_x),
+        exp_x / (1 - exp_x),
+        pt.exp(1 + x) / (1 + exp_x),
+        1.1 / (1 + exp_neg_x),
+        -1.0 / (1 - exp_neg_x),
+        -exp_x / ((1 + exp_x) * (2 + exp_neg_x)),
+        -exp_x / ((2 + exp_x) * (1 + exp_neg_x)),
+        2 / (2 + exp_x),
+        (c * exp_x) * d / (1 + exp_x),
+        (c * exp_x) / ((1 + exp_neg_x) * (1 + exp_x) * d),
+        exp_x / (almost_one + exp_x),
+    ]
+    result = RewriteTester([x, c, d], outputs, include=SPECIALIZATION_PASSES)
+    result.assert_graph(
+        outputs[0],
+        outputs[1],
+        pt.sigmoid(-x) * pt.exp(1 + x),
+        p * 1.1,
+        outputs[4],
+        -(p / (2 + exp_neg_x)),
+        -(p * exp_x / (2 + exp_x)),
+        outputs[7],
+        pt.mul(c, p, d),
+        pt.mul(p, c, p) / d,
+        outputs[-1],
+    )
+    result.assert_eval(0.5, -2.0, 3.0)
 
 
-class TestSoftplusRewrites:
-    def setup_method(self):
-        if pytensor.config.mode == "FAST_COMPILE":
-            m = pytensor.compile.mode.get_mode("FAST_RUN").excluding(
-                "local_elemwise_fusion"
-            )
-        else:
-            m = pytensor.compile.mode.get_default_mode().excluding(
-                "local_elemwise_fusion"
-            )
-        self.m = m
-
-    def test_logsigm_to_softplus(self):
-        x = vector()
-
-        out = log(sigmoid(x))
-        f = pytensor.function([x], out, mode=self.m)
-
-        # Fix ticket #4581 first
-        # assert check_stack_trace(
-        #     f, ops_to_check=(pytensor.scalar.Neg,
-        #                      ScalarSoftplus))
-        topo = f.maker.fgraph.toposort()
-        assert len(topo) == 3
-        assert isinstance(topo[0].op.scalar_op, pytensor.scalar.Neg)
-        assert isinstance(topo[1].op.scalar_op, pytensor.scalar.Softplus)
-        assert isinstance(topo[2].op.scalar_op, pytensor.scalar.Neg)
-        f(np.random.random(54).astype(config.floatX))
-
-    def test_log1msigm_to_softplus(self):
-        x = matrix()
-
-        out = log(1 - sigmoid(x))
-        f = pytensor.function([x], out, mode=self.m)
-        topo = f.maker.fgraph.toposort()
-        assert len(topo) == 2
-        assert isinstance(topo[0].op.scalar_op, pytensor.scalar.Softplus)
-        assert isinstance(topo[1].op.scalar_op, pytensor.scalar.Neg)
-        # assert check_stack_trace(f, ops_to_check='all')
-        f(np.random.random((54, 11)).astype(config.floatX))
-
-        # Test close to 1
-        x_dtype = np.dtype(x.dtype).type
-        out = log(np.nextafter(x_dtype(1), x_dtype(2)) - sigmoid(x))
-        f = pytensor.function([x], out, mode=self.m)
-        topo = f.maker.fgraph.toposort()
-        assert len(topo) == 2
-        assert isinstance(topo[0].op.scalar_op, pytensor.scalar.Softplus)
-        assert isinstance(topo[1].op.scalar_op, pytensor.scalar.Neg)
-
-        # Same test with a flatten
-        out = log(1 - pt.flatten(sigmoid(x)))
-        f = pytensor.function([x], out, mode=self.m)
-
-        # assert check_stack_trace(f, ops_to_check='all')
-        topo = f.maker.fgraph.toposort()
-        assert len(topo) == 3
-        assert pt.is_flat(topo[0].outputs[0])
-        assert isinstance(topo[1].op.scalar_op, pytensor.scalar.Softplus)
-        assert isinstance(topo[2].op.scalar_op, pytensor.scalar.Neg)
-        f(np.random.random((54, 11)).astype(config.floatX))
-
-        # Same test with a reshape
-        out = log(1 - sigmoid(x).reshape([x.size]))
-        f = pytensor.function([x], out, mode=self.m)
-        topo = f.maker.fgraph.toposort()
-        # assert len(topo) == 3
-        assert any(isinstance(node.op, Reshape) for node in topo)
-        assert any(
-            isinstance(
-                getattr(node.op, "scalar_op", None),
-                pytensor.scalar.Softplus,
-            )
-            for node in topo
-        )
-        f(np.random.random((54, 11)).astype(config.floatX))
-
-    def test_log1p_neg_sigmoid_to_softpuls(self):
-        x = scalar()
-        out = log1p(-sigmoid(x))
-        f = pytensor.function([x], out, mode=self.m.excluding("scalarize"))
-
-        topo = f.maker.fgraph.toposort()
-        assert len(topo) == 2
-        assert isinstance(topo[0].op.scalar_op, pytensor.scalar.Softplus)
-        assert isinstance(topo[1].op.scalar_op, pytensor.scalar.Neg)
-
-        # This value would underflow to -inf without rewrite
-        assert np.isclose(f(37.0), -37.0)
+def test_nested_sigmoid_quotients():
+    """Match both exponentials before the outer quotient can overflow."""
+    x, y = pt.fscalars("x", "y")
+    wide = pt.dscalar("wide")
+    u, v = pt.exp(x), pt.exp(y)
+    inner = (u * v) / (1 + u)
+    outputs = [
+        inner / (1 + v),
+        wide * inner / (1 + v),
+    ]
+    result = RewriteTester([x, y, wide], outputs, include=STABILIZATION_PASSES)
+    p, q = pt.sigmoid(x), pt.sigmoid(y)
+    result.assert_graph(p * q, pt.mul(wide, p, q), strict_dtype=True)
+    result.assert_eval(1, 2, 2, rtol=1e-6)
+    result.assert_allclose([1, 90, 2], [0.7310586, 1.4621172])
 
 
-class TestSigmoidUtils:
-    """Test utility functions used in the rewrites for `sigmoid`/`softplus` expressions."""
-
-    def test_compute_mul(self):
-        x, y, z = vectors("x", "y", "z")
-        tree = (x * y) * -z
-        mul_tree = parse_mul_tree(tree)
-        assert parse_mul_tree(compute_mul(mul_tree)) == mul_tree
-        assert equal_computations([compute_mul(parse_mul_tree(tree))], [tree])
-
-    def test_parse_mul_tree(self):
-        x, y, z = vectors("x", "y", "z")
-        assert parse_mul_tree(x * y) == [False, [[False, x], [False, y]]]
-        assert parse_mul_tree(-(x * y)) == [True, [[False, x], [False, y]]]
-        assert parse_mul_tree(-x * y) == [False, [[True, x], [False, y]]]
-        assert parse_mul_tree(-x) == [True, x]
-        assert parse_mul_tree((x * y) * -z) == [
-            False,
-            [[False, [[False, x], [False, y]]], [True, z]],
-        ]
-
-    def test_is_1pexp(self):
-        x = vector("x")
-        exp_op = exp
-        assert is_1pexp(1 + exp_op(x), False) == (False, x)
-        assert is_1pexp(exp_op(x) + 1, False) == (False, x)
-        for neg_, exp_arg in (
-            is_1pexp(x, only_process_constants=False)
-            for x in [(1 + exp_op(-x)), (exp_op(-x) + 1)]
-        ):
-            assert not neg_ and equal_computations([exp_arg], [-x])
-        assert is_1pexp(1 - exp_op(x), False) is None
-        assert is_1pexp(2 + exp_op(x), False) is None
-        assert is_1pexp(exp_op(x) + 2, False) is None
-        assert is_1pexp(exp_op(x) - 1, False) is None
-        assert is_1pexp(-1 + exp_op(x), False) is None
-        assert is_1pexp(1 + 2 * exp_op(x), False) is None
+def test_sigmoid_from_reciprocal():
+    """Stabilize a reciprocal of one plus an exponential."""
+    x = pt.dscalar("x")
+    result = RewriteTester(
+        [x],
+        [pt.reciprocal(1 + pt.exp(x))],
+        include=None,
+        custom_rewrite=local_sigmoid_from_reciprocal,
+    )
+    result.assert_graph(pt.sigmoid(-x))
+    result.assert_eval(0.5)
+    result.assert_allclose([-800.0], [1.0])
 
 
-def test_local_logit_sigmoid():
-    """Test that graphs of the form ``logit(sigmoid(x))`` and ``sigmoid(logit(x))`` get rewritten to ``x``."""
+def test_sigmoid_complements():
+    """Recognize both complement forms and preserve the promoted output dtype."""
+    x = pt.fscalar("x")
+    y = pt.dscalar("y")
+    one32, one64 = np.float32(1), np.float64(1)
+    almost_one = np.nextafter(one64, 0) - pt.sigmoid(y)
+    result = RewriteTester(
+        [x, y],
+        [
+            one32 - pt.sigmoid(x),
+            one64 - pt.sigmoid(x),
+            one32 - pt.sigmoid(y),
+            almost_one,
+        ],
+    )
+    result.assert_graph(
+        pt.sigmoid(-x),
+        pt.cast(pt.sigmoid(-x), "float64"),
+        pt.sigmoid(-y),
+        almost_one,
+        strict_dtype=True,
+    )
+    result.assert_eval(np.float32(0.25), -0.5, rtol=1e-6)
 
-    def logit_fn(x):
-        return log(x / (1 - x))
-
-    x = fmatrix()
-
-    out = sigmoid(logit_fn(x))
-    fg = rewrite(FunctionGraph([x], [out]))
-    assert not list(fg.toposort())
-    assert fg.inputs[0] is fg.outputs[0]
-
-    out = logit_fn(sigmoid(x))
-    fg = rewrite(FunctionGraph([x], [out]))
-    assert not list(fg.toposort())
-    assert fg.inputs[0] is fg.outputs[0]
+    x = pt.dscalar("x")
+    p = pt.sigmoid(x)
+    q = pt.sigmoid(-x)
+    result = RewriteTester([x], [1 - p, 1 + (-p)], include=STABILIZATION_PASSES)
+    result.assert_graph(q, q)
+    result.assert_eval(0.5)
 
 
-def test_local_odds_sigmoid():
-    """Test that ``sigmoid(x) / (1 - sigmoid(x))`` and its inverse rewrite to ``exp(+-x)``.
+def test_sigmoid_complement_signed_integer_wraparound():
+    """We allow signed integer negation even though the minimum wraps to itself."""
+    x = pt.vector("x", dtype="int8")
+    result = RewriteTester([x], [1 - pt.sigmoid(x)], include=STABILIZATION_PASSES)
+    result.assert_graph(pt.sigmoid(-x))
 
-    1 - sigmoid(x) cancels to exactly zero for x >~ 37, so the un-rewritten ratio is
-    inf (resp. 0) long before exp(+-x) stops being representable.
-    """
-    x = dscalar("x")
+    # The original gives [1, 1], but negating -128 wraps to -128 in int8.
+    values = np.array([-127, -128], dtype="int8")
+    result.assert_allclose([values], [[1.0, 0.0]])
 
-    result = RewriteTester([x], [sigmoid(x) / (1 - sigmoid(x))])
-    result.assert_graph(exp(x))
+
+def test_sigmoid_logit():
+    """Cancel a sigmoid applied to a logit."""
+    x = pt.fmatrix("x")
+    result = RewriteTester(
+        [x], [pt.sigmoid(pt.log(x / (1 - x)))], include=STABILIZATION_PASSES
+    )
+    result.assert_graph(x)
+    result.assert_eval(np.array([[0.25, 0.5, 0.75]], dtype="float32"))
+
+
+def test_log_sigmoid_to_softplus():
+    """Rewrite log sigmoids and their complements through reshapes."""
+    x = pt.dmatrix("x")
+    p = pt.sigmoid(x)
+    almost_one = pt.constant([[np.nextafter(1.0, 2.0)]])
+    outputs = [
+        pt.log(p),
+        pt.log(1 - p),
+        pt.log(1 - p.flatten()),
+        pt.log(1 - p.reshape([x.size])),
+        pt.log(almost_one - p),
+    ]
+    result = RewriteTester([x], outputs, include=SPECIALIZATION_PASSES)
+    result.assert_graph(
+        -pt.softplus(-x),
+        -pt.softplus(x),
+        -pt.softplus(x.flatten()),
+        -pt.softplus(x.reshape([x.size])),
+        outputs[-1],
+    )
+    result.assert_eval(np.array([[-0.5, 0.25], [0.75, -1.0]]))
+
+
+def test_log1p_neg_sigmoid_to_softplus():
+    """Use softplus to keep the log of a sigmoid complement finite."""
+    x = pt.dscalar("x")
+    p = pt.sigmoid(x)
+    stable = -pt.softplus(x)
+    result = RewriteTester(
+        [x], [pt.log1p(-p), pt.log1p(-1.0 * p)], include=STABILIZATION_PASSES
+    )
+    result.assert_graph(stable, stable)
+    result.assert_eval(0.5)
+    result.assert_allclose([37.0], [-37.0, -37.0])
+
+
+def test_exp_sigmoid_products():
+    """Simplify exponential and sigmoid pairs and preserve other factors and signs."""
+    x, y = pt.dvectors("x", "y")
+    p, q = pt.sigmoid(x), pt.sigmoid(-x)
+    exp_x, exp_neg_x = pt.exp(x), pt.exp(-x)
+    almost_negative = pt.constant([np.nextafter(-1.0, 0.0)]) * x
+    nonmatch = p * pt.exp(almost_negative)
+    outputs = [
+        q * exp_x,
+        p * exp_neg_x,
+        -(-(-p)) * exp_neg_x,
+        (q * y) * (exp_x * pt.sigmoid(y)) * pt.exp(-y),
+        p * pt.sigmoid(-y) * -exp_neg_x * pt.exp(x * y) * pt.exp(y),
+        exp_neg_x * -exp_neg_x * (-p * -p),
+        -exp_x * -q * -exp_neg_x,
+        nonmatch,
+    ]
+    result = RewriteTester([x, y], outputs, include=SPECIALIZATION_PASSES)
+    result.assert_graph(
+        p,
+        q,
+        -q,
+        pt.mul(p, y, pt.sigmoid(-y)),
+        -pt.mul(q, pt.sigmoid(y), pt.exp(x * y)),
+        -pt.sqr(q),
+        -q,
+        p * pt.exp(-(pt.constant([np.nextafter(1.0, 0.0)]) * x)),
+    )
+    assert check_stack_trace(result.rewr_fg, ops_to_check=pt.sigmoid)
+    result.assert_eval(np.array([-0.5, 0.25]), np.array([0.75, -1.0]))
+
+
+def test_sigmoid_ratios():
+    """Stabilize both odds ratios and require exactly opposing arguments."""
+    x = pt.dscalar("x")
+    p, q = pt.sigmoid(x), pt.sigmoid(-x)
+    exp_x, exp_neg_x = pt.exp(x), pt.exp(-x)
+    result = RewriteTester(
+        [x],
+        [p / (1 - p), (1 - p) / p, p / q, q / p, exp_x * q / p],
+        include=STABILIZATION_PASSES,
+    )
+    result.assert_graph(
+        exp_x, exp_neg_x, exp_x, exp_neg_x, pt.constant(1.0, dtype=x.dtype)
+    )
     result.assert_eval(np.array(0.5))
 
-    result = RewriteTester([x], [(1 - sigmoid(x)) / sigmoid(x)])
-    result.assert_graph(exp(-x))
-    result.assert_eval(np.array(0.5))
+    ratio = p / pt.sigmoid(np.nextafter(-1.0, 0.0) * x)
+    expected = p / pt.sigmoid(-(np.nextafter(1.0, 0.0) * x))
+    RewriteTester([x], [ratio], include=STABILIZATION_PASSES).assert_graph(expected)
+
+
+def test_sigmoid_complements_after_exp_quotients():
+    """Compose quotient stabilization with sigmoid complements and their logarithms."""
+    x = pt.fscalar("x")
+    exp_x = pt.exp(x)
+    q = pt.sigmoid(-x)
+    complement = 1 - exp_x / (1 + exp_x)
+    inverse = 1 / (1 + exp_x)
+    outputs = [complement, 1 - 1 / (1 + pt.exp(-x)), inverse, -x]
+    result = RewriteTester([x], outputs, include=SPECIALIZATION_PASSES)
+    result.assert_graph(q, q, q, -x)
+    result.assert_eval(np.float32(0.5))
+
+    result = RewriteTester([x], [pt.log(complement)], include=STABILIZATION_PASSES)
+    result.assert_graph(-pt.softplus(x))
+    result.assert_eval(np.float32(0.5), rtol=1e-6)
+
+
+def test_sigmoid_rewrites_after_exp_log_cancellation():
+    """Stabilize forms exposed by exp/log cancellation during specialization."""
+
+    def log_odds_of_sigmoid(x):
+        return pt.log(pt.sigmoid(x) / pt.sigmoid(-x))
+
+    x = pt.dscalar("x")
+    p = pt.sigmoid(x)
+    delayed_p = log_odds_of_sigmoid(p)
+    delayed_denominator = log_odds_of_sigmoid(1 + pt.exp(x))
+    outputs = [
+        pt.log(p / (1 - p)),
+        1 - delayed_p,
+        pt.log(delayed_p),
+        pt.log1p(-delayed_p),
+        pt.exp(x) * pt.sigmoid(log_odds_of_sigmoid(-x)),
+        pt.exp(x) / delayed_denominator,
+        pt.reciprocal(delayed_denominator),
+    ]
+    result = RewriteTester([x], outputs, include=SPECIALIZATION_PASSES)
+    result.assert_graph(
+        x, pt.sigmoid(-x), -pt.softplus(-x), -pt.softplus(x), p, p, pt.sigmoid(-x)
+    )
+    result.assert_eval(0.5)
+
+
+@pytest.mark.parametrize("additive", [False, True], ids=["subtract", "add"])
+def test_log_sigmoid_complement_gradient(additive):
+    """Keep the gradient of the log complement finite in the positive tail."""
+    x, rate = pt.dmatrix("x"), pt.dscalar("rate")
+    p = pt.sigmoid(x)
+    complement = 1 + (-p) if additive else 1 - p
+    loss = pt.log(complement).mean()
+    update = x - rate * pytensor.grad(loss, x)
+    f = pytensor.function(
+        [x, rate], update, mode=Mode(linker="py", optimizer="fast_run")
+    )
+    values = np.array([[50.0, 800.0]])
+    np.testing.assert_allclose(f(values, 0.1), values + 0.05)
