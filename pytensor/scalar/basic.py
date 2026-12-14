@@ -1734,8 +1734,18 @@ class Maximum(BinaryScalarOp):
         (z,) = outputs
         if any(i.type in complex_types for i in node.inputs):
             raise NotImplementedError()
+        out_type = node.outputs[0].type
+        if node.inputs[0].type != node.inputs[1].type and out_type != float16:
+            c_type = out_type.dtype_specs()[1]
+            x = f"({c_type})({x})"
+            y = f"({c_type})({y})"
+        if out_type in discrete_types:
+            return f"{z} = (({y}) > ({x}) ? ({y}) : ({x}));"
         # Test for both y>x and x>=y to detect NaN
         return f'{z} = (({y})>({x})? ({y}): (({x})>=({y})? ({x}): nan("")));'
+
+    def c_code_cache_version(self):
+        return (5,)
 
     def pullback(self, inputs, outputs, gout):
         (x, y) = inputs
@@ -1780,7 +1790,17 @@ class Minimum(BinaryScalarOp):
         (z,) = outputs
         if any(i.type in complex_types for i in node.inputs):
             raise NotImplementedError()
+        out_type = node.outputs[0].type
+        if node.inputs[0].type != node.inputs[1].type and out_type != float16:
+            c_type = out_type.dtype_specs()[1]
+            x = f"({c_type})({x})"
+            y = f"({c_type})({y})"
+        if out_type in discrete_types:
+            return f"{z} = (({y}) < ({x}) ? ({y}) : ({x}));"
         return f'{z} = (({y})<({x})? ({y}): (({x})<=({y})? ({x}): nan("")));'
+
+    def c_code_cache_version(self):
+        return (5,)
 
     def pullback(self, inputs, outputs, gout):
         (x, y) = inputs

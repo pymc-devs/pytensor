@@ -1491,18 +1491,7 @@ class TestMinMax:
         # check_grad_max(data, eval_outputs(grad(max_and_argmax(n,
         # axis=1)[0], n)),axis=1)
 
-    @pytest.mark.parametrize(
-        "dtype",
-        (
-            "uint8",
-            "uint16",
-            "uint32",
-            pytest.param(
-                "uint64",
-                marks=pytest.mark.xfail(reason="Fails due to #770"),
-            ),
-        ),
-    )
+    @pytest.mark.parametrize("dtype", ("uint8", "uint16", "uint32", "uint64"))
     def test_uint(self, dtype):
         itype = np.iinfo(dtype)
         data = np.array(
@@ -1511,31 +1500,83 @@ class TestMinMax:
         n = vector("n", shape=(None,), dtype=dtype)
 
         min_out = min(n)
-        assert min_out.dtype == dtype
-        i_min = function([n], min_out)(data)
-        assert i_min == itype.min
-
         max_out = max(n)
+        direct_min_out = Min(axis=None)(n)
+        assert min_out.dtype == dtype
         assert max_out.dtype == dtype
-        i_max = function([n], max_out)(data)
+        assert direct_min_out.dtype == dtype
+
+        fn = function([n], [min_out, max_out, direct_min_out])
+        i_min, i_max, i_direct_min = fn(data)
+        assert i_min == itype.min
         assert i_max == itype.max
-        if dtype == "uint64":
-            assert (
-                0
-            )  # It's not failing in all the CIs but we have XPASS(strict) enabled
+        assert i_direct_min == itype.min
 
-    @pytest.mark.xfail(
-        condition=getattr(get_default_mode().linker, "c_thunks", False),
-        reason="Fails due to #770",
-    )
-    def test_uint64_special_value(self):
-        """Example from issue #770"""
-        dtype = "uint64"
-        data = np.array([0, 9223372036854775], dtype=dtype)
+        # Also verify non-zero minimum so CAReduce identity bug (1 vs NPY_MAX_UINT*) is caught
+        nonzero_data = np.array([itype.min + 5, itype.max - 3], dtype=dtype)
+        nz_min, nz_max, nz_direct_min = fn(nonzero_data)
+        assert nz_min == itype.min + 5
+        assert nz_max == itype.max - 3
+        assert nz_direct_min == itype.min + 5
+
+    @pytest.mark.parametrize("dtype", ("uint64", "int64"))
+    def test_64bit_integer_precision(self, dtype):
+        """Regression test for issue #770: preserve exact 64-bit integer values beyond float64 precision."""
+        itype = np.iinfo(dtype)
         n = vector("n", shape=(None,), dtype=dtype)
+        a = vector("a", shape=(None,), dtype=dtype)
+        b = vector("b", shape=(None,), dtype=dtype)
 
-        i_max = function([n], max(n))(data)
-        assert i_max == data.max()
+        fn = function(
+            [n, a, b], [max(n), min(n), Min(axis=None)(n), maximum(a, b), minimum(a, b)]
+        )
+
+        # Avoid -itype.min overflow in FAST_COMPILE's un-rewritten -max(-x) for int64
+        safe_min = itype.min + 1 if dtype == "int64" else itype.min
+        test_cases = [
+            (
+                np.array([0, 9223372036854775], dtype=dtype),
+                np.array([0, 9223372036854775], dtype=dtype),
+                np.array([9223372036854775, 9223372036854779], dtype=dtype),
+            ),
+            (
+                np.array(
+                    [safe_min, safe_min + 1, itype.max - 1, itype.max], dtype=dtype
+                ),
+                np.array([itype.min, itype.max - 1], dtype=dtype),
+                np.array([itype.min + 1, itype.max], dtype=dtype),
+            ),
+        ]
+        for n_val, a_val, b_val in test_cases:
+            res_max, res_min, res_direct_min, res_maximum, res_minimum = fn(
+                n_val, a_val, b_val
+            )
+            assert res_max == n_val.max()
+            assert res_min == n_val.min()
+            assert res_direct_min == n_val.min()
+            assert_array_equal(res_maximum, np.maximum(a_val, b_val))
+            assert_array_equal(res_minimum, np.minimum(a_val, b_val))
+
+        if dtype == "int64":
+            extreme = np.array([itype.min, itype.min + 1, itype.max], dtype=dtype)
+            res_max, _, res_direct_min, _, _ = fn(extreme, extreme[:2], extreme[1:])
+            assert res_max == itype.max
+            assert res_direct_min == itype.min
+
+    @pytest.mark.parametrize(
+        "dtype_a, dtype_b",
+        [("int32", "uint32"), ("int16", "uint32"), ("int64", "uint64")],
+    )
+    def test_maximum_minimum_mixed_signed_unsigned(self, dtype_a, dtype_b):
+        a = vector("a", shape=(None,), dtype=dtype_a)
+        b = vector("b", shape=(None,), dtype=dtype_b)
+        fn = function([a, b], [maximum(a, b), minimum(a, b)])
+
+        a_val = np.array([-1, 0, 5], dtype=dtype_a)
+        b_val = np.array([1, 0, 2], dtype=dtype_b)
+        res_max, res_min = fn(a_val, b_val)
+        assert_array_equal(res_max, np.maximum(a_val, b_val))
+        assert_array_equal(res_min, np.minimum(a_val, b_val))
 
     def test_bool(self):
         data = np.array([True, False], "bool")

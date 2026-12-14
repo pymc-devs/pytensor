@@ -1620,7 +1620,7 @@ class CAReduce(COp):
         if np.isposinf(identity):
             if inp.type.dtype in ("float32", "float64"):
                 identity = "__builtin_inf()"
-            elif inp.type.dtype.startswith("uint") or inp.type.dtype == "bool":
+            elif inp.type.dtype == "bool":
                 identity = "1"
             else:
                 identity = "NPY_MAX_" + str(inp.type.dtype).upper()
@@ -1705,7 +1705,7 @@ class CAReduce(COp):
 
     def c_code_cache_version_apply(self, node):
         # the version corresponding to the c code in this Op
-        version = [13]
+        version = [14]
 
         # now we insert versions for the ops on which we depend...
         scalar_node = Apply(
