@@ -18,6 +18,12 @@ EXPERIMENTAL_WARNING = (
 )
 _warned = False
 
+RNG_WARNING = (
+    "The LLVM backend's handling of random generators is unfinished: how random "
+    "numbers are drawn and seeded will change, so draws aren't reproducible across "
+    "versions."
+)
+
 #: The default of the option `external_constant_bytes`: tensor constants of at least
 #: this many bytes are external (`types.is_external`).
 EXTERNAL_CONSTANT_BYTES = 4096
@@ -129,12 +135,19 @@ class LLVMLinker(JITLinker):
         self, fgraph, order, input_storage, output_storage, storage_map, **kwargs
     ):
         from pytensor.link.llvm.program import Options, compile_program
+        from pytensor.tensor.random.type import RandomType
 
         global _warned
         if not _warned:
             _warned = True
             warnings.warn(
                 EXPERIMENTAL_WARNING,
+                UserWarning,
+                skip_file_prefixes=(str(Path(pytensor.__file__).parent),),
+            )
+        if any(isinstance(v.type, RandomType) for v in fgraph.variables):
+            warnings.warn(
+                RNG_WARNING,
                 UserWarning,
                 skip_file_prefixes=(str(Path(pytensor.__file__).parent),),
             )
