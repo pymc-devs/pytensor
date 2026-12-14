@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Self, Union
 
 from pytensor.configdefaults import config
 from pytensor.graph.basic import Apply, Variable
@@ -153,6 +153,10 @@ class Linker(ABC):
 
     required_rewrites: tuple[str, ...] = ("minimum_compile",)
     incompatible_rewrites: tuple[str, ...] = ()
+    #: Seconds the graph rewrites took before this linker got the graph, set by
+    #: `FunctionMaker` so a linker can report the whole compile time; None when the
+    #: graph was not rewritten for it (e.g. a linker used on its own).
+    rewrite_time: float | None = None
 
     def __init__(
         self,
@@ -175,7 +179,7 @@ class Linker(ABC):
         """
         return self._allow_gc
 
-    def clone(self, allow_gc: bool | None = None) -> "Linker":
+    def clone(self, allow_gc: bool | None = None) -> Self:
         new = copy(self)
         if allow_gc is not None:
             new._allow_gc = allow_gc

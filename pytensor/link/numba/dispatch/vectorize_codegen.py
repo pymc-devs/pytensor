@@ -738,6 +738,17 @@ def make_loop_call(
     ]
     destroyed_inputs = {in_idx: out_idx for out_idx, in_idx in inplace}
 
+    # The aliasing data only holds for a function call. Unless we say
+    # otherwise, llvm would assume that this also holds inside a loop
+    # where the code is inlined.
+    scope_decl = cgutils.get_or_insert_function(
+        mod,
+        ir.FunctionType(ir.VoidType(), [ir.MetaDataType()]),
+        "llvm.experimental.noalias.scope.decl",
+    )
+    for scope_set in (input_scope_set, *out_alias_sets):
+        builder.call(scope_decl, [scope_set])
+
     zero = context.get_constant(types.intp, 0)
 
     # These accumulators carry reduced values in scalar slots while the common

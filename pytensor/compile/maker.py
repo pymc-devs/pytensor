@@ -583,7 +583,11 @@ class FunctionMaker:
         self.fgraph = fgraph
 
         if not no_fgraph_prep:
+            start = time.perf_counter()
             self.prepare_fgraph(inputs, outputs, found_updates, fgraph, mode, profile)
+            rewrite_time = time.perf_counter() - start
+        else:
+            rewrite_time = None
 
         assert len(fgraph.outputs) == len(outputs + found_updates)
 
@@ -607,6 +611,7 @@ class FunctionMaker:
             )
         else:
             self.linker = linker.accept(fgraph, profile=profile)
+        self.linker.rewrite_time = rewrite_time
 
         if hasattr(linker, "accept_var_updates"):
             # TODO: This is a hack that makes `VMLinker` aware of updates; Clean up

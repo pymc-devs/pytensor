@@ -635,7 +635,7 @@ def test_debugprint_compiled_fn():
     expected_output = """Subtensor{start:} [id A] 3
  ├─ Scan{scan_fn, while_loop=False, inplace=all} [id B] 2 (outer_out_sit_sot-0)
  │  ├─ 20000 [id C] (n_steps)
- │  ├─ [    0 ... 998 19999] [id D] (outer_in_seqs-0)
+ │  ├─ [    0     1     2 ... 19997 19998 19999] [id D] (outer_in_seqs-0)
  │  ├─ SetSubtensor{:stop} [id E] 1 (outer_in_sit_sot-0)
  │  │  ├─ AllocEmpty{dtype='int64'} [id F] 0
  │  │  │  └─ 20001 [id G]

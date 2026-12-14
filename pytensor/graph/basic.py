@@ -779,9 +779,9 @@ class Constant(AtomicVariable[_TypeType]):
         return (self.type, self.data)
 
     def __str__(self):
-        data_str = str(self.data).replace("\n", "")
-        if len(data_str) > 20:
-            data_str = data_str[:10].strip() + " ... " + data_str[-10:].strip()
+        # Only the ends of the text are kept: numpy needn't format a large array whole.
+        with np.printoptions(threshold=20, edgeitems=3):
+            data_str = str(self.data).replace("\n", "")
 
         if self.name is None:
             return data_str
@@ -789,9 +789,8 @@ class Constant(AtomicVariable[_TypeType]):
         return f"{self.name}{{{data_str}}}"
 
     def __repr__(self):
-        data_str = repr(self.data)
-        if len(data_str) > 20:
-            data_str = data_str[:10].strip() + " ... " + data_str[-10:].strip()
+        with np.printoptions(threshold=20, edgeitems=3):
+            data_str = repr(self.data)
         return f"{type(self).__name__}({self.type!r}, data={data_str})"
 
     def clone(self, **kwargs):

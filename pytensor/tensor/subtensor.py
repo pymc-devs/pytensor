@@ -1981,6 +1981,29 @@ def as_tensor_index_variable(idx):
     return idx
 
 
+def index_value_range(idx: Variable) -> tuple[int, int]:
+    """The half-open range ``[start, stop)`` of the values the integer index `idx` can
+    hold. Indexing code uses it to drop the wrapping of negative indices and the bounds
+    checks the range makes unnecessary: a constant ``[0, 2]`` gives ``(0, 3)``, an
+    empty index ``(0, 0)``, and any other index its dtype's range, ``(0, 256)`` for
+    ``uint8``."""
+    if 0 in idx.type.shape:
+        return 0, 0
+    if isinstance(idx, Constant):
+        return int(idx.data.min()), int(idx.data.max()) + 1
+    info = np.iinfo(idx.type.dtype)
+    return int(info.min), int(info.max) + 1
+
+
+def _idx_may_be_invalid(x, idx, axis=0) -> bool:
+    """Whether ``take(x, idx, axis)`` may index out of bounds."""
+    start, stop = index_value_range(idx)
+    if start == stop:
+        return False
+    n = x.type.shape[axis]
+    return n is None or start < -n or stop > n
+
+
 class AdvancedSubtensor(BaseSubtensor, COp):
     """Implements NumPy's advanced indexing."""
 
@@ -2019,7 +2042,7 @@ class AdvancedSubtensor(BaseSubtensor, COp):
         if idx.type.dtype not in integer_dtypes:
             raise NotImplementedError
 
-        if self._idx_may_be_invalid(x, idx, axis):
+        if _idx_may_be_invalid(x, idx, axis):
             mode = "NPY_RAISE"
         else:
             # Indices are known valid ahead of time, so use a faster mode
@@ -2034,27 +2057,6 @@ class AdvancedSubtensor(BaseSubtensor, COp):
                         {a_name}, (PyObject*){i_name}, {axis}, NULL, {mode});
             if ({out} == NULL) {fail};
         """
-
-    @staticmethod
-    def _idx_may_be_invalid(x, idx, axis=0) -> bool:
-        """Whether ``take(x, idx, axis)`` may index out of bounds."""
-        if 0 in idx.type.shape:
-            # Empty index is always valid
-            return False
-
-        if x.type.shape[axis] is None:
-            # We can't know if the index is valid if we don't know x's length
-            return True
-
-        if not isinstance(idx, Constant):
-            # This is conservative, but we don't try to infer lower/upper bound symbolically
-            return True
-
-        shape_axis = x.type.shape[axis]
-        min_idx, max_idx = idx.data.min(), idx.data.max()
-        # Valid indices lie in [-shape_axis, shape_axis - 1]; it may be
-        # invalid if either bound is violated.
-        return bool(min_idx < -shape_axis or max_idx >= shape_axis)
 
     def make_node(self, x, *index_variables):
         if len(index_variables) != self.n_index_vars:
@@ -2373,11 +2375,9 @@ class AdvancedIncSubtensor(BaseSubtensor, COp):
         y_cdtype = y_.type.dtype_specs()[1]
         idx_cdtype = idx_.type.dtype_specs()[1]
         out_cdtype = node.outputs[0].type.dtype_specs()[1]
-        idx_may_be_neg = not (
-            any(length == 0 for length in idx_.type.shape)
-            or (isinstance(idx_, Constant) and idx_.data.min() >= 0)
-        )
-        idx_may_be_invalid = AdvancedSubtensor._idx_may_be_invalid(x_, idx_)
+        idx_start, _ = index_value_range(idx_)
+        idx_may_be_neg = idx_start < 0
+        idx_may_be_invalid = _idx_may_be_invalid(x_, idx_)
         shape0 = x_.type.shape[0]
         unexpected_shape0 = (
             f"PyArray_SHAPE({out})[0] != {shape0}" if shape0 is not None else "0"
