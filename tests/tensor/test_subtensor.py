@@ -28,6 +28,7 @@ from pytensor.tensor.linalg.decomposition.cholesky import cholesky
 from pytensor.tensor.math import exp, isinf, lt, maximum, minimum, prod, sqr, switch
 from pytensor.tensor.math import sum as pt_sum
 from pytensor.tensor.shape import specify_broadcastable, specify_shape
+from pytensor.tensor.special import softmax
 from pytensor.tensor.subtensor import (
     AdvancedIncSubtensor,
     AdvancedSubtensor,
@@ -112,6 +113,7 @@ class TestProvablyPositive:
             ([1.0, 2.0], False, True),
             ([0.0, 2.0], True, False),
             ([0.0, 2.0], False, True),
+            ([-0.0, 2.0], False, False),
             ([-1.0, 2.0], True, False),
             ([-1.0, 2.0], False, False),
         ],
@@ -120,6 +122,7 @@ class TestProvablyPositive:
             "all-positive-loose",
             "zero-fails-strict",
             "zero-passes-loose",
+            "negative-zero-fails-loose",
             "negative-fails-strict",
             "negative-fails-loose",
         ],
@@ -136,12 +139,11 @@ class TestProvablyPositive:
             pytest.param(lambda: matrix("m").shape[0], id="shape-dim"),
             pytest.param(lambda: vector("v", dtype="uint8").astype("int16"), id="cast"),
             pytest.param(lambda: exp(vector("v")), id="non-negative-op"),
+            pytest.param(lambda: softmax(vector("v")), id="softmax"),
         ],
     )
     def test_proves_non_negative_but_not_strict_positive(self, make_var):
-        """A uint value, a shape dimension, a cast, and the output of an op flagged
-        ``non_negative`` can each equal zero, so they establish ``>= 0`` but never
-        strict ``> 0``."""
+        """These expressions have non-negative outputs and can equal zero."""
         var = make_var()
         assert _is_provably_non_negative(var) is True
         assert _is_provably_positive(var, strict=True) is False

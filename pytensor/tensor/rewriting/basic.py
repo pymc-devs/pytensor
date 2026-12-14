@@ -41,6 +41,7 @@ from pytensor.graph.rewriting.basic import (
     dfs_rewriter,
     in2out,
     node_rewriter,
+    out2in,
 )
 from pytensor.graph.rewriting.db import RewriteDatabase
 from pytensor.graph.rewriting.unify import OpPattern, OpPatternOpTypeType
@@ -1091,21 +1092,19 @@ def equivalent_up_to_constant_casting(a, b) -> bool:
 @register_infer_shape
 @register_useless("shape_unsafe")
 @register_canonicalize("fast_compile", "shape_unsafe")
+@register_stabilize("shape_unsafe")
 @register_specialize("shape_unsafe")
 @node_rewriter([switch])
 def local_useless_switch(fgraph, node):
-    """
-    This rewrite makes the following changes in a graph:
+    """Select the surviving branch of a redundant switch.
 
-        switch(cond, left, right) ->
-            if cond is constant and cond == 0: right
-            if cond is constant and cond != 0: left
-            if left is right -> left
+    switch(cond, left, right) -> right when cond is uniformly zero
+    switch(cond, left, right) -> left when cond is uniformly nonzero
+    switch(cond, left, left) -> left
+    switch(le(shape_i{id}(X), 0), 0, shape_i{id}(X)) -> shape_i{id}(X)
 
-    and
-
-        switch(le(shape_i{id}(X), 0), 0, shape_i{id}(X)) -> shape_i{id}(X)
-
+    The constant-condition cases also apply to an Alloc of a uniform constant.
+    The selected branch is broadcast to the original output shape.
     """
 
     left = node.inputs[1]
@@ -1113,8 +1112,11 @@ def local_useless_switch(fgraph, node):
     cond_var = node.inputs[0]
     out_bcast = node.outputs[0].type.broadcastable
 
-    if isinstance(cond_var, TensorConstant) and cond_var.unique_value is not None:
-        if cond_var.unique_value == 0:
+    cond_fill = (
+        cond_var.owner.inputs[0] if isinstance(cond_var.owner_op, Alloc) else cond_var
+    )
+    if isinstance(cond_fill, TensorConstant) and cond_fill.unique_value is not None:
+        if cond_fill.unique_value == 0:
             correct_out = right
         else:
             correct_out = left
@@ -1198,6 +1200,74 @@ def local_merge_switch_same_cond(fgraph, node):
             node.op(*[s.owner.inputs[2] for s in node.inputs]),
         )
     ]
+
+
+@node_rewriter([switch])
+def local_switch_factor_elemwise(fgraph, node):
+    """Share the arms' elementwise operation when exactly one argument differs.
+
+    switch(c, f(x, z), f(y, z)) -> f(switch(c, x, y), z)
+
+    Switches typically select between complete expressions. Run after
+    specialization so those expressions can simplify and stabilize first,
+    as they did before factoring was introduced.
+
+    For a Bernoulli log-probability with ``p = sigmoid(logit)``, stabilization
+    turns ``switch(c, log(p), log(1 - p))`` into
+    ``switch(c, -softplus(-logit), -softplus(logit))``. Factoring shares the
+    negation first and then the softplus.
+
+    This could also factor shared ``Blockwise`` operations when the condition
+    broadcasts across the output core dimensions and the switched inputs have
+    matching core shapes. The benchmark catalogue yielded no candidates for
+    this extension.
+    """
+    condition, left, right = node.inputs
+    op = left.owner_op
+    if not (
+        isinstance(op, Elemwise)
+        and len(fgraph.clients[left]) == 1
+        and len(fgraph.clients[right]) == 1
+        and op == right.owner_op
+        and op.scalar_op.nout == 1
+    ):
+        return None
+
+    left_inputs = left.owner.inputs
+    right_inputs = right.owner.inputs
+    if len(left_inputs) != len(right_inputs):
+        return None
+
+    # Both branch ops run on smaller shapes than the factored op would.
+    if broadcasted_by(left, node.out) and broadcasted_by(right, node.out):
+        return None
+
+    differing_inputs = [
+        index
+        for index, (x, y) in enumerate(zip(left_inputs, right_inputs, strict=True))
+        if x is not y
+    ]
+    if len(differing_inputs) != 1:
+        return None
+
+    [index] = differing_inputs
+    x, y = left_inputs[index], right_inputs[index]
+    if x.dtype != y.dtype:
+        return None
+
+    inputs = list(left_inputs)
+    inputs[index] = switch(condition, x, y)
+    result = op(*inputs)
+    copy_stack_trace(node.out, result)
+    return [result]
+
+
+compile.optdb.register(
+    "local_switch_factor_elemwise",
+    out2in(local_switch_factor_elemwise),
+    "fast_run",
+    position=2.1,
+)
 
 
 @register_infer_shape

@@ -15,7 +15,6 @@ from pytensor.graph.rewriting.basic import (
 )
 from pytensor.graph.type import Type
 from pytensor.graph.utils import InconsistencyError
-from tests.unittest_tools import assertFailure_fast
 
 
 def OpKeyPatternNodeRewriter(p1, p2, ign=True):
@@ -121,7 +120,7 @@ def inputs():
 
 def create_fgraph(inputs, outputs, validate=True):
     e = FunctionGraph(inputs, outputs, clone=False)
-    e.attach_feature(DestroyHandler())
+    e.attach_feature(DestroyHandler(algo="regular"))
     e.attach_feature(ReplaceValidate())
     if validate:
         e.validate()
@@ -152,7 +151,6 @@ def test_misc():
     assert not g.consistent()
 
 
-@assertFailure_fast
 def test_aliased_inputs_replacement():
     x, y, _z = inputs()
     tv = transpose_view(x)
@@ -184,7 +182,6 @@ def test_indestructible():
     assert g.consistent()
 
 
-@assertFailure_fast
 def test_usage_loop_through_views_2():
     x, y, z = inputs()
     e0 = transpose_view(transpose_view(sigmoid(x)))
@@ -195,7 +192,6 @@ def test_usage_loop_through_views_2():
     assert not g.consistent()  # we cut off the path to the sigmoid
 
 
-@assertFailure_fast
 def test_destroyers_loop():
     # AddInPlace(x, y) and AddInPlace(y, x) should not coexist
     x, y, z = inputs()
@@ -235,7 +231,6 @@ def test_aliased_inputs2():
     assert not g.consistent()
 
 
-@assertFailure_fast
 def test_aliased_inputs_tolerate():
     x, _y, _z = inputs()
     e = add_in_place_2(x, x)
@@ -250,7 +245,6 @@ def test_aliased_inputs_tolerate2():
     assert not g.consistent()
 
 
-@assertFailure_fast
 def test_same_aliased_inputs_ignored():
     x, _y, _z = inputs()
     e = add_in_place_3(x, x)
@@ -258,7 +252,6 @@ def test_same_aliased_inputs_ignored():
     assert g.consistent()
 
 
-@assertFailure_fast
 def test_different_aliased_inputs_ignored():
     x, _y, _z = inputs()
     e = add_in_place_3(x, transpose_view(x))
@@ -293,7 +286,6 @@ def test_indirect():
     assert not g.consistent()
 
 
-@assertFailure_fast
 def test_indirect_2():
     x, y, z = inputs()
     e0 = transpose_view(x)
@@ -305,7 +297,6 @@ def test_indirect_2():
     assert g.consistent()
 
 
-@assertFailure_fast
 def test_long_destroyers_loop():
     x, y, z = inputs()
     e = dot(dot(add_in_place(x, y), add_in_place(y, z)), add(z, x))
@@ -340,7 +331,6 @@ def test_multi_destroyers():
         create_fgraph([x, y, z], [e])
 
 
-@assertFailure_fast
 def test_multi_destroyers_through_views():
     x, y, z = inputs()
     e = dot(add(transpose_view(z), y), add(z, x))
@@ -383,7 +373,6 @@ def test_usage_loop_through_views():
     assert g.consistent()
 
 
-@assertFailure_fast
 def test_usage_loop_insert_views():
     x, y, z = inputs()
     e = dot(add_in_place(x, add(y, z)), sigmoid(sigmoid(sigmoid(sigmoid(sigmoid(x))))))
@@ -416,7 +405,6 @@ def test_value_repl_2():
     assert g.consistent()
 
 
-@assertFailure_fast
 def test_multiple_inplace():
     # this tests issue #5223
     # there were some problems with Ops that have more than
