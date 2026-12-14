@@ -7,5 +7,8 @@
    :synopsis: Tensor Rewrites for Math Operations
 .. moduleauthor:: LISA, PyMC Developers, PyTensor Developers
 
-.. automodule:: pytensor.tensor.rewriting.math
+.. automodule:: pytensor.tensor.rewriting.math.basic
+    :members:
+
+.. automodule:: pytensor.tensor.rewriting.math.sigmoid
     :members:

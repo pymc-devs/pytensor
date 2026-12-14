@@ -74,7 +74,7 @@ from pytensor.tensor.rewriting.basic import (
     topo_unconditional_constant_folding,
     topological_second_sink,
 )
-from pytensor.tensor.rewriting.math import local_lift_transpose_through_dot
+from pytensor.tensor.rewriting.math.basic import local_lift_transpose_through_dot
 from pytensor.tensor.rewriting.shape import ShapeFeature
 from pytensor.tensor.shape import (
     Reshape,
