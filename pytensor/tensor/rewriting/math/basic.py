@@ -146,6 +146,14 @@ def scalarconsts_rest(inputs, elemwise=True, only_process_constants=False):
     return consts, origconsts, nonconsts
 
 
+def signed_real_var(x: str):
+    return dict(pattern=x, constraint=lambda var: var.type.numpy_dtype.kind in "fi")
+
+
+def real_var(x: str):
+    return dict(pattern=x, constraint=lambda var: var.dtype not in complex_dtypes)
+
+
 @register_canonicalize("shape_unsafe")
 @register_stabilize("shape_unsafe")
 @node_rewriter([Dot])
@@ -507,12 +515,9 @@ for op, inv_op in (
     register_canonicalize(rewrite)
     register_specialize(rewrite)
 
-# arccosh(cosh(x)) -> abs(x), only for real x
+# arccosh(cosh(x)) -> abs(x)
 local_arccosh_of_cosh = PatternNodeRewriter(
-    (
-        arccosh,
-        (cosh, {"pattern": "x", "constraint": lambda x: x.dtype not in complex_dtypes}),
-    ),
+    (arccosh, (cosh, real_var("x"))),
     (pt_abs, "x"),
     allow_multiple_clients=True,
     allow_cast=True,
@@ -3282,14 +3287,6 @@ def local_greedy_distributor(fgraph, node):
         return False
 
     return [rval]
-
-
-def signed_real_var(x: str):
-    return dict(pattern=x, constraint=lambda var: var.type.numpy_dtype.kind in "fi")
-
-
-def real_var(x: str):
-    return dict(pattern=x, constraint=lambda var: var.dtype not in complex_dtypes)
 
 
 get_clients_at_depth1 = partial(get_clients_at_depth, depth=1)
