@@ -1348,6 +1348,90 @@ def triu_indices_from(
     return triu_indices(a.shape[0], k=k, m=a.shape[1])
 
 
+def diag_indices(
+    n: int | ScalarVariable,
+    ndim: int = 2,
+) -> tuple[TensorVariable, ...]:
+    """
+    Return the indices to access the main diagonal of an array.
+
+    The returned indices can be used to access the main diagonal of an array
+    `a` with ``a.ndim >= 2`` dimensions and shape ``(n, n, ..., n)``.
+
+    Parameters
+    ----------
+    n : integer scalar
+        The size, along each dimension, of the arrays for which the returned
+        indices can be used.
+    ndim : int, optional
+        The number of dimensions. Must be a Python integer.
+
+    Returns
+    -------
+    inds : tuple of TensorVariable's
+        A tuple of `ndim` identical index vectors, each equal to ``arange(n)``.
+
+    Examples
+    --------
+    .. testcode::
+
+        import numpy as np
+        import pytensor.tensor as pt
+
+        x = pt.matrix("x")
+        out = x[pt.diag_indices(x.shape[0])].set(0)
+        print(out.eval({x: np.ones((2, 2))}))
+
+    .. testoutput::
+
+        [[0. 1.]
+         [1. 0.]]
+
+    """
+    idx = arange(n)
+    return (idx,) * ndim
+
+
+def diag_indices_from(
+    arr: np.ndarray | TensorVariable,
+) -> tuple[TensorVariable, ...]:
+    """
+    Return the indices to access the main diagonal of an n-dimensional array.
+
+    See `diag_indices` for full details.
+
+    Parameters
+    ----------
+    arr : {array_like, TensorVariable}, at least 2-D
+        The indices are valid for arrays whose dimensions all have the same
+        length. This is only checked when the static shape is known; otherwise
+        indexing a non-square array with the result fails at runtime.
+
+    Returns
+    -------
+    inds : tuple of TensorVariable's
+        A tuple of ``arr.ndim`` identical index vectors.
+
+    Raises
+    ------
+    ValueError
+        If the input has fewer than two dimensions, or if its static shape
+        shows that its dimensions do not all have the same length.
+    """
+    from pytensor.tensor.math import max as pt_max
+
+    x = as_tensor_variable(arr)
+    if x.ndim < 2:
+        raise ValueError("The input array must be at least two dimensional.")
+
+    static_lengths = {s for s in x.type.shape if s is not None}
+    if len(static_lengths) > 1:
+        raise ValueError("All dimensions of the input array must be of equal length.")
+
+    n = static_lengths.pop() if static_lengths else pt_max(x.shape)
+    return diag_indices(n, x.ndim)
+
+
 class Eye(Op):
     _output_type_depends_on_input_value = True
     __props__ = ("dtype",)
@@ -4458,6 +4542,8 @@ __all__ = [
     "concatenate",
     "constant",
     "diag",
+    "diag_indices",
+    "diag_indices_from",
     "diagonal",
     "empty",
     "empty_like",

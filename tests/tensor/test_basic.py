@@ -47,6 +47,8 @@ from pytensor.tensor.basic import (
     choose,
     constant,
     diag,
+    diag_indices,
+    diag_indices_from,
     expand_dims,
     eye,
     fill,
@@ -1159,6 +1161,47 @@ class TestTriangle:
         for fn in (triu_indices_from, tril_indices_from):
             with pytest.raises(ValueError, match="must be two dimensional"):
                 fn(m)
+
+
+class TestDiagIndices:
+    @pytest.mark.parametrize("ndim", [1, 2, 3])
+    def test_diag_indices(self, ndim):
+        n = iscalar("n")
+        f = function([n], diag_indices(n, ndim))
+        for n_val in (0, 4):
+            res = f(n_val)
+            expected = np.diag_indices(n_val, ndim)
+            assert len(res) == ndim
+            for r, e in zip(res, expected, strict=True):
+                np.testing.assert_array_equal(r, e)
+
+    @pytest.mark.parametrize("static_shape", [(None, None, None), (4, None, 4)])
+    def test_diag_indices_from(self, static_shape):
+        x = tensor("x", shape=static_shape)
+        idx = diag_indices_from(x)
+        x_val = np.arange(4**3, dtype=x.dtype).reshape((4, 4, 4))
+        res = function([x], [*idx, x[idx].set(-1)])(x_val)
+
+        expected_idx = np.diag_indices_from(x_val)
+        for r, e in zip(res[:-1], expected_idx, strict=True):
+            np.testing.assert_array_equal(r, e)
+
+        expected_set = x_val.copy()
+        expected_set[expected_idx] = -1
+        np.testing.assert_array_equal(res[-1], expected_set)
+
+    def test_diag_indices_from_constant(self):
+        x_val = np.ones((3, 3))
+        res = [i.eval() for i in diag_indices_from(x_val)]
+        for r, e in zip(res, np.diag_indices_from(x_val), strict=True):
+            np.testing.assert_array_equal(r, e)
+
+    def test_diag_indices_from_invalid(self):
+        with pytest.raises(ValueError, match="at least two dimensional"):
+            diag_indices_from(vector("x"))
+
+        with pytest.raises(ValueError, match="must be of equal length"):
+            diag_indices_from(tensor("x", shape=(3, None, 4)))
 
 
 class TestNonzero:
