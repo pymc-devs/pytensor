@@ -10,7 +10,7 @@ from pytensor.compile.mode import get_default_mode
 from pytensor.graph.basic import equal_computations
 from pytensor.graph.fg import FunctionGraph
 from pytensor.tensor.basic import constant, switch
-from pytensor.tensor.math import log, mul, sqrt, true_div
+from pytensor.tensor.math import exp, log, mul, sqrt, true_div
 from pytensor.tensor.rewriting.math.switch import (
     local_div_switch_sink,
     local_mul_switch_sink,
@@ -23,6 +23,172 @@ from pytensor.tensor.type import (
     scalar,
     values_eq_approx_remove_nan,
 )
+from tests.unittest_tools import RewriteTester
+
+
+class TestGuardSwitchNaNs:
+    def test_sum_guard_through_mul_and_div(self):
+        """A single guard must cover both the scaling and the division."""
+        mask = pt.matrix("mask", dtype="bool")
+        x = dvector("x")
+        counts = switch(mask, 1.0, 0.0).sum(axis=0)
+        grad = 0.5 * counts / sqrt(x)
+        result = RewriteTester([mask, x], [grad], include="guard_switch_nans")
+        result.assert_graph(switch(mask.any(axis=0), grad, 0))
+        result.assert_eval([[True, False], [True, False]], [1, 4])
+
+    def test_sum_guard(self):
+        """The guard reduces the mask with any or all over the summed axes."""
+        mask = pt.matrix("mask", dtype="bool")
+        x = pt.dmatrix("x")
+        left = pt.switch(mask, x, 0).sum(axis=0)
+        right = pt.switch(mask, 0, x).sum(axis=1)
+        scale = pt.dscalar("scale")
+        cast_left = left.astype("float32")[None, :] / scale
+        cast_right = scale * right[:, None].astype("float32")
+        unchanged = [
+            left,
+            scale / left,
+            pt.switch(mask, x, 1).sum() * scale,
+            pt.switch(mask.any(axis=0), left.astype("float32") / scale, 0),
+        ]
+        result = RewriteTester(
+            [mask, x, scale],
+            [
+                left / scale,
+                scale * right,
+                cast_left,
+                cast_right,
+                left * 2,
+                right / 2,
+                *unchanged,
+            ],
+            include="guard_switch_nans",
+        )
+        result.assert_graph(
+            pt.switch(mask.any(axis=0), left / scale, 0),
+            pt.switch(mask.all(axis=1), 0, scale * right),
+            pt.switch(mask.any(axis=0, keepdims=True), cast_left, 0),
+            pt.switch(mask.all(axis=1, keepdims=True), 0, cast_right),
+            pt.switch(mask.any(axis=0), left * 2, 0),
+            pt.switch(mask.all(axis=1), 0, right / 2),
+            *unchanged,
+        )
+        result.assert_eval([[True, True], [False, True]], [[1, 2], [3, 4]], 2.0)
+
+    def test_shared_guard(self):
+        """Each result gets the shared guard and retains its inner switches."""
+        mask, cond = (pt.vector(name, dtype="bool") for name in ("mask", "cond"))
+        x, y = dvector("x"), dvector("y")
+        masked = switch(mask, x, 0)
+        left = switch(cond, masked, 0)
+        right = switch(cond, 0, -masked)
+        # The second term can contribute even when the mask is false.
+        unchanged = [
+            masked + switch(mask, 0, y),
+            masked + switch(cond, 0, exp(switch(mask, y, 0))),
+        ]
+        result = RewriteTester(
+            [mask, cond, x, y],
+            [left - right, (left + right) * y, *unchanged],
+            include="guard_switch_nans",
+        )
+        a, b = switch(cond, x, 0), switch(cond, 0, -x)
+        result.assert_graph(
+            switch(mask, a - b, 0), switch(mask, (a + b) * y, 0), *unchanged
+        )
+        result.assert_eval(
+            [True, True, False], [True, False, False], [1, 2, 3], [4, 5, 6]
+        )
+
+    def test_masked_condition(self):
+        """A downstream switch must use the rewritten condition."""
+        mask = pt.vector("mask", dtype="bool")
+        x, y = dvector("x"), dvector("y")
+        cond = switch(mask, x, 0) * y
+        masked = switch(cond, 0, x)
+        result = RewriteTester(
+            [mask, x, y], [masked * y, masked.sum() * y], include="guard_switch_nans"
+        )
+        expected = switch(switch(mask, x * y, 0), 0, x)
+        result.assert_graph(expected * y, expected.sum() * y)
+        result.assert_eval([False, True], [1, 2], [3, 4])
+
+
+class TestSwitchGradients:
+    @pytest.mark.parametrize("dtype", ["float64", "float32"])
+    def test_broadcasted_by_mask(self, dtype):
+        """Each true entry in the vector mask contributes 1/x to the gradient."""
+        x = scalar("x", dtype=dtype)
+        loss = switch(x > [1.0, 2.0], pt.log(x), np.float64(0)).sum()
+        fn = function([x], [loss, pytensor.grad(loss, x)])
+
+        np.testing.assert_array_equal(fn(0.0), [0.0, 0.0])
+        np.testing.assert_allclose(fn(1.5), [np.log(1.5), 1 / 1.5])
+        np.testing.assert_allclose(fn(4.0), [2 * np.log(4.0), 0.5])
+
+    def test_constant_mask(self):
+        """Folding the mask must preserve zero gradients in inactive columns."""
+        mask = constant([[1, 0], [1, 0]]) > 0
+        x = dvector("x")
+        # For sqrt the guard must propagate through a factor of 0.5 before folding.
+        grads = [pytensor.grad(switch(mask, op(x), 0.0).sum(), x) for op in (log, sqrt)]
+        fn = function([x], grads)
+        np.testing.assert_array_equal(fn([1, 0]), [[2, 0], [1, 0]])
+        np.testing.assert_array_equal(fn([0, 1]), [[np.inf, 0], [np.inf, 0]])
+
+    def test_shared_masked_sum(self):
+        """The gradient of z + z**2 must vanish when no entry selects it."""
+        mask = pt.vector("mask", dtype="bool")
+        x = dscalar("x")
+        z = log(x)
+        # The linear term contributes a bare masked sum to the gradient of z.
+        cost = switch(mask, z + z**2, 0).sum()
+        fn = function([mask, x], pytensor.grad(cost, x))
+        assert fn([False, False], 0) == 0
+        np.testing.assert_allclose(fn([True, False], 2), 0.5 + np.log(2))
+
+    def test_broadcasted_by_other_branch(self):
+        """The vector branch determines how many times log(x) contributes."""
+        mask = scalar("mask", dtype="bool")
+        x, y = dscalar("x"), dvector("y")
+        cost = switch(mask, pt.log(x), y).sum()
+        fn = function([mask, x, y], pytensor.grad(cost, x))
+
+        assert fn(False, 0, [1, 2, 3]) == 0
+        assert fn(True, 2, [1, 2, 3]) == 1.5
+
+    def test_matrix_mask(self):
+        """Only columns that select a singular branch get infinite gradients."""
+        mask = pt.matrix("mask", dtype="bool")
+        x, y = dvector("x"), dvector("y")
+        # Broadcast one branch implicitly and the other through an explicit Alloc.
+        cost = switch(mask, pt.sqrt(x), pt.alloc(pt.log1mexp(-y), *mask.shape)).sum()
+        fn = function([mask, x, y], pytensor.grad(cost, [x, y]))
+
+        # Each branch has a singular derivative in a column where it is never used.
+        dx, dy = fn([[False, True, True], [False, False, True]], [0, 4, 4], [1, 2, 0])
+        np.testing.assert_allclose(dx, [0, 0.25, 0.5])
+        np.testing.assert_allclose(dy, [2 / np.expm1(1), 1 / np.expm1(2), 0])
+
+        # Selecting those same singularities must still give infinite derivatives.
+        dx, dy = fn([[True, False]], [0, 1], [1, 0])
+        np.testing.assert_array_equal(dx, [np.inf, 0])
+        np.testing.assert_array_equal(dy, [0, np.inf])
+
+    def test_shared_intermediate(self):
+        """An unused infinite censoring bound must contribute zero to the gradient."""
+        bounds = pt.constant(np.array([-1.0, 1.0, np.inf]))
+        values = pt.dmatrix("values")
+        scale = pt.dscalar("scale")
+        z = bounds / scale
+        tail = pt.switch(z < 0, -z, -(z**2))
+        loss = pt.switch(pt.eq(values, bounds), tail, 0).sum()
+        grad = function([values, scale], pytensor.grad(loss, scale))
+
+        # The two pieces contribute -1 and 2. The unused column must avoid 0 * inf.
+        assert grad([[-1, 1, 0.5], [0, 0, 0]], 1) == 1
+        assert grad([[0, 0, 0.5], [0, 0, 0]], 1) == 0
 
 
 class TestLocalSwitchSink:
@@ -77,6 +243,7 @@ class TestLocalSwitchSink:
         return wrapped_f
 
     def test_local_mul_switch_sink(self):
+        """A switch selecting zero must mask a NaN in the other factor."""
         c = dscalar()
         idx = 0
         for condition in [
@@ -116,6 +283,7 @@ class TestLocalSwitchSink:
         assert f(5) == 1, f(5)
 
     def test_local_div_switch_sink(self):
+        """A switch selecting a zero numerator must mask a NaN denominator."""
         c = dscalar()
         idx = 0
         for condition in [
@@ -152,12 +320,9 @@ class TestLocalSwitchSink:
         "op, rewrite", [(mul, local_mul_switch_sink), (true_div, local_div_switch_sink)]
     )
     def test_local_mul_div_switch_sink_cast(self, op, rewrite):
-        """Check that we don't downcast during the rewrite.
-
-        Regression test for: https://github.com/pymc-devs/pytensor/issues/1037
-        """
+        """The zero branch still determines the wider dtype after rewriting."""
+        # Regression for https://github.com/pymc-devs/pytensor/issues/1037
         cond = scalar("cond", dtype="bool")
-        # The zero branch upcasts the output, so we can't ignore its dtype
         zero_branch = constant(np.array(0, dtype="float64"), name="zero_branch")
         other_branch = scalar("other_branch", dtype="float32")
         outer_var = scalar("outer_var", dtype="bool")
@@ -174,6 +339,7 @@ class TestLocalSwitchSink:
         "op, rewrite", [(mul, local_mul_switch_sink), (true_div, local_div_switch_sink)]
     )
     def test_local_mul_div_switch_sink_branch_order(self, op, rewrite):
+        """The zero stays on its original side of the switch."""
         cond = scalar("cond", dtype="bool")
         zero_branch = constant(np.array(0.0, dtype="float64"), "zero_branch")
         other_branch = scalar("other_branch", dtype="float64")
@@ -192,6 +358,7 @@ class TestLocalSwitchSink:
         )
 
     def test_safe_constant_fold(self):
+        """The masked product stays zero after constant folding, even with -inf."""
         inner_mul = [1.5, 0, 1]
         outer_mul = [1.5, -np.inf, -np.inf]
         valid = [True, False, True]
@@ -209,5 +376,4 @@ class TestLocalSwitchSink:
                 * outer_mul
             )
 
-            # If the rewrite doesn't happen before constant_folding, the middle term will be nan
             np.testing.assert_allclose(out.eval(), [1.5**2, 0, -np.inf])
