@@ -2278,6 +2278,10 @@ def local_reduce_chain(fgraph, node) -> list[TensorVariable] | None:
     if outer_op.scalar_op != inner_op.scalar_op:
         return None
 
+    # Merging would discard the inner accumulator and its output cast.
+    if inner_op.acc_dtype != outer_op.acc_dtype or inner_op.dtype != outer_op.dtype:
+        return None
+
     # Keeping `initial` from either side only turns an empty-axis error into it
     clone_kwargs = {}
     if getattr(inner_op, "initial", False):
