@@ -718,12 +718,12 @@ def local_exp_log_nan_switch(fgraph, node):
         new_out = switch(ge(x, -1), x, np.asarray(np.nan, old_out.dtype))
         return [new_out]
 
-    # Case for exp(log1mexp(x)) -> 1 - exp(x)
+    # Case for exp(log1mexp(x)) -> -expm1(x)
+    # (1 - exp(x) would cancel for x close to 0, where log1mexp is accurate)
     if isinstance(prev_op, ps_math.Log1mexp) and isinstance(node_op, ps.Exp):
         x = x.owner.inputs[0]
         old_out = node.outputs[0]
-        one = np.asarray(1, dtype=old_out.dtype)
-        new_out = switch(le(x, 0), sub(one, exp(x)), np.asarray(np.nan, old_out.dtype))
+        new_out = switch(le(x, 0), neg(expm1(x)), np.asarray(np.nan, old_out.dtype))
         return [new_out]
 
     # Case for expm1(log1mexp(x)) -> -exp(x)
