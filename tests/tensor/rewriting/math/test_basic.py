@@ -1831,9 +1831,9 @@ class TestFuncInverse:
 
         # Test the other functional inverses
         dx = np.random.random((5, 4)).astype("float32")
-        self.assert_func_pair_rewritten(cosh, arccosh, dx)
         self.assert_func_pair_rewritten(arcsinh, sinh, dx)
-        self.assert_func_pair_rewritten(arctanh, tanh, dx)
+        self.assert_func_pair_rewritten(sinh, arcsinh, dx)
+        self.assert_func_pair_rewritten(tanh, arctanh, dx)
         self.assert_func_pair_rewritten(reciprocal, reciprocal, dx)
         self.assert_func_pair_rewritten(neg, neg, dx)
         cx = dx + complex(0, 1) * (dx + 0.01)
@@ -1846,6 +1846,26 @@ class TestFuncInverse:
         dx = np.random.random((5, 4)).astype("float32") + 0.01
         self.assert_func_pair_rewritten(rad2deg, rad2deg, dx, should_copy=False)
         self.assert_func_pair_rewritten(rad2deg, cosh, dx, should_copy=False)
+
+    def test_partial_inverses(self):
+        x = pt.dvector("x")
+        z = pt.zvector("z")
+        one, nan = pt.constant([1.0]), pt.constant([np.nan])
+        result = RewriteTester(
+            [x, z],
+            [arccosh(cosh(x)), cosh(arccosh(x)), tanh(arctanh(x)), arccosh(cosh(z))],
+            include=("canonicalize", "specialize"),
+        )
+        result.assert_graph(
+            pt_abs(x),
+            switch(ge(x, one), x, nan),
+            switch(le(pt_abs(x), one), x, nan),
+            arccosh(cosh(z)),
+        )
+        result.assert_eval(
+            np.array([-3.0, -1.0, -0.5, 0.0, 0.5, 1.0, 3.0]),
+            np.array([-3 + 1j, 0.5 + 2j]),
+        )
 
     def test_integer_upcast(self):
         """
