@@ -306,3 +306,9 @@ def test_inv_of_orthogonal_to_transpose(dtype):
     rewritten = rewrite_graph(out, include=rewrites)
     expected = rewrite_graph(x_orth.conj().mT, include=rewrites)
     assert_equal_computations([rewritten], [expected])
+
+
+def test_pinv_of_diag_with_zero():
+    x = pt.dvector("x")
+    result = utt.RewriteTester([x], [pinv(pt.diag(x))])
+    result.assert_eval(np.array([2.0, 0.0, -4.0]))

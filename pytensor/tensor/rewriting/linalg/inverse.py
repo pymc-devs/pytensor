@@ -127,7 +127,11 @@ def inv_of_diag_to_diag_reciprocal(fgraph, node):
         return None
 
     diag_vals = pt.diagonal(inp, axis1=-2, axis2=-1)
-    return [alloc_diag(1 / diag_vals, axis1=-2, axis2=-1)]
+    inv_diag_vals = 1 / diag_vals
+    if isinstance(node.op.core_op, MatrixPinv):
+        # pinv maps zeros on the diagonal to zeros
+        inv_diag_vals = pt.switch(pt.neq(diag_vals, 0), inv_diag_vals, 0)
+    return [alloc_diag(inv_diag_vals, axis1=-2, axis2=-1)]
 
 
 @register_specialize
