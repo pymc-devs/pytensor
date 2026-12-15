@@ -563,30 +563,27 @@ class RewriteTester:
         return self._rewr_fn
 
     def assert_eval(self, *test_values, rtol=None, atol=None):
+        """Compare the rewritten graph with the original graph."""
         __tracebackhide__ = True
-        orig_out = self.orig_fn(*test_values)
-        rewr_out = self.rewr_fn(*test_values)
-        if not isinstance(orig_out, list | tuple):
-            orig_out = [orig_out]
-        if not isinstance(rewr_out, list | tuple):
-            rewr_out = [rewr_out]
-        for i, (a, b) in enumerate(zip(orig_out, rewr_out, strict=True)):
-            np.testing.assert_allclose(
-                a,
-                b,
-                rtol=rtol or 1e-7,
-                atol=atol or 0,
-                err_msg=f"Output {i} mismatch between original and rewritten graph",
-            )
+        self.assert_allclose(
+            test_values,
+            self.orig_fn(*test_values),
+            rtol=1e-7 if rtol is None else rtol,
+            atol=0 if atol is None else atol,
+        )
 
     def assert_allclose(self, inputs, expected, *, rtol=1e-7, atol=0):
-        """Evaluate the rewritten graph and compare to one expected value per output."""
+        """Compare rewritten outputs to references, checking integers and booleans exactly."""
         __tracebackhide__ = True
         actual = self.rewr_fn(*inputs)
-        for i, (value, reference) in enumerate(zip(actual, expected, strict=True)):
-            np.testing.assert_allclose(
-                value, reference, rtol=rtol, atol=atol, err_msg=f"Rewritten output {i}"
-            )
+        outputs = zip(self.rewr_fg.outputs, actual, expected, strict=True)
+        for i, (value, a, b) in enumerate(outputs):
+            msg = f"Rewritten output {i}"
+            # assert_allclose can round distinct 64-bit integers to the same float.
+            if np.dtype(value.dtype).kind in "iub":
+                np.testing.assert_array_equal(a, b, err_msg=msg)
+            else:
+                np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, err_msg=msg)
 
     def assert_graph(self, *expected_outputs, strict_dtype=False, **kwargs):
         __tracebackhide__ = True
