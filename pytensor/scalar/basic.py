@@ -2264,6 +2264,8 @@ class Pow(BinaryScalarOp):
         (z,) = outputs
         if node.inputs[0].type in complex_types or node.inputs[1].type in complex_types:
             raise NotImplementedError("type not supported", type)
+        # C pow uses double precision even for integer inputs, so bases or
+        # results above 2**53 can lose precision.
         return f"{z} = pow({x}, {y});"
 
     def pullback(self, inputs, outputs, gout):

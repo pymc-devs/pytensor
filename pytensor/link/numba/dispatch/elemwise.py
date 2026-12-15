@@ -509,6 +509,8 @@ def create_multiaxis_reducer(
 
     if n_kept == 0:
         # Full reduction: Use scalar accumulation
+        # TODO: Consider if worth preserving narrow integer acc_dtype as partial reductions do.
+        # Numba widens scalar addition and multiplication to machine width.
         result = "res.real" if complex_to_real else "res"
         if scalar_out:
             return_obj = f"{out_dtype_str}({result})"

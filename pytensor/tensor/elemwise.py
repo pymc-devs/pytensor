@@ -1384,11 +1384,25 @@ class CAReduce(COp):
 
         return self._ufunc
 
-    def _output_dtype(self, idtype):
-        if not self.upcast_discrete_output:
-            return idtype
+    def default_output_dtype(self, idtype):
+        if self.upcast_discrete_output:
+            return upcast_discrete_reduction_dtype(idtype)
+        return idtype
 
+    @staticmethod
+    def default_acc_dtype(idtype):
+        if idtype in discrete_dtypes:
+            return upcast_discrete_reduction_dtype(idtype)
+        return {
+            "float16": "float32",
+            "float32": "float64",
+            "complex64": "complex128",
+        }.get(idtype, idtype)
+
+    def _output_dtype(self, idtype):
         dtype = self.dtype
+        if dtype is None or not self.upcast_discrete_output:
+            return self.default_output_dtype(idtype)
 
         if dtype == "OLD":
             return dict(
@@ -1399,8 +1413,6 @@ class CAReduce(COp):
                 uint16="uint32",
                 uint32="uint64",
             ).get(idtype, idtype)
-        elif dtype is None:
-            return upcast_discrete_reduction_dtype(idtype)
         else:
             # The important is that the accumulator dtype does not
             # lose precision. Then, the result can be downcasted.
@@ -1409,18 +1421,7 @@ class CAReduce(COp):
     def _acc_dtype(self, idtype):
         acc_dtype = self.acc_dtype
         if acc_dtype is None:
-            return dict(
-                bool="int64",
-                int8="int64",
-                int16="int64",
-                int32="int64",
-                uint8="uint64",
-                uint16="uint64",
-                uint32="uint64",
-                float16="float32",
-                float32="float64",
-                complex64="complex128",
-            ).get(idtype, idtype)
+            return self.default_acc_dtype(idtype)
         elif acc_dtype in continuous_dtypes and idtype in discrete_dtypes:
             # Specifying a continuous accumulator for discrete input is OK
             return acc_dtype
