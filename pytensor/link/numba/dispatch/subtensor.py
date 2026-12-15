@@ -5,8 +5,6 @@ from textwrap import dedent, indent
 import numba
 import numpy as np
 from numba import types
-from numba.core.imputils import impl_ret_borrowed
-from numba.extending import intrinsic, overload
 
 import pytensor.link.numba.dispatch.basic as numba_basic
 from pytensor.graph import Variable
@@ -17,6 +15,7 @@ from pytensor.link.numba.dispatch.basic import (
     generate_fallback_impl,
     register_funcify_and_cache_key,
 )
+from pytensor.link.numba.dispatch.elemwise import _flat_view
 from pytensor.link.numba.dispatch.string_codegen import (
     CODE_TOKEN,
     build_source_code,
@@ -61,16 +60,6 @@ def subtensor_op_cache_key(op, **extra_fields):
     if isinstance(op, AdvancedIncSubtensor):
         key_parts.append(op.ignore_duplicates)
     return sha256(str(tuple(key_parts)).encode()).hexdigest()
-
-
-@intrinsic
-def _as_c_row(typingctx, row):
-    """Retype a 1d array as C-contiguous. Only valid if its stride is its itemsize."""
-
-    def codegen(context, builder, sig, args):
-        return impl_ret_borrowed(context, builder, sig.return_type, args[0])
-
-    return row.copy(layout="C")(row), codegen
 
 
 def _scalar_loop_nest(
@@ -496,12 +485,11 @@ def vector_integer_advanced_indexing(
 
     """
 
-    if isinstance(op, AdvancedSubtensor):
+    is_gather = isinstance(op, AdvancedSubtensor)
+    if is_gather:
         x, *index_variables = node.inputs
     else:
         x, y, *index_variables = node.inputs
-
-    [out] = node.outputs
 
     reconstructed_indices = indices_from_subtensor(index_variables, op.idx_list)
 
@@ -555,43 +543,47 @@ def vector_integer_advanced_indexing(
     # advanced group consumes `len(adv_indices_pos)` of its dimensions.
     n_basic_dims = x.type.ndim - len(adv_indices_pos)
     trailing_idxs = [f"j{k}" for k in range(n_basic_dims)]
-    buffer_idx = to_tuple(["i", *trailing_idxs])
-    indexed_idx = to_tuple(["*scalar_idxs", *trailing_idxs])
 
-    # Compute number of dimensions in advanced indices (after broadcasting)
-    if len(adv_indices_pos) == 1:
-        adv_idx = reconstructed_indices[adv_indices_pos[0]]
-        adv_idx_ndim = adv_idx.ndim  # type: ignore[union-attr]
-    else:
-        # Multiple advanced indices - use max ndim (broadcast result ndim)
-        adv_idx_ndim = max(reconstructed_indices[i].ndim for i in adv_indices_pos)  # type: ignore[union-attr]
-
+    # Rank of the broadcast advanced indices
+    adv_idx_ndim = max(reconstructed_indices[i].ndim for i in adv_indices_pos)  # type: ignore[union-attr]
     adv_loop_idxs = [f"a{k}" for k in range(adv_idx_ndim)]
     adv_pos = to_tuple(adv_loop_idxs)
     adv_scalar_names = [f"s{k}" for k in range(len(adv_indices))]
-    nd_buffer_idx = to_tuple([*adv_loop_idxs, *trailing_idxs])
-    nd_indexed_idx = to_tuple([*adv_scalar_names, *trailing_idxs])
 
-    def advanced_loop_nest(
-        assignment: str, shape: str, trailing: list[str] | None = None
-    ) -> str:
+    # A vector index uses enumerate(zip(...)). Higher ranks need nested loops.
+    if adv_idx_ndim == 1:
+        loop_idxs = ["i", *trailing_idxs]
+        indexed_idx = to_tuple(["*scalar_idxs", *trailing_idxs])
+    else:
+        loop_idxs = [*adv_loop_idxs, *trailing_idxs]
+        indexed_idx = to_tuple([*adv_scalar_names, *trailing_idxs])
+
+    def advanced_loop_nest(assignment: str, shape: str, trailing=trailing_idxs) -> str:
         """Nest over the broadcast advanced-index shape, then the trailing dims.
 
-        Each index view is read into a scalar at the advanced-position level, so the
-        trailing loop has a loop-invariant base address and vectorizes. LLVM cannot hoist
-        such a read on its own: Numba emits no TBAA, so it must assume the store aliases
-        the index buffer.
+        For ``x[idx0].inc(y)`` with a matrix ``x`` and a matrix index ``idx0``,
+        the first ``_scalar_loop_nest`` call wraps the assignment in the column
+        loop (``j0``). The second wraps the index read and the column loop
+        together in the loops over index positions (``a0``, ``a1``).
+
+        .. code-block:: python
+
+            for a0 in range(adv_idx_shape[0]):
+                for a1 in range(adv_idx_shape[1]):
+                    s0 = idx0[(a0, a1)]
+                    for j0 in range(update_shape[2]):
+                        basic_indexed_x[(s0, j0)] += y[(a0, a1, j0)]
+
+        Reading ``s0`` once per index position gives the column loop a fixed
+        row address so it can vectorize. Without type-based alias analysis
+        (TBAA) metadata, LLVM may have to assume that writes to ``x`` change
+        ``idx0`` and reload the index for every column.
         """
         lines = [
             f"{s} = {idx}[{adv_pos}]" for s, idx in zip(adv_scalar_names, adv_indices)
         ]
         lines.append(
-            _scalar_loop_nest(
-                assignment,
-                trailing_idxs if trailing is None else trailing,
-                shape,
-                first_axis=adv_idx_ndim,
-            )
+            _scalar_loop_nest(assignment, trailing, shape, first_axis=adv_idx_ndim)
         )
         return _scalar_loop_nest("\n".join(lines), adv_loop_idxs, "adv_idx_shape")
 
@@ -613,284 +605,241 @@ def vector_integer_advanced_indexing(
 
     # Compute transpose to move advanced indexed dims to the front
     adv_axis_front_order = (*adv_indices_pos, *explicit_basic_indices_pos)
-    adv_axis_front_transpose_needed = adv_axis_front_order != tuple(range(x.type.ndim))
+    x_adv_dims_front = (
+        "x"
+        if adv_axis_front_order == tuple(range(x.ndim))
+        else f"x.transpose({adv_axis_front_order})"
+    )
 
-    # Compute basic indices with "None" slices for dimensions that will be indexed by advanced indices
-    basic_indices_with_none_slices = ", ".join(
-        ":" for _ in range(len(adv_indices_pos))
-    ) + (", " + ", ".join(basic_indices) if basic_indices else "")
+    # Leave the advanced axes untouched when applying the basic slices.
+    basic_indexed_x = "x_adv_dims_front"
+    if basic_indices:
+        slices = ", ".join([":"] * len(adv_indices) + basic_indices)
+        basic_indexed_x = f"x_adv_dims_front[{slices}]"
 
-    if isinstance(op, AdvancedSubtensor):
-        # Define transpose axis on the output to restore original meaning
-        # After (potentially) having transposed advanced indexing dims to the front unlike numpy
-        _final_axis_order = list(range(adv_idx_ndim, out.type.ndim))
-        for i in range(adv_idx_ndim):
-            _final_axis_order.insert(out_adv_axis_pos + i, i)
-        final_axis_order = tuple(_final_axis_order)
-        del _final_axis_order
-        final_axis_transpose_needed = final_axis_order != tuple(range(out.type.ndim))
+    # The loops put advanced axes first. Restore NumPy's axis order when
+    # returning a gather or when indexing the update y in a scatter.
+    basic_axes = range(adv_idx_ndim, adv_idx_ndim + n_basic_dims)
+    final_axis_order = (
+        *basic_axes[:out_adv_axis_pos],
+        *range(adv_idx_ndim),
+        *basic_axes[out_adv_axis_pos:],
+    )
 
+    if is_gather:
         func_name = "advanced_integer_vector_indexing"
-        codegen = dedent(
-            f"""
-            def {func_name}(x, {idx_signature}):
-                # Move advanced indexed dims to the front (if needed)
-                x_adv_dims_front = {f"x.transpose({adv_axis_front_order})" if adv_axis_front_transpose_needed else "x"}
-
-                # Perform basic indexing once (if needed)
-                basic_indexed_x = {f"x_adv_dims_front[{basic_indices_with_none_slices}]" if basic_indices else "x_adv_dims_front"}
-            """
-        )
-        if len(adv_indices) > 1:
-            codegen += indent(
-                dedent(
-                    f"""
-                    # Broadcast indices
-                    adv_idx_shape = np.broadcast_shapes{to_tuple([f"{idx}.shape" for idx in adv_indices])}
-                    {to_tuple(adv_indices)} = {to_tuple([f"np.broadcast_to({idx}, adv_idx_shape)" for idx in adv_indices])}
-                    """
-                ),
-                " " * 4,
-            )
-        if adv_idx_ndim == 1:
-            copy_loop = _scalar_loop_nest(
-                f"out_buffer[{buffer_idx}] = basic_indexed_x[{indexed_idx}]",
-                trailing_idxs,
-                "out_buffer.shape",
-                first_axis=1,
-            )
-            gather_body = f"""
-                # Create output buffer
-                adv_idx_size = {adv_indices[0]}.size
-                basic_idx_shape = basic_indexed_x.shape[{len(adv_indices)}:]
-                out_buffer = np.empty((adv_idx_size, *basic_idx_shape), dtype=x.dtype)
-
-                # Index over tuples of advanced indices and write to output buffer
-                for i, scalar_idxs in enumerate(zip{to_tuple(adv_indices)}):
-{indent(copy_loop, " " * 20)}
-"""
-        else:
-            copy_loop = advanced_loop_nest(
-                f"out_buffer[{nd_buffer_idx}] = basic_indexed_x[{nd_indexed_idx}]",
-                "out_buffer.shape",
-            )
-            gather_body = f"""
-                # Create output buffer, shaped like the advanced group
-                adv_idx_shape = {adv_indices[0]}.shape
-                basic_idx_shape = basic_indexed_x.shape[{len(adv_indices)}:]
-                out_buffer = np.empty((*adv_idx_shape, *basic_idx_shape), dtype=x.dtype)
-
-                # Walk the broadcast advanced shape, reading each index view by position
-{indent(copy_loop, " " * 16)}
-"""
-        codegen += indent(
-            dedent(
-                gather_body
-                + f"""
-                # Move advanced output indexing group to its final position (if needed) and return
-                return {f"out_buffer.transpose({final_axis_order})" if final_axis_transpose_needed else "out_buffer"}
-                """
-            ),
-            " " * 4,
-        )
-
+        signature = f"x, {idx_signature}"
+        body_lines = []
+        view_comment = []
     else:
-        indexed_ndim = x[tuple(reconstructed_indices)].type.ndim
-
-        # We transpose the advanced dimensions of x to the front for indexing
-        # Apply the inverse permutation to the scalar indices when reading y.
-        # Note that if there are non-contiguous advanced indices,
-        # y must already be aligned with the indices jumping to the front
-        y_adv_axis_front_order = tuple(
-            range(
-                # Position of the first advanced axis after indexing
-                out_adv_axis_pos,
-                # Position of the last advanced axis after indexing
-                out_adv_axis_pos + adv_idx_ndim,
-            )
-        )
-        y_order = tuple(range(indexed_ndim))
-        y_adv_axis_front_order = (
-            *y_adv_axis_front_order,
-            # Basic indexed dimensions follow the advanced dimensions.
-            *(o for o in y_order if o not in y_adv_axis_front_order),
-        )
-        y_loop_idxs = (
-            ["i", *trailing_idxs]
-            if adv_idx_ndim == 1
-            else [*adv_loop_idxs, *trailing_idxs]
-        )
-        if y.ndim == 0:
-            y_prologue = "y_scalar = y.item()"
-            update_value = "y_scalar"
-        else:
-            y_axis_order = tuple(y_adv_axis_front_order.index(axis) for axis in y_order)
-            y_shape = to_tuple([f"update_shape[{axis}]" for axis in y_axis_order])
-            y_prologue = ""
-            update_value = _update_value(
-                "y", y.type.shape, [y_loop_idxs[axis] for axis in y_axis_order]
-            )
-
         func_name = f"{'set' if op.set_instead_of_inc else 'inc'}_advanced_integer_vector_indexing"
-        codegen = dedent(
-            f"""
-            def {func_name}(x, y, {idx_signature}):
-                {y_prologue}
+        signature = f"x, y, {idx_signature}"
+        body_lines = [
+            "y_scalar = y.item()" if y.ndim == 0 else "",
+            "",
+            "# Copy x (if not inplace)",
+            "x = x" if op.inplace else "x = x.copy()",
+            "",
+        ]
+        view_comment = ["# This will remain a view of x"]
 
-                # Copy x (if not inplace)
-                x = {"x" if op.inplace else "x.copy()"}
-
-                # Move advanced indexed dims to the front (if needed)
-                # This will remain a view of x
-                x_adv_dims_front = {f"x.transpose({adv_axis_front_order})" if adv_axis_front_transpose_needed else "x"}
-
-                # Perform basic indexing once (if needed)
-                # This will remain a view of x
-                basic_indexed_x = {f"x_adv_dims_front[{basic_indices_with_none_slices}]" if basic_indices else "x_adv_dims_front"}
-            """
+    body_lines.extend(
+        [
+            "# Move advanced indexed dims to the front (if needed)",
+            *view_comment,
+            f"x_adv_dims_front = {x_adv_dims_front}",
+            "",
+            "# Perform basic indexing once (if needed)",
+            *view_comment,
+            f"basic_indexed_x = {basic_indexed_x}",
+        ]
+    )
+    if len(adv_indices) > 1:
+        shapes = to_tuple([f"{idx}.shape" for idx in adv_indices])
+        broadcast = to_tuple(
+            [f"np.broadcast_to({idx}, adv_idx_shape)" for idx in adv_indices]
         )
-        if len(adv_indices) > 1:
-            codegen += indent(
-                dedent(
-                    f"""
-                    # Broadcast indices
-                    adv_idx_shape = np.broadcast_shapes{to_tuple([f"{idx}.shape" for idx in adv_indices])}
-                    {to_tuple(adv_indices)} = {to_tuple([f"np.broadcast_to({idx}, adv_idx_shape)" for idx in adv_indices])}
-                    """
-                ),
-                " " * 4,
-            )
-        update = "=" if op.set_instead_of_inc else "+="
-
-        def scatter(body: str, trailing: list[str]) -> str:
-            if adv_idx_ndim == 1:
-                loop = _scalar_loop_nest(body, trailing, "update_shape", first_axis=1)
-                return (
-                    "# Index over tuples of advanced indices and update buffer\n"
-                    f"for i, scalar_idxs in enumerate(zip{to_tuple(adv_indices)}):\n"
-                    + indent(loop, " " * 4)
-                )
-            return (
-                "# Walk the broadcast advanced shape, reading each index view by position\n"
-                + advanced_loop_nest(body, "update_shape", trailing)
-            )
-
-        x_idxs = ["*scalar_idxs"] if adv_idx_ndim == 1 else adv_scalar_names
-        scatter_body = scatter(
-            f"basic_indexed_x[{to_tuple([*x_idxs, *trailing_idxs])}] {update} {update_value}",
-            trailing_idxs,
+        body_lines.extend(
+            [
+                "",
+                "# Broadcast indices",
+                f"adv_idx_shape = np.broadcast_shapes{shapes}",
+                f"{to_tuple(adv_indices)} = {broadcast}",
+            ]
         )
-        rows_body = None
-        if (
-            trailing_idxs
-            and y.type.ndim
-            and y.type.shape[-1] not in (1, None)
-            and y_axis_order[-1] == len(y_loop_idxs) - 1
-        ):
-            # Numba vectorizes the last axis poorly on arrays typed "A", as views are,
-            # even when that axis has unit stride at runtime
-            *outer_idxs, last = trailing_idxs
-            y_row = (
-                _update_value(
-                    "y",
-                    y.type.shape[:-1],
-                    [y_loop_idxs[axis] for axis in y_axis_order[:-1]],
-                )
-                if y.type.ndim > 1
-                else "y"
-            )
-            unit_stride_body = scatter(
-                "\n".join(
-                    [
-                        f"x_row = _as_c_row(basic_indexed_x[{to_tuple([*x_idxs, *outer_idxs])}])",
-                        f"y_row = _as_c_row({y_row})",
-                        f"for {last} in range(x_row.shape[0]):",
-                        f"    x_row[{last}] {update} y_row[{last}]",
-                    ]
-                ),
-                outer_idxs,
-            )
-            rows_body = "\n".join(
+
+    if is_gather:
+        if adv_idx_ndim == 1:
+            body_lines.extend(
                 [
-                    "if basic_indexed_x.strides[-1] == x.itemsize and y.strides[-1] == y.itemsize:",
-                    indent(unit_stride_body, " " * 4),
-                    "else:",
-                    indent(scatter_body, " " * 4),
+                    "",
+                    "# Create output buffer",
+                    f"adv_idx_size = {adv_indices[0]}.size",
+                    f"basic_idx_shape = basic_indexed_x.shape[{len(adv_indices)}:]",
+                    "out_buffer = np.empty((adv_idx_size, *basic_idx_shape), dtype=x.dtype)",
+                    "",
                 ]
             )
-
-        def scatter_src(body: str) -> str:
-            update_code: list[str | CODE_TOKEN] = [
-                CODE_TOKEN.INDENT,
+        else:
+            body_lines.extend(
+                [
+                    "",
+                    "# Create output buffer, shaped like the advanced group",
+                    f"adv_idx_shape = {adv_indices[0]}.shape",
+                    f"basic_idx_shape = basic_indexed_x.shape[{len(adv_indices)}:]",
+                    "out_buffer = np.empty((*adv_idx_shape, *basic_idx_shape), dtype=x.dtype)",
+                    "",
+                ]
+            )
+        loop_shape = "out_buffer.shape"
+        assignment = (
+            f"out_buffer[{to_tuple(loop_idxs)}] = basic_indexed_x[{indexed_idx}]"
+        )
+    else:
+        body_lines.extend(
+            [
                 f"adv_idx_shape = {adv_indices[0]}.shape",
                 f"basic_idx_shape = basic_indexed_x.shape[{len(adv_indices)}:]",
                 "update_shape = (*adv_idx_shape, *basic_idx_shape)",
             ]
-            if y.ndim:
-                update_code.extend(
-                    [
-                        "# Check broadcast compatibility; we work directly on y.",
-                        f"np.broadcast_to(y, {y_shape})",
-                    ]
-                )
-            update_code.extend(body.splitlines())
-            update_code.extend(
+        )
+        if y.ndim:
+            y_shape = to_tuple([f"update_shape[{axis}]" for axis in final_axis_order])
+            body_lines.extend(
                 [
-                    CODE_TOKEN.EMPTY_LINE,
-                    "# Return the original x, with the entries updated",
-                    "return x",
-                    CODE_TOKEN.DEDENT,
+                    "# Check broadcast compatibility; we work directly on y.",
+                    f"np.broadcast_to(y, {y_shape})",
                 ]
             )
-            return codegen + build_source_code(update_code)
-
-        if rows_body is not None:
-            scatter_fn, unit_stride_fn = (
-                compile_numba_function_src(
-                    scatter_src(body), function_name=func_name, global_env=globals()
-                )
-                for body in (scatter_body, rows_body)
+            update_value = _update_value(
+                "y", y.type.shape, [loop_idxs[axis] for axis in final_axis_order]
             )
-            # The copy of x is contiguous, and so is the indexed x unless it is a view of it
-            x_is_view = bool(adv_axis_front_transpose_needed or basic_indices)
-            x_copied = not op.inplace
+        else:
+            update_value = "y_scalar"
 
-            # Only arrays typed "A" pay for compiling the stride check and both loops
-            def pick(x, y):
-                if x_is_view or (x.layout != "C" and not x_copied) or y.layout != "C":
-                    return unit_stride_fn
-                return scatter_fn
+        update = "=" if op.set_instead_of_inc else "+="
+        loop_shape = "update_shape"
+        assignment = f"basic_indexed_x[{indexed_idx}] {update} {update_value}"
 
-            signature = f"x, y, {idx_signature}"
-            ret_func = compile_numba_function_src(
-                f"def {func_name}({signature}):\n    return scatter_fn({signature})",
-                function_name=func_name,
-                global_env={"scatter_fn": scatter_fn},
-            )
-            overload(ret_func, jit_options=_jit_options())(
-                compile_numba_function_src(
-                    f"def ov_{func_name}({signature}):\n    return pick(x, y)",
-                    function_name=f"ov_{func_name}",
-                    global_env={"pick": pick},
-                )
-            )
-            cache_key = subtensor_op_cache_key(
-                op, codegen=scatter_src(scatter_body), unit_stride=rows_body
-            )
-            return ret_func, cache_key
-
-        codegen = scatter_src(scatter_body)
-
-    cache_key = subtensor_op_cache_key(
-        op,
-        codegen=codegen,
-    )
-
-    ret_func = numba_basic.numba_njit(
-        compile_numba_function_src(
-            codegen,
-            function_name=func_name,
-            global_env=globals(),
+    if adv_idx_ndim == 1:
+        action = "write to output buffer" if is_gather else "update buffer"
+        inner_loop = _scalar_loop_nest(
+            assignment, trailing_idxs, loop_shape, first_axis=1
         )
-    )
-    return ret_func, cache_key
+        generic_loop = "\n".join(
+            [
+                f"# Index over tuples of advanced indices and {action}",
+                f"for i, scalar_idxs in enumerate(zip{to_tuple(adv_indices)}):",
+                indent(inner_loop, "    "),
+            ]
+        )
+    else:
+        generic_loop = "\n".join(
+            [
+                "# Walk the broadcast advanced shape, reading each index view by position",
+                advanced_loop_nest(assignment, loop_shape),
+            ]
+        )
+
+    body_lines.extend(["{loop}", ""])
+    if is_gather:
+        result = "out_buffer"
+        if final_axis_order != tuple(range(len(final_axis_order))):
+            result = f"out_buffer.transpose({final_axis_order})"
+        body_lines.extend(
+            [
+                "# Move advanced output indexing group to its final position (if needed) and return",
+                f"return {result}",
+                "",
+            ]
+        )
+    else:
+        body_lines.extend(
+            ["# Return the original x, with the entries updated", "return x"]
+        )
+
+    header = f"\ndef {func_name}({signature}):\n"
+    body_template = "\n".join(body_lines)
+
+    # Specialize only when x and y share the innermost loop and y cannot
+    # broadcast along that axis. All other cases use the generic loop alone.
+    if (
+        not is_gather
+        and trailing_idxs
+        and y.ndim
+        and y.type.shape[-1] not in (1, None)
+        and final_axis_order[-1] == len(loop_idxs) - 1
+    ):
+        # A row can be contiguous even when Numba types its parent view as "A".
+        # ov_scatter decides whether we need to check the strides at runtime.
+        *outer_idxs, last = trailing_idxs
+        x_row = f"basic_indexed_x[{to_tuple([*adv_scalar_names, *outer_idxs])}]"
+        row_idxs = [*adv_loop_idxs, *outer_idxs]
+        y_row = (
+            _update_value(
+                "y", y.type.shape[:-1], [row_idxs[i] for i in final_axis_order[:-1]]
+            )
+            if y.ndim > 1
+            else "y"
+        )
+        # range lets LLVM eliminate negative-index handling on the position in y.
+        row_update = dedent(
+            f"""
+            x_row = _flat_view({x_row})
+            y_row = _flat_view({y_row})
+            for {last} in range(x_row.shape[0]):
+                x_row[{last}] {update} y_row[{last}]
+            """
+        ).strip("\n")
+        row_loop = advanced_loop_nest(row_update, loop_shape, outer_idxs)
+        checked_loop = "\n".join(
+            [
+                "if basic_indexed_x.strides[-1] == x.itemsize and y.strides[-1] == y.itemsize:",
+                indent(row_loop, "    "),
+                "else:",
+                indent(generic_loop, "    "),
+            ]
+        )
+
+        env = {"np": np, "_flat_view": _flat_view}
+        checked_src = header + indent(body_template.format(loop=checked_loop), "    ")
+        contiguous_src = header + indent(body_template.format(loop=row_loop), "    ")
+        scatter_with_stride_check = compile_numba_function_src(
+            checked_src, func_name, env
+        )
+        scatter_contiguous_rows = compile_numba_function_src(
+            contiguous_src, func_name, env
+        )
+
+        # The inner stride is unchanged if the last axis is implicit (x[idx])
+        # or sliced with unit step (x[idx, 21:] or x[idx, 2:10]).
+        # Even for x[:, idx, :], the transpose leaves the last axis in place.
+        # local_useless_slice normalizes a step of 1 to None.
+        last_idx = reconstructed_indices[-1]
+        preserves_inner_stride = len(reconstructed_indices) < x.ndim or (
+            isinstance(last_idx, slice) and last_idx.step is None
+        )
+        x_copied = not op.inplace  # A copy of x is always C-contiguous.
+
+        # PyTensor calls scatter_with_stride_check. At typing time Numba can
+        # substitute the row-only loop or compile the original body as is.
+        # strict=False lets *indices match the generated fixed signature.
+        @numba.extending.overload(
+            scatter_with_stride_check, jit_options=_jit_options(), strict=False
+        )
+        def ov_scatter(x, y, *indices):
+            unit_stride = (
+                preserves_inner_stride
+                and ((x.layout == "C" and x.mutable) or x_copied)
+                and y.layout == "C"
+            )
+            return scatter_contiguous_rows if unit_stride else scatter_with_stride_check
+
+        # checked_src contains both loops. Numba keys on the input layouts.
+        cache_key = subtensor_op_cache_key(op, checked_src=checked_src)
+        return scatter_with_stride_check, cache_key
+    else:
+        codegen = header + indent(body_template.format(loop=generic_loop), "    ")
+        func = compile_numba_function_src(codegen, func_name, globals())
+        cache_key = subtensor_op_cache_key(op, codegen=codegen)
+        return numba_basic.numba_njit(func), cache_key
