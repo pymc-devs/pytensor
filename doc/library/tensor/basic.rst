@@ -628,6 +628,8 @@ dimensions, see :meth:`_tensor_py_operators.dimshuffle`.
 
 .. autofunction:: shape_padaxis
 
+.. autofunction:: expand_dims
+
 .. autofunction:: specify_shape
 
 .. autofunction:: specify_broadcastable

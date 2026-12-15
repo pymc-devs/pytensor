@@ -145,8 +145,8 @@ _shape = Shape()
 def shape(x: np.ndarray | Number | Variable) -> TensorVariable:
     """Return the shape of a tensor as a symbolic vector.
 
-    For sizes known when building the graph, use ``x.type.shape`` on a
-    symbolic tensor instead.
+    On a symbolic tensor, ``x.type.shape`` is a tuple with an integer for each
+    size known when the graph is built and ``None`` for each unknown size.
 
     Parameters
     ----------
@@ -164,7 +164,8 @@ def shape(x: np.ndarray | Number | Variable) -> TensorVariable:
 
         import pytensor.tensor as pt
 
-        x = pt.matrix("x")
+        x = pt.matrix("x", shape=(2, None))
+        assert x.type.shape == (2, None)
         sizes = pt.shape(x)
         assert sizes.eval({x: [[1, 2, 3], [4, 5, 6]]}).tolist() == [2, 3]
     """
@@ -553,10 +554,12 @@ def specify_shape(
     x: np.ndarray | Number | Variable,
     shape: ShapeValueType | list[ShapeValueType] | tuple[ShapeValueType, ...],
 ):
-    """Constrain the sizes of a tensor's dimensions.
+    """Declare the sizes of a tensor's dimensions.
 
-    Constant sizes can refine the result's static shape. Optimizations may
-    assume these sizes are correct instead of checking them at runtime.
+    Evaluating the result checks the specified sizes and raises an
+    ``AssertionError`` if any size does not match. If an optimized graph only
+    reads the result's shape, it can use the specified sizes without running
+    the check.
 
     Parameters
     ----------
@@ -564,15 +567,16 @@ def specify_shape(
         Input tensor.
     shape : int, sequence, TensorVariable, None or Ellipsis
         Expected sizes, given as integers or symbolic integer scalars.
-        Use ``None`` to add no size constraint for that axis. A single
-        ``...`` fills the omitted axes with ``None``. A symbolic shape
-        vector must have a known length.
+        Use ``None`` to leave an axis size unspecified. A single ``...``
+        fills the omitted axes with ``None``. A symbolic shape vector must
+        have a known length. A bare ``int`` or ``None`` raises ``ValueError``
+        unless ``x`` is 1-D.
 
     Returns
     -------
     TensorVariable
-        A tensor with the same values as ``x`` and the specified shape
-        constraints.
+        A tensor with the same values as ``x``, with the constant sizes in
+        its static shape.
 
     Examples
     --------
@@ -583,8 +587,7 @@ def specify_shape(
         x = pt.matrix("x", dtype="int64")
         y = pt.specify_shape(x, (..., 3))
         assert y.type.shape == (None, 3)
-        values = [[1, 2, 3], [4, 5, 6]]
-        assert y.eval({x: values}).tolist() == values
+        assert y.shape.eval({x: [[1, 2, 3, 4]]}).tolist() == [1, 3]
     """
     x = as_tensor_variable(x)  # type: ignore[arg-type]
 
@@ -903,12 +906,14 @@ def reshape(
     ----------
     x : tensor_like
         Input tensor.
-    newshape : array_like
+    newshape : tensor_like or sequence of tensor_like
         A 1-D shape of signed integers or symbolic signed integer scalars.
         Use one ``-1`` to infer a size from the number of elements in ``x``.
     ndim : int, optional
-        Number of output dimensions. Supply it if the length of ``newshape``
-        cannot be inferred. With ``ndim=1``, ``newshape`` can also be a scalar.
+        Number of output dimensions. For a vector ``newshape``, it must match
+        the vector's length. If that length cannot be inferred, omitting
+        ``ndim`` raises ``ValueError``. With ``ndim=1``, ``newshape`` can also
+        be a scalar.
 
     Returns
     -------
@@ -921,8 +926,9 @@ def reshape(
 
         import pytensor.tensor as pt
 
-        y = pt.reshape([1, 2, 3, 4], (-1, 2))
-        assert y.eval().tolist() == [[1, 2], [3, 4]]
+        newshape = pt.lvector("newshape")
+        y = pt.reshape([1, 2, 3, 4], newshape, ndim=2)
+        assert y.eval({newshape: [-1, 2]}).tolist() == [[1, 2], [3, 4]]
     """
     if ndim is None:
         newshape = ptb.as_tensor_variable(newshape)  # type: ignore
@@ -961,6 +967,10 @@ def shape_padleft(t, n_ones=1):
     TensorVariable
         The tensor with leading broadcastable dimensions.
 
+    See Also
+    --------
+    shape_padright, shape_padaxis, expand_dims
+
     Examples
     --------
     .. testcode::
@@ -991,6 +1001,10 @@ def shape_padright(t, n_ones=1):
     -------
     TensorVariable
         The tensor with trailing broadcastable dimensions.
+
+    See Also
+    --------
+    shape_padleft, shape_padaxis, expand_dims
 
     Examples
     --------
@@ -1024,6 +1038,10 @@ def shape_padaxis(t, axis):
     TensorVariable
         The tensor with one additional broadcastable dimension.
 
+    See Also
+    --------
+    shape_padleft, shape_padright, expand_dims
+
     Examples
     --------
     .. testcode::
@@ -1032,6 +1050,7 @@ def shape_padaxis(t, axis):
 
         x = pt.matrix("x", shape=(2, 3))
         assert pt.shape_padaxis(x, axis=1).type.shape == (2, 1, 3)
+        assert pt.shape_padaxis(x, axis=-1).type.shape == (2, 3, 1)
     """
     _t = ptb.as_tensor_variable(t)
 
@@ -1086,7 +1105,8 @@ register_shape_i_c_code(
 def specify_broadcastable(x, *axes):
     """Make the given axes broadcastable.
 
-    The tensor is not resized; each selected axis must have length 1.
+    Each given axis must have length 1. Evaluating the result with any other
+    length raises an ``AssertionError``.
 
     Parameters
     ----------
@@ -1099,8 +1119,7 @@ def specify_broadcastable(x, *axes):
     Returns
     -------
     TensorVariable
-        A tensor with unchanged values and length-one constraints on the
-        specified axes.
+        A tensor with unchanged values and static length 1 on the given axes.
 
     Examples
     --------
@@ -1109,7 +1128,9 @@ def specify_broadcastable(x, *axes):
         import pytensor.tensor as pt
 
         x = pt.matrix("x")
-        assert pt.specify_broadcastable(x, -1).type.shape == (None, 1)
+        y = pt.specify_broadcastable(x, -1)
+        assert y.type.shape == (None, 1)
+        assert (y + pt.vector("row", shape=(3,))).type.shape == (None, 3)
     """
     x = as_tensor_variable(x)
 
