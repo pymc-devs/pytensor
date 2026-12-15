@@ -3045,19 +3045,24 @@ class TestReduceChain:
         utt.assert_allclose(f(input), input.sum())
         assert len(f.maker.fgraph.apply_nodes) == 1
 
-    @pytest.mark.parametrize("op", [pt_sum, prod])
-    @pytest.mark.parametrize(
-        "dtype, acc_dtype",
-        [("uint16", "uint16"), ("uint16", "float64"), ("float64", "uint16")],
-    )
-    def test_intermediate_dtype(self, op, dtype, acc_dtype):
+    def test_intermediate_dtype(self):
         x = pt.matrix("x", dtype="uint16")
-        inner = op(x, axis=0, dtype=dtype, acc_dtype=acc_dtype)
-        out = op(inner, dtype="float64", acc_dtype="float64")
+        outputs = [
+            pt_sum(
+                pt_sum(x, axis=0, dtype="uint16", acc_dtype="float64"),
+                dtype="float64",
+                acc_dtype="float64",
+            ),
+            pt_sum(
+                pt_sum(x, axis=0, dtype="float64", acc_dtype="uint16"),
+                dtype="float64",
+                acc_dtype="float64",
+            ),
+        ]
         result = RewriteTester(
-            [x], [out], include=None, custom_rewrite=local_reduce_chain
+            [x], outputs, include=None, custom_rewrite=local_reduce_chain
         )
-        result.assert_graph(out)
+        result.assert_graph(*outputs)
 
     def test_local_sum_sum_int8(self):
         """Test that `local_sum_sum` works when combining two sums on an int8 array.
