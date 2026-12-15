@@ -1,3 +1,3 @@
 """Rewrites for tensor math operations."""
 
-from pytensor.tensor.rewriting.math import basic, sigmoid
+from pytensor.tensor.rewriting.math import basic, sigmoid, switch
