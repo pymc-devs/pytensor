@@ -485,29 +485,41 @@ def local_dot_to_mul(fgraph, node):
     return [new_out]
 
 
-for pair in (
-    (cosh, arccosh),
-    (tanh, arctanh),
+# arccosh(cosh(x)), cosh(arccosh(x)) and tanh(arctanh(x)) are not always x, see
+# local_arccosh_of_cosh and local_hyperbolic_inverse_nan_switch
+for op, inv_op in (
+    (arctanh, tanh),
     (sinh, arcsinh),
+    (arcsinh, sinh),
     (_conj, _conj),
     (neg, neg),
     (reciprocal, reciprocal),
 ):
     # Create a simple PatternNodeRewriter for each pair of opposite ops
     # instead of a general Op that is called to often for very few hits
-    for op, inv_op in (pair, reversed(pair)):
-        rewrite = PatternNodeRewriter(
-            (op, (inv_op, "x")),
-            "x",
-            allow_multiple_clients=True,
-            allow_cast=True,
-            name=f"useless_{op}_of_{inv_op}",
-        )
-        register_canonicalize(rewrite)
-        register_specialize(rewrite)
+    rewrite = PatternNodeRewriter(
+        (op, (inv_op, "x")),
+        "x",
+        allow_multiple_clients=True,
+        allow_cast=True,
+        name=f"useless_{op}_of_{inv_op}",
+    )
+    register_canonicalize(rewrite)
+    register_specialize(rewrite)
 
-        if op is inv_op:
-            break  # Same Op, no need to define two rewrites
+# arccosh(cosh(x)) -> abs(x), only for real x
+local_arccosh_of_cosh = PatternNodeRewriter(
+    (
+        arccosh,
+        (cosh, {"pattern": "x", "constraint": lambda x: x.dtype not in complex_dtypes}),
+    ),
+    (pt_abs, "x"),
+    allow_multiple_clients=True,
+    allow_cast=True,
+    name="local_arccosh_of_cosh",
+)
+register_canonicalize(local_arccosh_of_cosh)
+register_specialize(local_arccosh_of_cosh)
 
 
 @register_canonicalize
@@ -674,6 +686,21 @@ def local_log_sqrt_sqr(fgraph, node):
 
     copy_stack_trace(node.out, new_out)
     return [new_out]
+
+
+@register_specialize
+@node_rewriter([cosh, tanh])
+def local_hyperbolic_inverse_nan_switch(fgraph, node):
+    # cosh(arccosh(x)) -> x and tanh(arctanh(x)) -> x, with a `nan` switch where
+    # arccosh or arctanh is not defined
+    match node.op.scalar_op, node.inputs[0].owner_op_and_inputs:
+        case ps.Cosh(), (Elemwise(ps.ArcCosh()), x) if x.type.numpy_dtype.kind != "c":
+            in_domain = ge(x, 1)
+        case ps.Tanh(), (Elemwise(ps.ArcTanh()), x) if x.type.numpy_dtype.kind != "c":
+            in_domain = le(pt_abs(x), 1)
+        case _:
+            return None
+    return [switch(in_domain, x, np.asarray(np.nan, node.outputs[0].dtype))]
 
 
 @register_specialize
