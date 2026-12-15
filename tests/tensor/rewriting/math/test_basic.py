@@ -3494,6 +3494,24 @@ class TestLocalSumProd:
         result.assert_graph(x ** np.int64(6))
         result.assert_eval(x_val)
 
+    @pytest.mark.parametrize(
+        "dtype, shape_dtype, x_val, n_val",
+        [("int8", "int8", 100, 2), ("uint64", "int64", 2**53 + 1, 1)],
+    )
+    def test_local_careduce_of_alloc_integer(self, dtype, shape_dtype, x_val, n_val):
+        x = scalar("x", dtype=dtype)
+        n, m = (scalar(name, dtype=shape_dtype) for name in ("n", "m"))
+        a = pt.alloc(x, n, m)
+        total, product = a.sum(), a.prod()
+        result = RewriteTester([x, n, m], [total, product], **self.careduce_cfg)
+        size = n.astype(total.dtype) * m.astype(total.dtype)
+        result.assert_graph(
+            x * size, x.astype(product.dtype) ** size, strict_dtype=True
+        )
+        result.assert_eval(np.asarray(x_val, dtype=dtype), n_val, 1)
+        # A narrow repeat count would turn 16 * 16 into zero.
+        result.assert_eval(0, 16, 16)
+
     def test_local_careduce_of_alloc_broadcast_reduced_axes(self):
         # The alloc need only broadcast its value along the *reduced* axes; the
         # value may carry real data on the kept axes (e.g. a batch dimension

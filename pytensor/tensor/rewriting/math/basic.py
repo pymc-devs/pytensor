@@ -2468,6 +2468,11 @@ def local_careduce_of_alloc(fgraph, node):
     ``Any``) on nonempty axes. Axes where ``x`` holds real data are reduced on
     ``x`` itself. Kept axes - including broadcast ones that aren't reduced - are
     re-materialized by an alloc on the output.
+
+    Skip reductions over no axes. When factoring out repeats, skip float16
+    and complex inputs and require default output and accumulator dtypes for
+    sums and products. Moving a cast across the reduction can otherwise
+    change rounding or integer overflow.
     """
     match node.inputs[0].owner_op_and_inputs:
         case (Alloc(), value, *shapes):
@@ -2478,6 +2483,9 @@ def local_careduce_of_alloc(fgraph, node):
     ndim = len(shapes)
     axis = node.op.axis
     axis = tuple(range(ndim)) if axis is None else axis
+    if not axis:
+        # An empty axis tuple can still promote the input dtype.
+        return None
 
     # ``value`` is right-aligned against the alloc output dimensions.
     offset = ndim - value.type.ndim
@@ -2486,13 +2494,26 @@ def local_careduce_of_alloc(fgraph, node):
     # Split the value's reduced dimensions: the ones it broadcasts (size-1) are
     # just squeezed out (their repeat count is folded into ``size`` below), the
     # rest are genuinely reduced.
-    squeeze_axes, reduce_axes = [], []
+    squeeze_axes, reduce_axes, size_shapes = [], [], []
     for a in axis:
-        if (j := a - offset) >= 0:
-            if value_bcast[j]:
+        j = a - offset
+        if j < 0 or value_bcast[j]:
+            size_shapes.append(shapes[a])
+            if j >= 0:
                 squeeze_axes.append(j)
-            else:
-                reduce_axes.append(j)
+        else:
+            reduce_axes.append(j)
+
+    is_sum_or_prod = isinstance(node.op, Sum | Prod | ProdWithoutZeros)
+    if size_shapes:
+        if value.dtype == "float16" or value.type.numpy_dtype.kind == "c":
+            return None
+        if is_sum_or_prod and (
+            node.op.dtype != node.op.default_output_dtype(value.dtype)
+            or node.op.acc_dtype != node.op.default_acc_dtype(value.dtype)
+        ):
+            return None
+
     if squeeze_axes:
         value = value.squeeze(squeeze_axes)
         # squeezing shifts each remaining axis left past the dropped ones
@@ -2503,37 +2524,34 @@ def local_careduce_of_alloc(fgraph, node):
     # The remaining reduced axes are pure broadcasts of ``value``. ``Sum`` turns
     # them into a multiplication by their size, ``Prod``/``ProdWithoutZeros``
     # into a power. A positive repeat count leaves max/min/all/any unchanged.
-    size_shapes = [shapes[a] for a in axis if a < offset or value_bcast[a - offset]]
-    if size_shapes and isinstance(node.op, Sum | Prod | ProdWithoutZeros):
-        size = variadic_mul(*size_shapes)
-        if value.dtype in ("float16", "float32"):
-            # Avoid a float64 upcast from the int64 shapes (or a float16
-            # downcast); either would be amplified by the mul/pow below.
-            size = size.astype("float32")
-        if isinstance(node.op, Sum):
-            value = value * size
-        elif isinstance(node.op, Prod):
-            value = value**size
-        else:
-            # An empty ProdWithoutZeros reduction is 0, not 1
-            value = switch(eq(size, 0), 0, value**size)
-
     # Empty max/min without initial raise, so dropping their axes is shape_unsafe.
     has_initial = getattr(node.op, "initial", False)
-    if size_shapes and (has_initial or isinstance(node.op, All | Any)):
-        dtype = node.outputs[0].dtype
-        empty_value = (
-            node.op.initial_value(dtype) if has_initial else node.op.scalar_op.identity
-        )
-        value = switch(
-            eq(variadic_mul(*size_shapes), 0),
-            np.asarray(empty_value, dtype=dtype),
-            value,
-        )
+    if size_shapes and (
+        is_sum_or_prod or has_initial or isinstance(node.op, All | Any)
+    ):
+        # Widen before multiplying. Mixing uint64 and int64 promotes to float64.
+        size_dtype = "uint64" if node.op.acc_dtype == "uint64" else "int64"
+        size = variadic_mul(*(s.astype(size_dtype) for s in size_shapes))
+        if is_sum_or_prod and value.dtype == "float32":
+            # Avoid promoting the result to float64.
+            size = size.astype("float32")
 
-    # The reduction may change the dtype; a single elemwise has no accumulation
-    # error, so ignore acc_dtype and just cast to the reduction's output dtype.
-    value = value.astype(node.outputs[0].dtype)
+        if isinstance(node.op, Sum):
+            value = value * size
+        elif isinstance(node.op, Prod | ProdWithoutZeros):
+            # Constant exponents can become repeated squaring in the base dtype.
+            value = value.astype(node.op.dtype) ** size
+            if isinstance(node.op, ProdWithoutZeros):
+                # An empty ProdWithoutZeros reduction is 0, not 1
+                value = switch(eq(size, 0), 0, value)
+        else:
+            dtype = node.outputs[0].dtype
+            empty_value = (
+                node.op.initial_value(dtype)
+                if has_initial
+                else node.op.scalar_op.identity
+            )
+            value = switch(eq(size, 0), np.asarray(empty_value, dtype=dtype), value)
 
     kept_shapes = [shapes[a] for a in range(ndim) if a not in axis]
     out = alloc(value, *kept_shapes) if kept_shapes else value
