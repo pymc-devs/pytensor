@@ -6,7 +6,7 @@
 
 ## Contribution guidelines
 
-Follow the [contributor guide](CONTRIBUTING.md) when working on a PyTensor contribution. See the [Developer Start Guide](doc/dev_start_guide.rst#code-and-tests) for PyTensor's design, code, and testing conventions.
+Follow the [contributor guide](CONTRIBUTING.md) and its [AI policy](CONTRIBUTING.md#ai-policy) when working on a PyTensor contribution. See the [Developer Start Guide](doc/dev_start_guide.rst#code-and-tests) for PyTensor's design, code, and testing conventions.
 
 ## API Differences from NumPy
 

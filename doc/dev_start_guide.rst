@@ -13,7 +13,7 @@ Developer Start Guide
 Contributing
 ============
 
-See the contribution guide for advice on `issues and feature requests <https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests>`__.
+See the contribution guide for advice on `issues and feature requests <https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests>`__. If you are new to contributing to PyTensor, follow the `new contributor policy <https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#new-contributors-policy>`__ when opening a pull request.
 
 Resources
 =========
@@ -33,6 +33,7 @@ Requirements for Quality Contributions
 
 The following are requirements for a quality pull request (PR)/contribution:
 
+* The contribution follows the `PyTensor AI policy <https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#ai-policy>`__.
 * Run the relevant pytest_ tests and add coverage where existing tests would miss a regression. See :ref:`code_and_tests`.
 * There is an informative high-level description of the changes, or a reference to an issue describing the changes.
 * The description and/or commit messages reference any relevant GitHub issues.

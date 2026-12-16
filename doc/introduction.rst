@@ -146,6 +146,8 @@ Contact us
 
 Report bugs on the `PyTensor issue tracker <https://github.com/pymc-devs/pytensor/issues>`__. Use `GitHub Discussions <https://github.com/pymc-devs/pytensor/discussions>`__ for usage questions and proposed changes. See our guidelines for `issues and feature requests <https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests>`__.
 
+Read the `PyTensor AI policy <https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#ai-policy>`__ before posting.
+
 .. toctree::
    :hidden:
 
