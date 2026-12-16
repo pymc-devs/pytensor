@@ -59,7 +59,10 @@ class XTensorType(Type, HasDataType, HasShape):
         shape: Sequence[int | None] | None = None,
         name: str | None = None,
     ):
-        if dtype == "floatX":
+        dtype_is_str = type(dtype) is str
+        if dtype_is_str and dtype in TensorType.dtype_specs_map:
+            self.dtype = dtype  # type: ignore[assignment]
+        elif dtype_is_str and dtype == "floatX":
             self.dtype = config.floatX
         else:
             self.dtype = np.dtype(dtype).name
