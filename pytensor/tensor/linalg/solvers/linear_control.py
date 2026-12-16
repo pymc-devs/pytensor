@@ -378,9 +378,7 @@ def solve_discrete_are(
        SIAM J. Sci. Comput., 2001, Vol.22(5), :doi:`10.1137/S1064827500367993`
     """
     A, B, Q, R = map(as_tensor_variable, (A, B, Q, R))
-    is_complex = any(
-        input_matrix.type.numpy_dtype.kind == "c" for input_matrix in (A, B, Q, R)
-    )
+    is_complex = any(input_matrix.type.kind == "c" for input_matrix in (A, B, Q, R))
 
     A_core = matrix(dtype=A.dtype, shape=A.type.shape[-2:])
     B_core = matrix(dtype=B.dtype, shape=B.type.shape[-2:])

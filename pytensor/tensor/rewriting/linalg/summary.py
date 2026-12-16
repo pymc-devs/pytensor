@@ -81,8 +81,8 @@ def local_log_prod_to_sum_log(fgraph, node):
                 return
             [product] = rest
             [product_input] = product.owner.inputs
-            input_kind = product_input.type.numpy_dtype.kind
-            output_kind = product.type.numpy_dtype.kind
+            input_kind = product_input.type.kind
+            output_kind = product.type.kind
             if not (input_kind in "fc" and output_kind in "fc"):
                 return
             if input_kind == "c" and output_kind == "f":
@@ -93,7 +93,7 @@ def local_log_prod_to_sum_log(fgraph, node):
                     return
             phase = pt.sign(p)
             magnitude = log(abs(product))
-            if p.type.numpy_dtype.kind == "c":
+            if p.type.kind == "c":
                 return [log(phase) + magnitude]
             return [
                 pt.where(
@@ -312,7 +312,7 @@ def slogdet_specialization(fgraph, node):
 
     [x] = node.inputs
     sign_det_x, log_abs_det_x = Blockwise(SLogDet())(x)
-    if x.type.numpy_dtype.kind == "c":
+    if x.type.kind == "c":
         log_det_x = log(sign_det_x) + log_abs_det_x
     else:
         log_det_x = pt.where(pt.eq(sign_det_x, -1), np.nan, log_abs_det_x)

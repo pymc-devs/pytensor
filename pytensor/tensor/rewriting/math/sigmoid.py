@@ -112,13 +112,13 @@ def local_sigmoid(fgraph, node):
     reciprocals = []
     for factor in den:
         arg = is_1pexp(factor)
-        if arg is None or arg.type.numpy_dtype.kind == "c":
+        if arg is None or arg.type.kind == "c":
             remaining.append(factor)
         elif indices := exponentials.get(arg):
             i, negative = indices.pop()
             p = sigmoid(arg)
             num[i] = -p if negative else p
-        elif arg.type.numpy_dtype.kind in "fi":
+        elif arg.type.kind in "fi":
             reciprocals.append(sigmoid(-arg))
         else:
             remaining.append(factor)
@@ -240,7 +240,7 @@ def local_exp_sigmoid(fgraph, node):
 
         # A pair uses the same base argument with opposite signs.
         (arg,) = factor.owner.inputs
-        if arg.type.numpy_dtype.kind not in "fi":
+        if arg.type.kind not in "fi":
             continue
         negative_arg = arg.owner_op == neg
         base = arg.owner.inputs[0] if negative_arg else arg

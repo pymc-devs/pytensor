@@ -61,7 +61,7 @@ def _process_user_dims(x: XTensorVariable, dim: REDUCE_DIM) -> Sequence[str]:
 def reduce(x, dim: REDUCE_DIM = None, *, binary_op, upcast_discrete_inp: bool = False):
     x = as_xtensor(x)
     dims = _process_user_dims(x, dim)
-    if upcast_discrete_inp and ((x_kind := x.type.numpy_dtype.kind) in "ibu"):
+    if upcast_discrete_inp and ((x_kind := x.type.kind) in "ibu"):
         x = x.astype("uint64" if x_kind == "u" else "int64")
     return XReduce(binary_op=binary_op, dims=dims)(x)
 
@@ -127,7 +127,7 @@ class XCumReduce(XOp):
 def cumreduce(x, dim: REDUCE_DIM, *, binary_op):
     x = as_xtensor(x)
     dims = _process_user_dims(x, dim)
-    if (x_kind := x.type.numpy_dtype.kind) in "ibu":
+    if (x_kind := x.type.kind) in "ibu":
         x = x.astype("uint64" if x_kind == "u" else "int64")
     return XCumReduce(dims=dims, binary_op=binary_op)(x)
 

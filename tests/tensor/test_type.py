@@ -1,3 +1,4 @@
+import pickle
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -39,6 +40,13 @@ from pytensor.tensor.type import (
 def test_numpy_dtype(dtype, exp_dtype):
     test_type = TensorType(dtype, [])
     assert test_type.dtype == exp_dtype
+    assert test_type.kind == np.dtype(exp_dtype).kind
+
+
+def test_unpickle_type_without_kind():
+    typ = TensorType("complex64", ())
+    del typ.kind
+    assert pickle.loads(pickle.dumps(typ)).kind == "c"
 
 
 def test_in_same_class():
