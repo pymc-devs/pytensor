@@ -1,3 +1,4 @@
+import ctypes
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +7,8 @@ import pytest
 import pytensor
 from pytensor import scalar as ps
 from pytensor.graph.basic import Apply
+from pytensor.graph.fg import FunctionGraph
+from pytensor.graph.rewriting.basic import MergeOptimizer, pre_constant_merge
 from pytensor.link.c.op import COp
 from pytensor.link.c.type import CDataType, CEnumType, EnumList, EnumType
 from pytensor.tensor.type import TensorType, continuous_dtypes
@@ -82,6 +85,53 @@ def test_cdata():
 
     v2 = f(v)
     assert (v2 == v).all()
+
+
+def make_capsule(address):
+    ctypes.pythonapi.PyCapsule_New.restype = ctypes.py_object
+    ctypes.pythonapi.PyCapsule_New.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+    ]
+    return ctypes.pythonapi.PyCapsule_New(address, b"test", None)
+
+
+class TestCDataTypeConstant:
+    def setup_method(self):
+        self.type = CDataType("void *", "py_decref")
+        self.capsule_a = make_capsule(1)
+        self.capsule_b = make_capsule(2)
+
+    def test_signature_identifies_the_data(self):
+        a, b = (self.type.make_constant(c) for c in (self.capsule_a, self.capsule_b))
+        a_again = self.type.make_constant(self.capsule_a)
+
+        assert a.signature() == a_again.signature()
+        assert a.signature() != b.signature()
+        assert a.equals(a_again)
+        assert not a.equals(b)
+        # The merge signature is the signature, so no override is needed
+        assert a.merge_signature() == a.signature()
+        assert hash(a.signature()) == hash(a_again.signature())
+
+    def test_constants_of_distinct_data_are_not_merged(self):
+        a, a_again, b = (
+            self.type.make_constant(c)
+            for c in (self.capsule_a, self.capsule_a, self.capsule_b)
+        )
+        outs = [GetOp()(c) for c in (a, b, a_again)]
+
+        pre_constant_merge(FunctionGraph([], [], clone=False), outs)
+        assert outs[0].owner.inputs[0] is a
+        assert outs[1].owner.inputs[0] is b
+        assert outs[2].owner.inputs[0] is a
+
+        fg = FunctionGraph([], [GetOp()(c) for c in (a, b, a_again)], clone=False)
+        MergeOptimizer().rewrite(fg)
+        assert len({id(i) for i in fg.outputs}) == 2
+        assert fg.outputs[0] is fg.outputs[2]
+        assert fg.outputs[0] is not fg.outputs[1]
 
 
 class MyOpEnumList(COp):
