@@ -1,4 +1,5 @@
 import importlib
+from functools import partial
 
 import torch
 
@@ -147,7 +148,10 @@ def pytorch_funcify_min(op, **kwargs):
     return torch_min
 
 
-def _pytorch_softmax_dispatch(torch_fn, axis):
+def _pytorch_softmax_dispatch(torch_fn, axis, dtype):
+    # Torch does not promote integer inputs to float
+    torch_fn = partial(torch_fn, dtype=getattr(torch, dtype))
+
     if axis is None:
 
         def fn(x):
@@ -174,27 +178,13 @@ def _pytorch_softmax_dispatch(torch_fn, axis):
 
 
 @pytorch_funcify.register(Softmax)
-def pytorch_funcify_Softmax(op, **kwargs):
-    dtype = kwargs["node"].inputs[0].dtype
-
-    if not dtype.startswith("float"):
-        raise NotImplementedError(
-            "Pytorch Softmax is not currently implemented for non-float types."
-        )
-
-    return _pytorch_softmax_dispatch(torch.softmax, op.axis)
+def pytorch_funcify_Softmax(op, node, **kwargs):
+    return _pytorch_softmax_dispatch(torch.softmax, op.axis, node.outputs[0].dtype)
 
 
 @pytorch_funcify.register(LogSoftmax)
-def pytorch_funcify_LogSoftmax(op, **kwargs):
-    dtype = kwargs["node"].inputs[0].dtype
-
-    if not dtype.startswith("float"):
-        raise NotImplementedError(
-            "Pytorch LogSoftmax is not currently implemented for non-float types."
-        )
-
-    return _pytorch_softmax_dispatch(torch.log_softmax, op.axis)
+def pytorch_funcify_LogSoftmax(op, node, **kwargs):
+    return _pytorch_softmax_dispatch(torch.log_softmax, op.axis, node.outputs[0].dtype)
 
 
 def elemwise_ravel_fn(base_fn, op, node, **kwargs):

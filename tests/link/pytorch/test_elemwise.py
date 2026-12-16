@@ -111,16 +111,10 @@ def test_pytorch_any_all(fn, axis):
 def test_softmax(axis, dtype):
     x = matrix("x", dtype=dtype)
     out = softmax(x, axis=axis)
-    test_input = np.arange(6, dtype=config.floatX).reshape(2, 3)
+    test_input = np.arange(6, dtype=dtype).reshape(2, 3)
 
-    if dtype == "int64":
-        with pytest.raises(
-            NotImplementedError,
-            match="Pytorch Softmax is not currently implemented for non-float types\\.",
-        ):
-            compare_pytorch_and_py([x], [out], [test_input])
-    else:
-        compare_pytorch_and_py([x], [out], [test_input])
+    _, [res] = compare_pytorch_and_py([x], [out], [test_input])
+    assert res.dtype == out.dtype
 
 
 @pytest.mark.parametrize("dtype", ["float64", "int64"])
@@ -128,16 +122,10 @@ def test_softmax(axis, dtype):
 def test_logsoftmax(axis, dtype):
     x = matrix("x", dtype=dtype)
     out = log_softmax(x, axis=axis)
-    test_input = np.arange(6, dtype=config.floatX).reshape(2, 3)
+    test_input = np.arange(6, dtype=dtype).reshape(2, 3)
 
-    if dtype == "int64":
-        with pytest.raises(
-            NotImplementedError,
-            match="Pytorch LogSoftmax is not currently implemented for non-float types\\.",
-        ):
-            compare_pytorch_and_py([x], [out], [test_input])
-    else:
-        compare_pytorch_and_py([x], [out], [test_input])
+    _, [res] = compare_pytorch_and_py([x], [out], [test_input])
+    assert res.dtype == out.dtype
 
 
 def test_cast():
