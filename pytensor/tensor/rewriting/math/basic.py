@@ -516,6 +516,10 @@ for pair in (
 def local_exp_log(fgraph, node):
     x = node.inputs[0]
 
+    # The principal logarithm need not recover the original imaginary part.
+    if x.dtype in complex_dtypes:
+        return
+
     if not (x.owner and isinstance(x.owner.op, Elemwise)):
         return
 
@@ -558,6 +562,10 @@ def local_exp_log(fgraph, node):
 @node_rewriter([sqrt, sqr])
 def local_sqrt_sqr(fgraph, node):
     x = node.inputs[0]
+
+    # The principal square root of z**2 is z or -z, not its magnitude.
+    if x.dtype in complex_dtypes:
+        return
 
     if not (x.owner and isinstance(x.owner.op, Elemwise)):
         return
@@ -681,6 +689,9 @@ def local_log_sqrt_sqr(fgraph, node):
 def local_exp_log_nan_switch(fgraph, node):
     # Rewrites of the kind exp(log...(x)) that require a `nan` switch
     x = node.inputs[0]
+
+    if x.dtype in complex_dtypes:
+        return
 
     if not (x.owner and isinstance(x.owner.op, Elemwise)):
         return
@@ -3539,6 +3550,8 @@ def local_log1p_plusminus_exp(fgraph, node):
     ``log1p(-exp(x)) -> log1mexp(x)``
     """
     (log1p_arg,) = node.inputs
+    if log1p_arg.dtype in complex_dtypes:
+        return
     if log1p_arg.owner_op == exp:
         return [log1pexp(log1p_arg.owner.inputs[0])]
     if log1p_arg.owner_op == neg:
@@ -3549,7 +3562,7 @@ def local_log1p_plusminus_exp(fgraph, node):
 
 # log(-expm1(x)) -> log1mexp(x)
 logmexpm1_to_log1mexp = PatternNodeRewriter(
-    (log, (neg, (expm1, "x"))),
+    (log, (neg, (expm1, real_var("x")))),
     (log1mexp, "x"),
     allow_multiple_clients=True,
     tracks=[expm1],

@@ -2311,6 +2311,30 @@ def test_sqr_rewrites_skip_complex(original_fn, rewrite):
     result.assert_graph(out)
 
 
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_real_only_rewrites_skip_complex(dtype):
+    x = pt.vector("x", dtype=dtype)
+    outputs = [
+        sqrt(sqr(x)),
+        sqr(sqrt(x)),
+        log(exp(x)),
+        log1p(expm1(x)),
+        exp(log(x)),
+        expm1(log(x)),
+        exp(log1p(x)),
+        expm1(log1p(x)),
+        log1p(exp(x)),
+        log1p(-exp(x)),
+        log(-expm1(x)),
+    ]
+    result = RewriteTester(
+        [x], outputs, include=["canonicalize", "stabilize", "specialize"]
+    )
+    result.assert_graph(*outputs)
+    # Cover negative real parts and angles outside the principal branch.
+    result.assert_eval(np.array([-2 + 1j, 1 + 4j], dtype=dtype))
+
+
 class TestSqrSqrt:
     def setup_method(self):
         mode = get_default_mode()
