@@ -485,7 +485,11 @@ def vector_integer_advanced_indexing(
 
     """
 
-    is_gather = isinstance(op, AdvancedSubtensor)
+    if isinstance(op, AdvancedSubtensor):
+        is_gather, inplace, set_instead_of_inc = True, False, False
+    else:
+        is_gather = False
+        inplace, set_instead_of_inc = op.inplace, op.set_instead_of_inc
     if is_gather:
         x, *index_variables = node.inputs
     else:
@@ -632,13 +636,15 @@ def vector_integer_advanced_indexing(
         body_lines = []
         view_comment = []
     else:
-        func_name = f"{'set' if op.set_instead_of_inc else 'inc'}_advanced_integer_vector_indexing"
+        func_name = (
+            f"{'set' if set_instead_of_inc else 'inc'}_advanced_integer_vector_indexing"
+        )
         signature = f"x, y, {idx_signature}"
         body_lines = [
             "y_scalar = y.item()" if y.ndim == 0 else "",
             "",
             "# Copy x (if not inplace)",
-            "x = x" if op.inplace else "x = x.copy()",
+            "x = x" if inplace else "x = x.copy()",
             "",
         ]
         view_comment = ["# This will remain a view of x"]
@@ -717,7 +723,7 @@ def vector_integer_advanced_indexing(
         else:
             update_value = "y_scalar"
 
-        update = "=" if op.set_instead_of_inc else "+="
+        update = "=" if set_instead_of_inc else "+="
         loop_shape = "update_shape"
         assignment = f"basic_indexed_x[{indexed_idx}] {update} {update_value}"
 
@@ -819,7 +825,7 @@ def vector_integer_advanced_indexing(
         preserves_inner_stride = len(reconstructed_indices) < x.ndim or (
             isinstance(last_idx, slice) and last_idx.step is None
         )
-        x_copied = not op.inplace  # A copy of x is always C-contiguous.
+        x_copied = not inplace  # A copy of x is always C-contiguous.
 
         # PyTensor calls scatter_with_stride_check. At typing time Numba can
         # substitute the row-only loop or compile the original body as is.
