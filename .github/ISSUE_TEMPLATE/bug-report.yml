@@ -11,16 +11,16 @@ labels: [bug]
 body:
 - type: markdown
   attributes:
-    value: >
-      Thank you for taking the time to file a bug report. Before creating a new
-      issue, please make sure to take a few minutes to check the issue tracker
-      for existing issues about the bug. If you do not face a bug but rather a 
-      general question, please create a discussion thread at 
-      [Discussion](https://github.com/pymc-devs/pytensor/discussions)
+    value: |
+      Please check for existing issues first. For usage questions, use
+      [GitHub Discussions](https://github.com/pymc-devs/pytensor/discussions).
+
+      See [Issues and feature requests](https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests).
 
 - type: textarea
   attributes:
     label: "Describe the issue:"
+    description: What did you expect, and what happened instead?
   validations:
     required: true
 
@@ -28,9 +28,7 @@ body:
   attributes:
     label: "Reproducible code example:"
     description: >
-      A short code example that reproduces the problem/missing feature. It
-      should be self-contained, i.e., can be copy-pasted into the Python
-      interpreter or run as-is via `python myproblem.py`.
+      Include a small, self-contained example we can run as is.
     placeholder: |
       import pytensor
       import pytensor.tensor as pt

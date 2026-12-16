@@ -13,11 +13,7 @@ Developer Start Guide
 Contributing
 ============
 
-Looking for an idea for a first contribution? Check the `GitHub issues
-<https://github.com/pymc-devs/pytensor/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22>`_.
-
-We recommend creating an issue to discuss proposed changes before making them.
-This is a good way to make sure that proposed changes will be accepted.
+See the contribution guide for advice on `issues and feature requests <https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests>`__.
 
 Resources
 =========
@@ -37,14 +33,12 @@ Requirements for Quality Contributions
 
 The following are requirements for a quality pull request (PR)/contribution:
 
-* All code should be accompanied by quality unit tests  that provide complete
-  coverage of the features added.
+* Run the relevant pytest_ tests and add coverage where existing tests would miss a regression. See :ref:`code_and_tests`.
 * There is an informative high-level description of the changes, or a reference to an issue describing the changes.
 * The description and/or commit messages reference any relevant GitHub issues.
 * `pre-commit <https://pre-commit.com/#installation>`_ is installed and `set up <https://pre-commit.com/#3-install-the-git-hook-scripts>`_.
 * The commit messages follow `these guidelines <https://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html>`_.
 * The commits correspond to `relevant logical changes <https://wiki.openstack.org/wiki/GitCommitMessages#Structural_split_of_changes>`_, and there are **no commits that fix changes introduced by other commits in the same branch/BR**.
-* There are tests, implemented within the pytest_ framework, covering the changes introduced by the PR.
 * `Type hints <https://www.python.org/dev/peps/pep-0484/>`_ are added where appropriate.
 
 Don't worry, your PR doesn't need to be in perfect order to submit it.  As development progresses and/or reviewers request changes, you can always `rewrite the history <https://git-scm.com/book/en/v2/Git-Tools-Rewriting-History#_rewriting_history>`_ of your feature/PR branches.
@@ -63,6 +57,19 @@ To run the test suite with the default options, see :ref:`test_pytensor`.
 .. _Sphinx: http://sphinx.pocoo.org/
 .. _reStructuredText: http://docutils.sourceforge.net/rst.html
 .. _pytest: http://docs.pytest.org/en/latest/
+
+
+.. _code_and_tests:
+
+Code and tests
+--------------
+
+Keep graph manipulation in Python and leave graph evaluation to the selected backend. Follow NumPy's user-facing API where PyTensor's symbolic semantics allow it.
+
+* Use ``variable.owner_op`` to inspect a variable's Op and ``variable.owner_op_and_inputs`` to match the Op and its inputs together. For ownerless variables, these return ``None`` and ``(None,)``, respectively.
+* Avoid expensive work in hot paths and redundant checks. Use explicit checks where needed to prevent silent errors. Use comments for logic whose intent is hard to infer from the code.
+* Add a focused test alongside related tests when existing coverage would miss a regression. Use ``tests.unittest_tools.assert_equal_computations`` for symbolic graph comparisons. For rewrite tests, use ``tests.unittest_tools.RewriteTester`` with ``assert_graph`` to check the expected graph. Use ``assert_eval`` when numerical equivalence is part of what the test needs to verify. Preserve the scope of existing tests when migrating them to ``RewriteTester``.
+* Reuse a single compiled function when testing several inputs that share a graph. Use ``pytest.importorskip`` for tests that require optional backends.
 
 
 Documentation and docstrings

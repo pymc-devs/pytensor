@@ -4,47 +4,17 @@
 
 **PyTensor**: Python library for defining, optimizing, and evaluating mathematical expressions with multi-dimensional arrays. Focus on hackable graph analysis and manipulation. Supports C, JAX, and Numba compilation backends. ~27MB, 492 Python files, Python support as per numpy NEP 29, uses NumPy, SciPy, pytest.
 
-## PyTensor Design Principles
+## Contribution guidelines
 
-Graph manipulation in Python, graph evaluation out of Python.
-Emulate NumPy user-facing API as much as possible.
+Follow the [contributor guide](CONTRIBUTING.md) when working on a PyTensor contribution. See the [Developer Start Guide](doc/dev_start_guide.rst#code-and-tests) for PyTensor's design, code, and testing conventions.
 
-### API Differences from NumPy
+## API Differences from NumPy
 
 1. **Lazy evaluation**: Expressions are symbolic until `pytensor.function()` compiles or `.eval()` evaluates
 2. **Pure semantics**: `new_x = x[idx].set(y)` instead of `x[idx] = y`
 3. **Immutable/hashable**: PyTensor variables are hashable. `a == b` tests identity (`a is b`), not elementwise equality.
 4. **Static shapes**: Broadcasting requires static shape of 1. Valid: `pt.add(pt.vector("x", shape=(1,)), pt.vector("y"))`. Invalid: `pt.add(pt.vector("x", shape=(None,)), pt.vector("y"))` with x.shape=1.
 5. **Static rank and type**. PyTensor functions accepts variables with a specific dtype and number of dimensions. Length of each dimension can be static or dynamic.
-
-## Code Style
-
-**Uses pre-commit with ruff**. Code should pass pre-commit before being committed.
-
-Prefer `variable.owner_op` when inspecting an input's Op. It returns `None` for
-ownerless variables, so `isinstance(variable.owner_op, SomeOp)` needs no separate
-`variable.owner` guard.
-
-Use `variable.owner_op_and_inputs` in structural pattern matching to match the
-Op and unpack its inputs together. It returns `(None,)` for ownerless variables.
-
-**Performance**
-* Could should be performant
-* Avoid expensive work in hot loops
-* Avoid redundant checks. Let errors raise naturally
-* In contrast, silent errors should be prevented
-
-**Comments**: Should be used sparingly, only for complex logic
-
-**Testing**: Should be succinct
- - Prefer `tests.unittest_tools.assert_equal_computations` over numerical evaluation
- - Use `tests.unittest_tools.RewriteTester` for new rewrite tests, with
-   `assert_graph` for structure and `assert_eval` for numerical equivalence
- - When migrating existing tests to `RewriteTester`, preserve their scope;
-   do not add numerical evaluation to tests that only checked graph structure
- - Test multiple inputs on one compiled function vs multiple compilations
- - Minimize test conditions. Be smart, not fearful
- - Integrate with similar existing tests
 
 ## Repository Structure
 
@@ -82,8 +52,6 @@ python -m pytest tests/ --runslow              # Include slow tests
 Tests are run with `config.mode = "FAST_COMPILE"`. If needed:
 - Cast numerical values `test_value.astype(symbolic_var.type.dtype)`
 - Use custom function mode `get_default_mode().excluding("fusion")` or skip tests in `FAST_COMPILE` if they are not directly relevant to the mode.
-
-Alternative backends (JAX, PyTorch, MLX) are optional. Use `pytest.importorskip` to fail gracefully.
 
 ### MyPy
 

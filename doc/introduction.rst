@@ -144,11 +144,7 @@ Getting started
 Contact us
 ==========
 
-Questions and bug reports should be submitted in the form of an issue at
-pytensor-dev_
-
-We welcome all kinds of contributions. If you have any questions regarding how
-to extend PyTensor, please feel free to ask.
+Report bugs on the `PyTensor issue tracker <https://github.com/pymc-devs/pytensor/issues>`__. Use `GitHub Discussions <https://github.com/pymc-devs/pytensor/discussions>`__ for usage questions and proposed changes. See our guidelines for `issues and feature requests <https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests>`__.
 
 .. toctree::
    :hidden:
@@ -165,5 +161,3 @@ to extend PyTensor, please feel free to ask.
 .. _sympy: http://www.sympy.org/
 .. _MATLAB: http://www.mathworks.com/products/matlab/
 .. _Mathematica: http://www.wolfram.com/mathematica/
-
-.. _pytensor-dev: https://github.com/pymc-devs/pytensor/issues
