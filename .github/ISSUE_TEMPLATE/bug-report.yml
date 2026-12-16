@@ -15,7 +15,8 @@ body:
       Please check for existing issues first. For usage questions, use
       [GitHub Discussions](https://github.com/pymc-devs/pytensor/discussions).
 
-      See [Issues and feature requests](https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests).
+      See [Issues and feature requests](https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests)
+      and the [AI policy for issues and discussions](https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-discussions).
 
 - type: textarea
   attributes:
@@ -80,7 +81,8 @@ body:
   attributes:
     label: "Context for the issue:"
     description: |
-      Please explain how this issue affects your work or why it should be prioritized.
+      If this bug affects your own work, tell us what it blocks or how you work
+      around it. This helps us prioritize.
     placeholder: |
       << your explanation here >>
   validations:

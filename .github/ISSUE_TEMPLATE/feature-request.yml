@@ -16,7 +16,8 @@ body:
       Discuss the scope of the change in [GitHub Discussions](https://github.com/pymc-devs/pytensor/discussions)
       before opening a feature request.
 
-      See [Issues and feature requests](https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests).
+      See [Issues and feature requests](https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-feature-requests)
+      and the [AI policy for issues and discussions](https://github.com/pymc-devs/pytensor/blob/main/CONTRIBUTING.md#issues-and-discussions).
 
 - type: textarea
   attributes:
@@ -40,8 +41,9 @@ body:
   attributes:
     label: "Context for the issue:"
     description: |
-      Please explain how this issue affects your work, why it should be prioritized
-      or add any information that did not fit Before After template.
+      If you need this feature in your own work, tell us what you are trying to
+      do and how the feature would help. This helps us prioritize. You can also
+      share any context that does not fit in the Before and After fields.
     placeholder: |
       << your explanation here >>
   validations:
