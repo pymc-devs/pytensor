@@ -41,9 +41,7 @@ class RFFTOp(Op):
         a = inputs[0]
         s = inputs[1]
 
-        # FIXME: This call is deprecated in numpy 2.0
-        # axis must be provided when s is not None
-        A = np.fft.rfftn(a, s=tuple(s))
+        A = np.fft.rfftn(a, s=tuple(s), axes=tuple(range(-len(s), 0)))
         # Format output with two extra dimensions for real and imaginary parts.
         out = np.zeros((*A.shape, 2), dtype=a.dtype)
         out[..., 0], out[..., 1] = np.real(A), np.imag(A)
@@ -107,7 +105,7 @@ class IRFFTOp(Op):
 
         # Reconstruct complex array from two float dimensions
         inp = a[..., 0] + 1j * a[..., 1]
-        out = np.fft.irfftn(inp, s=tuple(s))
+        out = np.fft.irfftn(inp, s=tuple(s), axes=tuple(range(-len(s), 0)))
         # Remove numpy's default normalization
         # Cast to input type (numpy outputs float64 by default)
         output_storage[0][0] = (out * s.prod()).astype(a.dtype)

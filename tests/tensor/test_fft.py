@@ -228,3 +228,18 @@ def test_fft_singleton_batch_broadcast(inverse):
         else np.stack([np.fft.rfft(values).real, np.fft.rfft(values).imag], axis=-1)
     )
     utt.assert_allclose(f(values), expected[:1] + expected)
+
+
+@pytest.mark.parametrize("sizes", [(5,), (3, 5)])
+@pytest.mark.filterwarnings("error:.*axes.*:DeprecationWarning")
+def test_fft_explicit_sizes(sizes):
+    x = np.arange(24.0).reshape(2, 3, 4)
+    axes = tuple(range(-len(sizes), 0))
+    expected = np.fft.rfftn(x, s=sizes, axes=axes)
+    transformed = fft.rfft_op(x, sizes).eval()
+    np.testing.assert_allclose(transformed[..., 0], expected.real)
+    np.testing.assert_allclose(transformed[..., 1], expected.imag)
+    restored = fft.irfft_op(transformed, sizes).eval()
+    np.testing.assert_allclose(
+        restored / np.prod(sizes), np.pad(x, ((0, 0), (0, 0), (0, 1))), atol=1e-12
+    )
