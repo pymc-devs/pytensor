@@ -56,7 +56,10 @@ dtype_specs_map = {
 
 
 class TensorType(CType[np.ndarray], HasDataType, HasShape):
-    r"""Symbolic `Type` representing `numpy.ndarray`\s."""
+    r"""Symbolic `Type` representing `numpy.ndarray`\s.
+
+    `kind` is the one-character NumPy dtype kind.
+    """
 
     __props__: tuple[str, ...] = ("dtype", "shape")
 
@@ -137,7 +140,13 @@ class TensorType(CType[np.ndarray], HasDataType, HasShape):
             )
         self.dtype_specs()  # error checking is done there
         self.name = name
-        self.numpy_dtype = np.dtype(self.dtype)
+        self.numpy_dtype = numpy_dtype = np.dtype(self.dtype)
+        self.kind = numpy_dtype.kind
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "kind" not in state:
+            self.kind = self.numpy_dtype.kind
 
     def __call__(self, *args, shape=None, **kwargs):
         if shape is not None:

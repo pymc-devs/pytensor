@@ -162,7 +162,7 @@ class SplitDims(Op):
         x = as_tensor_variable(x)
         shape = as_tensor_variable(shape, dtype=int)
 
-        if shape.type.numpy_dtype.kind not in "iu":
+        if shape.type.kind not in "iu":
             raise TypeError("shape must be an integer tensor")
 
         if shape.type.ndim != 1:

@@ -29,9 +29,9 @@ def elemwise_unit_magnitude(key, op, feature, fgraph, node, input_states):
             return true_if(all(state is FactState.TRUE for state in input_states))
         case Cast():
             inp, out = node.inputs[0], node.outputs[0]
-            if out.type.numpy_dtype.kind in "ub":
+            if out.type.kind in "ub":
                 return [FactState.UNKNOWN]
-            if inp.type.numpy_dtype.kind == "c" and out.type.numpy_dtype.kind != "c":
+            if inp.type.kind == "c" and out.type.kind != "c":
                 return [FactState.UNKNOWN]
             return true_if(input_states[0] is FactState.TRUE)
         case _:

@@ -147,11 +147,11 @@ def scalarconsts_rest(inputs, elemwise=True, only_process_constants=False):
 
 
 def signed_real_var(x: str):
-    return dict(pattern=x, constraint=lambda var: var.type.numpy_dtype.kind in "fi")
+    return dict(pattern=x, constraint=lambda var: var.type.kind in "fi")
 
 
 def real_var(x: str):
-    return dict(pattern=x, constraint=lambda var: var.type.numpy_dtype.kind != "c")
+    return dict(pattern=x, constraint=lambda var: var.type.kind != "c")
 
 
 @register_canonicalize("shape_unsafe")
@@ -644,7 +644,7 @@ def local_sign_unit(fgraph, node):
     [inp] = node.inputs
     if check_assumption(fgraph, inp, UNIT_MAGNITUDE):
         return [inp]
-    if inp.type.numpy_dtype.kind not in "fc":
+    if inp.type.kind not in "fc":
         return
     negative = inp.owner_op == neg
     if negative:
@@ -676,7 +676,7 @@ def local_log_sqrt_sqr(fgraph, node):
         case (Elemwise(ps.Sqrt()), inner) if not with_abs:
             factor, inner_out = 0.5, log(inner)
         case (Elemwise(ps.Sqr()), inner):
-            if not with_abs and inner.type.numpy_dtype.kind == "c":
+            if not with_abs and inner.type.kind == "c":
                 if isinstance(inner.owner_op, Prod):
                     return [log(sign(x)) + 2 * log(pt_abs(inner))]
                 return
@@ -699,9 +699,9 @@ def local_hyperbolic_inverse_nan_switch(fgraph, node):
     # cosh(arccosh(x)) -> x and tanh(arctanh(x)) -> x, with a `nan` switch where
     # arccosh or arctanh is not defined
     match node.op.scalar_op, node.inputs[0].owner_op_and_inputs:
-        case ps.Cosh(), (Elemwise(ps.ArcCosh()), x) if x.type.numpy_dtype.kind != "c":
+        case ps.Cosh(), (Elemwise(ps.ArcCosh()), x) if x.type.kind != "c":
             in_domain = ge(x, 1)
-        case ps.Tanh(), (Elemwise(ps.ArcTanh()), x) if x.type.numpy_dtype.kind != "c":
+        case ps.Tanh(), (Elemwise(ps.ArcTanh()), x) if x.type.kind != "c":
             in_domain = le(pt_abs(x), 1)
         case _:
             return None
@@ -798,7 +798,7 @@ def local_log_div(fgraph, node):
     constant operand is involved, so its log folds and the op count stays flat.
     """
     (inp,) = node.inputs
-    if inp.type.numpy_dtype.kind == "c":
+    if inp.type.kind == "c":
         return None
     if not (inp.owner and isinstance(inp.owner.op, Elemwise)):
         return None
@@ -828,7 +828,7 @@ def local_sign_div(fgraph, node):
     otherwise.
     """
     (inp,) = node.inputs
-    if inp.type.numpy_dtype.kind == "c":
+    if inp.type.kind == "c":
         return
     if not (inp.owner and isinstance(inp.owner.op, Elemwise)):
         return None
@@ -889,17 +889,17 @@ def local_sign_prod(fgraph, node):
     match arg.owner_op_and_inputs:
         case (DimShuffle() as dimshuffle, inner):
             arg = inner
-    if arg.type.numpy_dtype.kind not in "fc":
+    if arg.type.kind not in "fc":
         return
     match arg.owner_op_and_inputs:
         case (Prod(axis=axis, acc_dtype=acc_dtype), inner) if (
-            np.dtype(acc_dtype).kind in "fc" and inner.type.numpy_dtype.kind != "b"
+            np.dtype(acc_dtype).kind in "fc" and inner.type.kind != "b"
         ):
-            if inner.type.numpy_dtype.kind == "c" and arg.type.numpy_dtype.kind == "f":
+            if inner.type.kind == "c" and arg.type.kind == "f":
                 return
             new = prod(sign(inner), axis=axis, dtype=arg.dtype)
         case (Elemwise(ps.Sqr()), inner):
-            if inner.type.numpy_dtype.kind not in "fc":
+            if inner.type.kind not in "fc":
                 return
             new = sqr(sign(inner))
         case _:
@@ -980,10 +980,7 @@ def local_mul_exp_to_exp_add(fgraph, node):
     new_num, new_den = [], []
     for factors, args, rest in ((num, positive, new_num), (den, negative, new_den)):
         for factor in factors:
-            if (
-                factor.owner_op == exp
-                and factor.owner.inputs[0].type.numpy_dtype.kind not in "ub"
-            ):
+            if factor.owner_op == exp and factor.owner.inputs[0].type.kind not in "ub":
                 args.append(factor.owner.inputs[0])
             else:
                 rest.append(factor)
@@ -1023,7 +1020,7 @@ def local_div_exp_to_mul_exp(fgraph, node):
         return None
 
     exp_arg = denom.owner.inputs[0]
-    if exp_arg.type.numpy_dtype.kind in "ub":
+    if exp_arg.type.kind in "ub":
         return None
     new_out = num * exp(neg(exp_arg))
     if new_out.dtype != node.outputs[0].dtype:
@@ -1427,7 +1424,7 @@ class AlgebraicCanonizer(NodeRewriter):
         # Op dispatch checks identity before (the much slower) equality, since
         # graphs are almost always built from the singleton mul/div/... ops.
         main, inverse, reciprocal = self.main, self.inverse, self.reciprocal
-        collect_sign = main is mul and inp.type.numpy_dtype.kind == "f"
+        collect_sign = main is mul and inp.type.kind == "f"
         absorbed_negation = negative = False
         num, denum = [], []
         stack = [(inp, False)]
@@ -1449,7 +1446,7 @@ class AlgebraicCanonizer(NodeRewriter):
             elif op is reciprocal or op == reciprocal:
                 # reciprocal(x) contributes x with num/denum flipped
                 stack.append((apply.inputs[0], not inverted))
-            elif collect_sign and op == neg and v.type.numpy_dtype.kind == "f":
+            elif collect_sign and op == neg and v.type.kind == "f":
                 # A floating-point sign contributes -1 on either side of a division.
                 absorbed_negation = True
                 negative = not negative
@@ -1802,7 +1799,7 @@ class AlgebraicCanonizer(NodeRewriter):
             coefficient = num[0]
             if (
                 isinstance(coefficient, TensorConstant)
-                and coefficient.type.numpy_dtype.kind == "f"
+                and coefficient.type.kind == "f"
                 and all(coefficient.type.broadcastable)
                 and coefficient.unique_value < 0
             ):
@@ -1910,7 +1907,7 @@ def local_sum_prod_of_mul_or_div(fgraph, node):
     negative = (
         isinstance(node.op, Prod)
         and node_inps.owner_op == neg
-        and node_inps.type.numpy_dtype.kind in "fc"
+        and node_inps.type.kind in "fc"
     )
     if negative:
         [node_inps] = node_inps.owner.inputs
@@ -2542,7 +2539,7 @@ def local_careduce_of_alloc(fgraph, node):
 
     is_sum_or_prod = isinstance(node.op, Sum | Prod | ProdWithoutZeros)
     if size_shapes:
-        if value.dtype == "float16" or value.type.numpy_dtype.kind == "c":
+        if value.dtype == "float16" or value.type.kind == "c":
             return None
         if is_sum_or_prod and (
             node.op.dtype != node.op.default_output_dtype(value.dtype)
@@ -2934,14 +2931,14 @@ def local_mul_specialize(fgraph, node):
             new_out = np.array(-1 if has_neg else 1, dtype=old_out.type.dtype)
         elif (
             has_neg
-            and old_out.type.numpy_dtype.kind == "f"
+            and old_out.type.kind == "f"
             and any(x.dtype == old_out.dtype for x in new_inputs)
         ):
             new_out = -variadic_mul(*new_inputs)
         else:
             if len(new_inputs) == 1:
                 if has_neg:
-                    if new_inputs[0].type.numpy_dtype.kind in "ub":
+                    if new_inputs[0].type.kind in "ub":
                         return None
                     new_out = -new_inputs[0]
                 else:
@@ -3036,7 +3033,7 @@ def local_abs_lift(fgraph, node):
     """
     [x] = node.inputs
     match x.owner_op_and_inputs:
-        case (Elemwise(ps.Neg()), inner) if x.type.numpy_dtype.kind != "u":
+        case (Elemwise(ps.Neg()), inner) if x.type.kind != "u":
             return [pt_abs(inner)]
         case (Elemwise(ps.Mul()), *factors):
             return [mul(*(pt_abs(i) for i in factors))]
@@ -3454,7 +3451,7 @@ def _is_negative_square(exponent, x):
 
     # For erfc(±a * y), the coefficient of y**2 must be exactly -(a**2).
     coefficient = np.prod(coefficients, dtype=exponent.dtype)
-    if x.owner_op == neg and x.type.numpy_dtype.kind == "f":
+    if x.owner_op == neg and x.type.kind == "f":
         [x] = x.owner.inputs
     if base is x:
         return coefficient == -1
@@ -3489,7 +3486,7 @@ def local_grad_log_erfc_neg(fgraph, node):
             continue
         [x] = erfc_in.owner.inputs
         # An integer square can wrap before exp converts it to floating point.
-        if x.type.numpy_dtype.kind != "f":
+        if x.type.kind != "f":
             continue
         for i, exp_in in enumerate(num):
             if exp_in.owner_op != exp or not _is_negative_square(

@@ -9,7 +9,7 @@ from pytensor.tensor.linalg.inverse import MatrixInverse, MatrixPinv
 @register_funcify_default_op_cache_key(MatrixInverse)
 def numba_funcify_MatrixInverse(op, node, **kwargs):
     out_dtype = node.outputs[0].type.numpy_dtype
-    discrete_input = node.inputs[0].type.numpy_dtype.kind in "ibu"
+    discrete_input = node.inputs[0].type.kind in "ibu"
     if discrete_input and config.compiler_verbose:
         print("MatrixInverse requires casting discrete input to float")  # noqa: T201
 
@@ -26,7 +26,7 @@ def numba_funcify_MatrixInverse(op, node, **kwargs):
 @register_funcify_default_op_cache_key(MatrixPinv)
 def numba_funcify_MatrixPinv(op, node, **kwargs):
     out_dtype = node.outputs[0].type.numpy_dtype
-    discrete_input = node.inputs[0].type.numpy_dtype.kind in "ibu"
+    discrete_input = node.inputs[0].type.kind in "ibu"
     if discrete_input and config.compiler_verbose:
         print("MatrixPinv requires casting discrete input to float")  # noqa: T201
 

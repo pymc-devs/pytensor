@@ -44,7 +44,10 @@ from pytensor.tensor.variable import TensorConstantSignature, TensorVariable
 
 
 class XTensorType(Type, HasDataType, HasShape):
-    """A `Type` for Xtensors (Xarray-like tensors with dims)."""
+    """A `Type` for Xtensors (Xarray-like tensors with dims).
+
+    `kind` is the one-character NumPy dtype kind.
+    """
 
     __props__ = ("dtype", "shape", "dims")
 
@@ -76,10 +79,16 @@ class XTensorType(Type, HasDataType, HasShape):
                 )
         self.ndim = len(self.dims)
         self.name = name
-        self.numpy_dtype = np.dtype(self.dtype)
+        self.numpy_dtype = numpy_dtype = np.dtype(self.dtype)
+        self.kind = numpy_dtype.kind
         self.filter_checks_isfinite = False
         # broadcastable is here just for code that would work fine with XTensorType but checks for it
         self.broadcastable = (False,) * self.ndim
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "kind" not in state:
+            self.kind = self.numpy_dtype.kind
 
     def clone(
         self,

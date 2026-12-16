@@ -1,3 +1,4 @@
+import pickle
 import re
 
 import pytest
@@ -34,10 +35,17 @@ def test_xtensortype():
     y1 = XTensorType(dtype="float64", dims=("c", "d"), shape=(4, 5))
     z1 = XTensorType(dtype="float32", dims=("a", "b"), shape=(2, 3))
 
+    assert x1.kind == "f"
     assert x1 == x2 and x1.is_super(x2) and x2.is_super(x1)
     assert x1 != x3 and not x1.is_super(x3) and x3.is_super(x1)
     assert x1 != y1 and not x1.is_super(y1) and not y1.is_super(x1)
     assert x1 != z1 and not x1.is_super(z1) and not z1.is_super(x1)
+
+
+def test_unpickle_type_without_kind():
+    typ = XTensorType(dtype="complex64", dims=())
+    del typ.kind
+    assert pickle.loads(pickle.dumps(typ)).kind == "c"
 
 
 def test_xtensortype_filter_variable():

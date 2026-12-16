@@ -9,7 +9,7 @@ from pytensor.tensor.linalg.summary import Det, SLogDet
 @register_funcify_default_op_cache_key(Det)
 def numba_funcify_Det(op, node, **kwargs):
     out_dtype = node.outputs[0].type.numpy_dtype
-    discrete_input = node.inputs[0].type.numpy_dtype.kind in "ibu"
+    discrete_input = node.inputs[0].type.kind in "ibu"
     if discrete_input and config.compiler_verbose:
         print("Det requires casting discrete input to float")  # noqa: T201
 
@@ -28,7 +28,7 @@ def numba_funcify_SLogDet(op, node, **kwargs):
     out_dtype_sign = node.outputs[0].type.numpy_dtype
     out_dtype_det = node.outputs[1].type.numpy_dtype
 
-    discrete_input = node.inputs[0].type.numpy_dtype.kind in "ibu"
+    discrete_input = node.inputs[0].type.kind in "ibu"
     if discrete_input and config.compiler_verbose:
         print("SLogDet requires casting discrete input to float")  # noqa: T201
 

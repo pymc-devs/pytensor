@@ -1223,7 +1223,7 @@ def broadcastable_index_axes(x, idx_list, index_vars):
         if not isinstance(idx, int):
             continue
         index = index_vars[idx]
-        if index.type.numpy_dtype.kind not in "iu":
+        if index.type.kind not in "iu":
             return [], []
         if x.type.shape[axis] == 1:
             broadcastable_axes.append(axis)

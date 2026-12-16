@@ -62,7 +62,7 @@ def numba_funcify_SVD(op, node, **kwargs):
     compute_uv = op.compute_uv
     out_dtype = np.dtype(node.outputs[0].dtype)
 
-    discrete_input = node.inputs[0].type.numpy_dtype.kind in "ibu"
+    discrete_input = node.inputs[0].type.kind in "ibu"
     if discrete_input and config.compiler_verbose:
         print("SVD requires casting discrete input to float")  # noqa: T201
 
@@ -106,7 +106,7 @@ def numba_funcify_SVD(op, node, **kwargs):
 @register_funcify_default_op_cache_key(Eig)
 def numba_funcify_Eig(op, node, **kwargs):
     w_dtype = node.outputs[0].type.numpy_dtype
-    non_complex_input = node.inputs[0].type.numpy_dtype.kind != "c"
+    non_complex_input = node.inputs[0].type.kind != "c"
     if non_complex_input and config.compiler_verbose:
         print("Eig requires casting input to complex")  # noqa: T201
 
