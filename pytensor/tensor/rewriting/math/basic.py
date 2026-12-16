@@ -151,7 +151,7 @@ def signed_real_var(x: str):
 
 
 def real_var(x: str):
-    return dict(pattern=x, constraint=lambda var: var.dtype not in complex_dtypes)
+    return dict(pattern=x, constraint=lambda var: var.type.numpy_dtype.kind != "c")
 
 
 @register_canonicalize("shape_unsafe")
