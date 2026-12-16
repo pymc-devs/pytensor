@@ -34,6 +34,7 @@ from pytensor.tensor.type import (
         (np.int32, "int32"),
         (np.dtype(np.int32), "int32"),
         ("int32", "int32"),
+        ("i4", "int32"),
         ("floatX", config.floatX),
     ],
 )

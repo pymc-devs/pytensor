@@ -109,7 +109,10 @@ class TensorType(CType[np.ndarray], HasDataType, HasShape):
                 "for a scalar."
             )
 
-        if dtype == "floatX":
+        dtype_is_str = type(dtype) is str
+        if dtype_is_str and dtype in dtype_specs_map:
+            self.dtype = dtype  # type: ignore[assignment]
+        elif dtype_is_str and dtype == "floatX":
             self.dtype = config.floatX
         else:
             try:
@@ -118,12 +121,12 @@ class TensorType(CType[np.ndarray], HasDataType, HasShape):
                 raise TypeError(f"Invalid dtype: {dtype}")
 
         def parse_bcast_and_shape(s):
-            if isinstance(s, bool | np.bool_):
+            if s is None:
+                return None
+            if isinstance(s, (bool, np.bool_)):
                 return 1 if s else None
-            elif isinstance(s, int | np.integer):
+            if isinstance(s, (int, np.integer)):
                 return int(s)
-            elif s is None:
-                return s
             raise ValueError(
                 f"TensorType broadcastable/shape must be a boolean, integer or None, got {type(s)} {s}"
             )
