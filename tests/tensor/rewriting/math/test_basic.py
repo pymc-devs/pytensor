@@ -3299,6 +3299,22 @@ class TestLocalSumProd:
             axis=(0,),
         )
 
+    @pytest.mark.parametrize(
+        "dtype, value, rewrite",
+        [
+            ("int8", -128, False),
+            ("uint8", 1, False),
+            ("int64", 1, True),
+            ("float32", 1, True),
+        ],
+    )
+    def test_sum_of_neg(self, dtype, value, rewrite):
+        x = vector("x", dtype=dtype)
+        out = (-x).sum()
+        result = RewriteTester([x], [out], include=("canonicalize", "specialize"))
+        result.assert_eval(np.array([value], dtype=dtype))
+        result.assert_graph(-x.sum() if rewrite else out)
+
     def test_sum_of_non_scalar_mul(self):
         mode = Mode("vm", optimizer="None")
         rewrite = out2in(local_sum_prod_of_mul_or_div)

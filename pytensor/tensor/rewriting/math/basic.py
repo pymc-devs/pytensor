@@ -1987,7 +1987,12 @@ def local_sum_prod_of_mul_or_div(fgraph, node):
 def local_sum_of_neg_to_neg_of_sum(fgraph, node):
     """Rewrite sum(-X) -> -sum(X)."""
     [node_inps] = node.inputs
-    if node_inps.owner and node_inps.owner.op == neg:
+    if node_inps.owner_op == neg:
+        # Integer negation can wrap before the sum widens its input.
+        if node_inps.type.kind in "iu" and not (
+            node_inps.dtype == node.op.acc_dtype == node.op.dtype
+        ):
+            return None
         s = node.op(node_inps.owner.inputs[0])
         ret = neg(s)
         # There are never errors in the negative op, thus
