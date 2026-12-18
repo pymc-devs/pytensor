@@ -23,7 +23,7 @@ Here is the code to compute this gradient:
 >>> import numpy
 >>> import pytensor
 >>> import pytensor.tensor as pt
->>> from pytensor import pp
+>>> from pytensor.printing import pp
 >>> x = pt.dscalar('x')
 >>> y = x ** 2
 >>> gy = pt.grad(y, x)
