@@ -2,7 +2,6 @@ from typing import Literal
 
 import numpy as np
 
-from pytensor.scalar import as_scalar
 from pytensor.tensor import zeros
 from pytensor.tensor.signal.conv import _convolve_1d
 from pytensor.xtensor.shape import concat
@@ -64,7 +63,7 @@ def convolve1d(
     elif mode not in {"full", "valid"}:
         raise ValueError(f"mode must be one of 'full', 'valid', or 'same', got {mode}")
 
-    full_mode = as_scalar(np.bool_(mode == "full"))
+    full_mode = np.bool_(mode == "full")
 
     xop = XBlockwise(
         _convolve_1d,

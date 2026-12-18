@@ -5,8 +5,10 @@ from itertools import chain
 from typing import Literal
 from typing import cast as typing_cast
 
+import numpy as np
+
 from pytensor.graph import Apply, Op
-from pytensor.graph.basic import Variable
+from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.replace import _vectorize_node
 from pytensor.graph.traversal import toposort, truncated_graph_inputs
 from pytensor.graph.type import HasShape
@@ -138,9 +140,14 @@ class XBlockwise(XOp):
                 raise ValueError(
                     f"At least one core dim={core_inp_dims} missing from input {inp} with dims={inp.type.dims}"
                 )
-            dummy_core_inputs.append(
-                tensor(dtype=inp.type.dtype, shape=core_static_shape)
-            )
+            if isinstance(inp, Constant) and set(inp.type.dims) == set(core_inp_dims):
+                perm = [inp.type.dims.index(d) for d in core_inp_dims]
+                const_data = np.transpose(inp.data, perm) if perm else inp.data
+                dummy_core_inputs.append(as_tensor(const_data))
+            else:
+                dummy_core_inputs.append(
+                    tensor(dtype=inp.type.dtype, shape=core_static_shape)
+                )
         core_node = self.core_op.make_node(*dummy_core_inputs)
 
         outputs = [

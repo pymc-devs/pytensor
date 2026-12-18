@@ -10,7 +10,13 @@ from pytensor.graph.op import Op
 from pytensor.link.c.op import COp
 from pytensor.scalar import as_scalar
 from pytensor.scalar.basic import upcast
-from pytensor.tensor.basic import as_tensor_variable, join, zeros
+from pytensor.tensor.basic import (
+    NotScalarConstantError,
+    as_tensor_variable,
+    get_underlying_scalar_constant_value,
+    join,
+    zeros,
+)
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.math import maximum, minimum, switch
 from pytensor.tensor.pad import pad
@@ -44,20 +50,21 @@ class AbstractConvolveNd:
         in1 = as_tensor_variable(in1)
         in2 = as_tensor_variable(in2)
         full_mode = as_scalar(full_mode)
+        if not full_mode.dtype == "bool":
+            raise ValueError("Convolution full_mode flag must be a boolean type")
+
+        try:
+            const_mode = bool(get_underlying_scalar_constant_value(full_mode))
+            full_mode = as_scalar(np.bool_(const_mode))
+            static_mode = "full" if const_mode else "valid"
+        except NotScalarConstantError:
+            static_mode = None
 
         ndim = self.ndim
         if not (in1.ndim == ndim and in2.ndim == self.ndim):
             raise ValueError(
                 f"Convolution inputs must have ndim={ndim}, got: in1={in1.ndim}, in2={in2.ndim}"
             )
-        if not full_mode.dtype == "bool":
-            raise ValueError("Convolution full_mode flag must be a boolean type")
-
-        match full_mode:
-            case Constant():
-                static_mode = "full" if full_mode.data else "valid"
-            case _:
-                static_mode = None
 
         if static_mode is None:
             out_shape = (None,) * ndim
@@ -99,16 +106,41 @@ class AbstractConvolveNd:
         in1, in2, full_mode = inputs
         [grad] = output_grads
 
-        n = in1.shape
-        k = in2.shape
-        # Note: this assumes the shape of one input dominates the other over all dimensions (which is required for a valid forward)
+        if (
+            isinstance(full_mode, Constant)
+            and all(s is not None for s in in1.type.shape)
+            and all(s is not None for s in in2.type.shape)
+        ):
+            is_full = bool(full_mode.data)
+            full_mode_in1_bar = as_scalar(
+                np.bool_(
+                    (not is_full)
+                    and any(
+                        k_i < n_i
+                        for n_i, k_i in zip(in1.type.shape, in2.type.shape, strict=True)
+                    )
+                )
+            )
+            full_mode_in2_bar = as_scalar(
+                np.bool_(
+                    (not is_full)
+                    and any(
+                        n_i < k_i
+                        for n_i, k_i in zip(in1.type.shape, in2.type.shape, strict=True)
+                    )
+                )
+            )
+        else:
+            n = in1.shape
+            k = in2.shape
+            # Note: this assumes the shape of one input dominates the other over all dimensions (which is required for a valid forward)
 
-        # If mode is "full", or mode is "valid" and k >= n, then in1_bar mode should use "valid" convolve
-        # The expression below is equivalent to ~(full_mode | (k >= n))
-        full_mode_in1_bar = ~full_mode & (k < n).any()
-        # If mode is "full", or mode is "valid" and n >= k, then in2_bar mode should use "valid" convolve
-        # The expression below is equivalent to ~(full_mode | (n >= k))
-        full_mode_in2_bar = ~full_mode & (n < k).any()
+            # If mode is "full", or mode is "valid" and k >= n, then in1_bar mode should use "valid" convolve
+            # The expression below is equivalent to ~(full_mode | (k >= n))
+            full_mode_in1_bar = ~full_mode & (k < n).any()
+            # If mode is "full", or mode is "valid" and n >= k, then in2_bar mode should use "valid" convolve
+            # The expression below is equivalent to ~(full_mode | (n >= k))
+            full_mode_in2_bar = ~full_mode & (n < k).any()
 
         return [
             self(grad, flip(in2), full_mode_in1_bar),
@@ -235,9 +267,17 @@ def convolve1d(
 
     if mode == "same":
         # We implement "same" as "valid" with padded `in1`.
-        in1_batch_shape = tuple(in1.shape)[:-1]
-        zeros_left = in2.shape[-1] // 2
-        zeros_right = (in2.shape[-1] - 1) // 2
+        in1_batch_shape = [
+            s if s is not None else sym_s
+            for s, sym_s in zip(in1.type.shape[:-1], tuple(in1.shape)[:-1], strict=True)
+        ]
+        k_len = in2.type.shape[-1]
+        if k_len is not None:
+            zeros_left = k_len // 2
+            zeros_right = (k_len - 1) // 2
+        else:
+            zeros_left = in2.shape[-1] // 2
+            zeros_right = (in2.shape[-1] - 1) // 2
         in1 = join(
             -1,
             zeros((*in1_batch_shape, zeros_left), dtype=in1.dtype),
@@ -246,7 +286,7 @@ def convolve1d(
         )
         mode = "valid"
 
-    full_mode = as_scalar(np.bool_(mode == "full"))
+    full_mode = np.bool_(mode == "full")
     return type_cast(TensorVariable, _blockwise_convolve_1d(in1, in2, full_mode))
 
 
