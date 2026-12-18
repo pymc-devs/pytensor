@@ -49,9 +49,10 @@ compilation.  These two functions print expression graphs in different ways:
 :func:`pp` is more compact and math-like, :func:`debugprint` is more verbose.
 PyTensor also provides :func:`pytensor.printing.pydotprint` that creates a png image of the function.
 
-1) The first is :func:`pytensor.pp`.
+1) The first is :func:`pytensor.printing.pp`.
 
->>> from pytensor import pp, grad,
+>>> from pytensor import function, grad
+>>> from pytensor.printing import pp
 >>> from pytensor import tensor as pt
 >>> x = pt.dscalar('x')
 >>> y = x ** 2
