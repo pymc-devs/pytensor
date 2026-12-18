@@ -1298,6 +1298,7 @@ class UnaryScalarOp(ScalarOp):
     amd_float64: str | None = None
 
     preserves_zero = False
+    preserves_isnan = False
     monotonic_increasing = False
     monotonic_decreasing = False
 
@@ -2551,6 +2552,7 @@ class Abs(UnaryScalarOp):
 
     preserves_zero = True
     non_negative = True
+    preserves_isnan = True
     nfunc_spec = ("abs", 1, 1)
 
     def impl(self, x):
@@ -3177,6 +3179,7 @@ class Exp(UnaryScalarOp):
 
     monotonic_increasing = True
     non_negative = True
+    preserves_isnan = True
     nfunc_spec = ("exp", 1, 1)
     amd_float32 = "amd_vrsa_expf"
     amd_float64 = "amd_vrda_exp"
@@ -3221,6 +3224,7 @@ class Exp2(UnaryScalarOp):
 
     monotonic_increasing = True
     non_negative = True
+    preserves_isnan = True
     nfunc_spec = ("exp2", 1, 1)
 
     def impl(self, x):
@@ -3263,6 +3267,7 @@ class Expm1(UnaryScalarOp):
 
     preserves_zero = True
     monotonic_increasing = True
+    preserves_isnan = True
     nfunc_spec = ("expm1", 1, 1)
 
     def impl(self, x):
@@ -3306,6 +3311,7 @@ class Sqr(UnaryScalarOp):
 
     preserves_zero = True
     non_negative = True
+    preserves_isnan = True
     nfunc_spec = ("square", 1, 1)
 
     def impl(self, x):

@@ -70,6 +70,7 @@ from pytensor.tensor.math import (
     ge,
     gt,
     int_div,
+    isnan,
     ive,
     kve,
     le,
@@ -1618,32 +1619,45 @@ def local_elemwise_sub_zeros(fgraph, node):
         return [res]
 
 
-@register_canonicalize("nan_unsafe")
-@register_specialize("nan_unsafe")
+@register_stabilize
+@register_specialize
 @node_rewriter([ge, gt, le, lt])
 def non_negative_comparison(fgraph, node):
-    """``x >= c -> True`` for non-negative ``x`` and constant ``c <= 0``."""
+    """Simplify comparisons of non-negative values with non-positive constants."""
     scalar_op = node.op.scalar_op
     inclusive = isinstance(scalar_op, ps.GE | ps.LE)
+    # Either operand can supply the constant bound. Each continue lets us
+    # try the other order before giving up on the comparison.
     for reverse in (False, True):
         value, bound = node.inputs[::-1] if reverse else node.inputs
-        if not isinstance(bound, TensorConstant) or bound.dtype in complex_dtypes:
+        if not isinstance(bound, TensorConstant) or bound.type.kind == "c":
             continue
         bound_value = bound.unique_value
-        if bound_value is None:
+        if bound_value is None or value.type.kind == "c":
             continue
 
+        # Read the comparison with value on the left, e.g. 0 <= x becomes x >= 0.
         lower_bound = isinstance(scalar_op, ps.GE | ps.GT) != reverse
-        # At zero, the non-negative expression can still equal the bound.
+        # A negative bound settles all four comparisons for non-negative values.
+        # At zero we can settle only x >= 0 and x < 0, since x may equal zero.
         resolved = bound_value <= 0 if lower_bound == inclusive else bound_value < 0
-        if not resolved:
+        if not (resolved and _is_provably_non_negative(value)):
             continue
-        if _is_provably_non_negative(value):
-            return [
-                broadcast_like_elemwise(
-                    np.array(lower_bound), node, fgraph=fgraph, stack_trace=True
-                )
-            ]
+
+        # A proven lower bound holds unless the value is NaN. Check the input
+        # directly when the operation preserves isnan.
+        if lower_bound and value.type.kind == "f":
+            match value.owner_op_and_inputs:
+                case Elemwise(ps.UnaryScalarOp(preserves_isnan=True)), x if (
+                    x.type.kind != "c"
+                ):
+                    value = x
+            result = ~isnan(value)
+        else:
+            # Upper-bound comparisons are always false, even for NaN.
+            # The remaining lower-bound comparisons are true for discrete types.
+            result = np.array(lower_bound)
+        return [broadcast_like_elemwise(result, node, fgraph=fgraph, stack_trace=True)]
     return None
 
 
