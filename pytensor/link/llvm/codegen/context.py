@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pytensor.graph.basic import Variable
 from pytensor.link.llvm.codegen.array import Array, Slot, advance, size
 from pytensor.link.llvm.codegen.types import ir, memory_type
 from pytensor.link.llvm.layout import Layout
@@ -25,11 +24,10 @@ from pytensor.scalar.basic import ScalarType
 
 
 if TYPE_CHECKING:
-    from pytensor.graph.fg import AbstractFunctionGraph
     from pytensor.link.llvm.codegen.call import LinkTable
     from pytensor.link.llvm.codegen.graph import GraphFunction
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
-    from pytensor.link.llvm.planning.plan import PlannedGraph
+    from pytensor.link.llvm.planning.plan import Step
 
 
 #: Temporaries of a static size up to this many bytes are stack memory (`temp_memory`),
@@ -68,17 +66,21 @@ class _ScratchScope(list[tuple[ir.Value, ir.Value | Slot]]):
 
 @dataclass
 class Codegen:
-    """The state of generating one function's code: the builder, the kernel's
-    parameters (`ctx`, its `config` = link table) and the module the function is in
-    (`unit`: its options, its link table, how inner graphs are planned)."""
+    """The state of generating one function's code: the builder, the call's context
+    (`ctx`) and the module the function is in (`unit`: its options, its link table,
+    how inner graphs are planned)."""
 
     b: ir.Builder
     ctx: ir.Value
-    #: the kernel's config: its link table (call.py)
-    config: ir.Value
     unit: KernelModule
     #: the name of the function being built (nested functions are named after it)
     name: str = ""
+    #: the node whose code is generated, for its error sites (`fail`)
+    origin: str = ""
+    #: the step whose node's code is generated, with everything planned about it: an
+    #: emitter that runs inner graphs finds their plans here (`Step.inner`). None for
+    #: the function of a whole graph (`graph.build_graph_function`).
+    step: Step | None = None
     #: bytes of stack temporaries so far (`temp_memory`)
     stack_bytes: int = 0
     #: may loops run in parallel? None: as the options say. Off inside a parallel
@@ -111,10 +113,13 @@ class Codegen:
         return self.unit.module
 
     def fail(self, message: str | None, exc: type[BaseException] = ValueError) -> None:
-        """Report `message`, for the call to raise `exc` with (unless a called kernel
-        already reported an error: `message` None), and return 1."""
+        """Fail at the error site of `message` and `exc` in this node, and return 1.
+        `message` None: a called kernel already reported its error. For example, after
+        a call of a kernel, `cg.fail(None)` passes its error on, and
+        `cg.fail("Assertion failed", AssertionError)` fails at a site of its own."""
         if message is not None:
-            self.b.rt_fail(self.ctx, message, self.unit.exceptions.code(exc))
+            site = self.unit.error_site(self.b, exc, message, self.origin)
+            self.b.rt_fail(self.ctx, site)
         self.b.ret(1)
 
     def check(
@@ -127,42 +132,25 @@ class Codegen:
         with self.b.if_(self.b.not_(ok)):
             self.fail(message, exc)
 
-    def graph_function(
-        self,
-        fgraph: AbstractFunctionGraph,
-        in_layouts: Sequence[Layout | None],
-        name: str = "graph",
-    ) -> GraphFunction:
-        """Prepare the inner graph `fgraph` (a Scan's loop body, an OpFromGraph's
-        graph) to be run from the function being generated, its nodes in the order of
-        `fgraph.toposort()` (`Planner.graph`). Run it with `GraphFunction.emit_call`.
+    def graph_function(self, role: str, error_frames: bool = True) -> GraphFunction:
+        """Prepare the inner graph `role` of the step whose code is generated, as
+        planned with the step (`Step.inner`), to be run from the function being
+        generated: for example a Scan's "body". Run it with `GraphFunction.emit_call`.
+        Its code is specialized for the layouts of the inputs it was planned for.
 
-        `in_layouts` gives the layout of each input as it will be passed (None for
-        inputs that aren't tensors); the graph's code is specialized for them.
+        `error_frames`: does a failure in it record its failing step? Not for the core
+        graph of a Blockwise or a random variable, whose failure is one of the node
+        (`GraphFunction.error_frames`).
 
         This emits code for the graph's constants at the current point, so call it
-        before a loop that runs the graph, not inside the loop. `name` is used to name
-        the LLVM functions of its nodes."""
-        body = self.unit.planner.graph(fgraph, in_layouts)
-        return self._graph_function(body, name)
-
-    def core_op_function(
-        self,
-        inputs: Sequence[Variable],
-        outputs: Sequence[Variable],
-        in_layouts: Sequence[Layout | None],
-        name: str = "core",
-    ) -> GraphFunction:
-        """Prepare the graph of an op applied by its `make_node` to the variables
-        `inputs` (a Blockwise's core op, a random variable's core draw) to be run like
-        `graph_function`'s (`Planner.core_op`)."""
-        body = self.unit.planner.core_op(inputs, outputs, in_layouts)
-        return self._graph_function(body, name)
-
-    def _graph_function(self, body: PlannedGraph, name: str) -> GraphFunction:
+        before a loop that runs the graph, not inside the loop. The LLVM functions of
+        its nodes are named after `role`."""
         from pytensor.link.llvm.codegen.graph import GraphFunction
 
-        return GraphFunction.bind(self, body, f"{self.name}_{name}")
+        if self.step is None:
+            raise ValueError(f"no step, so no inner graph {role!r}")
+        planned = self.step.inner[role]
+        return GraphFunction.bind(self, planned, f"{self.name}_{role}", error_frames)
 
     def temp_memory(self, nbytes: ir.Value) -> ir.Value:
         """Temporary memory of `nbytes` (i64), 64-byte aligned, uninitialized.

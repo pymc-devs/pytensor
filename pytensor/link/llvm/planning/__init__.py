@@ -1,7 +1,7 @@
 """Deciding how a graph runs, before any code is generated.
 
 The planner decides for every node how its function is called (from the layouts the
-code running it gives its outputs, `registry.node_layouts`), which inputs it may
+code running it gives its outputs, `registry.node_plan`), which inputs it may
 overwrite (what its op destroys), whether its code is compiled in a module of its own,
 and where the values live. Code generation
 then follows these decisions and makes none of its own. For example, an Elemwise of the

@@ -99,6 +99,34 @@ def test_ir_rejects_values_from_elsewhere():
         bf.fadd(x, x)
 
 
+def test_target():
+    host = ir.Target.host()
+    assert ir.Module("m").target == host == ir.Target()
+    assert host.runs_here and host.pointer_bits == 64
+    generic = ir.Target(cpu="generic", features="", vector_variants=[])
+    assert generic != host and len({generic, host, ir.Target.host()}) == 2
+    m = ir.Module("m", target=generic)
+    assert m.target == generic
+    f = m.function("f", [ir.f64], ir.f64, exported=True)
+    b = f.builder()
+    b.ret(b.libm(ir.Libm.Exp, [f.params[0]]))
+    assert "vector-function-abi-variant" not in m.ir()
+    m.compile()
+    # the kernel ABI's array as the runtime lays it out here
+    from pytensor_llvm import runtime
+
+    assert host.ptarray_offsets == runtime.PTARRAY_OFFSETS
+    assert host.ptarray_size == runtime.PTARRAY_SIZE
+    # wasm32: 32-bit pointers; its code can only be exported
+    wasm = ir.Target.wasm32()
+    assert (wasm.pointer_bits, wasm.ptarray_size, wasm.runs_here) == (32, 28, False)
+    m = ir.Module("m", target=wasm)
+    f = m.function("f", [ir.f64], ir.f64, exported=True)
+    f.builder().ret(f.params[0])
+    with pytest.raises(ValueError, match="can't run in this process"):
+        m.compile()
+
+
 def test_ir_invalid_module_is_an_error():
     m = ir.Module("noret")
     f = m.function("f", [], ir.i32, exported=True)
@@ -148,6 +176,30 @@ def test_erfcx():
     special = [11.9999999, 12.0, 1e300, -27.0, np.inf, -np.inf, np.nan]
     values = np.concatenate([np.linspace(-26.5, 40, 1001), special])
     check(pt.erfcx(x), [x], [values], rtol=1e-13, atol=0)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_sigmoid_softplus_accuracy(dtype):
+    """Within a few ULP over |x| up to 1e3, including the lower tail where sigmoid
+    is subnormal, and the special values."""
+    from scipy.special import expit
+
+    x = pt.vector("x", dtype=dtype)
+    grid = np.geomspace(1e-300 if dtype == "float64" else 1e-37, 1e3, 2001)
+    grid = np.concatenate([grid, np.linspace(0, 750, 1501)])
+    special = [0.0, -0.0, np.inf, -np.inf, np.nan]
+    values = np.concatenate([grid, -grid, special]).astype(dtype)
+    tiny = np.finfo(dtype).smallest_subnormal
+    rtol = 4 * np.finfo(dtype).eps
+    v = values.astype("float64")
+    with np.errstate(invalid="ignore", over="ignore"):
+        softplus_ref = np.logaddexp(0.0, v)
+        # expit flushes to zero where exp(-x) overflows
+        sigmoid_ref = np.where(v < 0, np.exp(v) / (1 + np.exp(v)), expit(v))
+    for out, ref in [(pt.sigmoid(x), sigmoid_ref), (pt.softplus(x), softplus_ref)]:
+        (res,) = run_node(out.owner, values)
+        # the subnormal results have fewer digits: an absolute error of a few of them
+        np.testing.assert_allclose(res, ref.astype(dtype), rtol=rtol, atol=4 * tiny)
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
@@ -311,12 +363,11 @@ def test_alias_metadata_on_array_accesses():
     # then doesn't reload the index (and vectorizes)
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
     from pytensor.link.llvm.codegen.node import build_node_function
-    from tests.link.llvm.test_aliasing import planner
 
     x = pt.matrix("x")
     i = pt.vector("i", dtype="int32")
     node = x[i].owner
-    unit = KernelModule.new("alias_test", planner())
+    unit = KernelModule.new("alias_test")
     build_node_function(unit, node, "gather")
     text = unit.module.ir()
     assert "!alias.scope" in text and "!noalias" in text and "!tbaa" in text

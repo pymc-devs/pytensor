@@ -164,6 +164,14 @@ class CompiledModule:
     @property
     def ir(self) -> str:
         """The module's LLVM IR as compiled, before optimization."""
+    @property
+    def symbols(self) -> list[tuple[str, str]]:
+        """(name, symbol) of its exported functions and globals, a function first: what
+        an `ObjectFile` of it needs."""
+    def take_object(self) -> bytes | None:
+        """The object file generated for it, once: None if it wasn't kept
+        (`compile_many(..., keep_objects=True)`), was taken already, or the module came
+        from an object file."""
     def optimized_ir(self, opt_level: int | None = None, remarks: bool = False) -> str:
         """The IR after optimization (by default at the level the module was compiled
         with), computed on demand from `ir`. `remarks`: start with LLVM's optimization
@@ -173,12 +181,73 @@ class CompiledModule:
     @property
     def total_s(self) -> float: ...
 
+class Target:
+    """What code is generated for: triple, CPU, features, and what the IR depends on
+    (pointer width, SIMD registers, libmvec variants). Equal targets generate the same
+    code."""
+
+    def __init__(
+        self,
+        triple: str | None = None,
+        cpu: str | None = None,
+        features: str | None = None,
+        vector_variants: Sequence[tuple[str, int]] | None = None,
+    ) -> None: ...
+    @staticmethod
+    def host() -> Target:
+        """The host, with its CPU and features: the default target."""
+    @staticmethod
+    def wasm32() -> Target:
+        """WebAssembly with 32-bit pointers (`wasm32-unknown-unknown`, with SIMD), for
+        packages that run in a browser. Code for it can only be exported."""
+    @property
+    def size_t(self) -> Type:
+        """The integer type of C's `size_t` (Rust's `usize`): i64 or i32, by the
+        pointer width. Lengths passed to the runtime have it, e.g. those of a kernel
+        loader."""
+    @property
+    def ptarray_offsets(self) -> dict[str, int]:
+        """The byte offset of each field of the kernel ABI's array (`PtArray`) on this
+        target: `data`, `shape`, `strides`, `owner` (pointers), `ndim`, `dtype`,
+        `flags` (i32), e.g. `{"data": 0, "shape": 8, ...}` with 64-bit pointers."""
+    @property
+    def ptarray_size(self) -> int:
+        """The size in bytes of the kernel ABI's array on this target: 48 with 64-bit
+        pointers, 28 with 32-bit ones."""
+    @property
+    def triple(self) -> str: ...
+    @property
+    def cpu(self) -> str: ...
+    @property
+    def features(self) -> str: ...
+    @property
+    def pointer_bits(self) -> int: ...
+    @property
+    def simd(self) -> tuple[int, int]:
+        """The SIMD registers: (width in bits, number of registers)."""
+    @property
+    def vector_variants(self) -> list[tuple[str, int]]: ...
+    @property
+    def runs_here(self) -> bool:
+        """Can code for it be linked into this process?"""
+
 class Module:
     def __init__(
-        self, name: str, fastmath: bool = True, debug_info: bool = False
-    ) -> None: ...
+        self,
+        name: str,
+        fastmath: bool = True,
+        debug_info: bool = False,
+        target: Target | None = None,
+        symbol_prefix: str | None = None,
+    ) -> None:
+        """`symbol_prefix`: what its symbols are named from (`symbol`), letters, digits
+        and underscores; default a process-wide id. A module stored in the disk cache
+        needs symbols that are the same in every process, so it is named from its
+        key."""
     @property
     def name(self) -> str: ...
+    @property
+    def target(self) -> Target: ...
     label: str
     def function(
         self,
@@ -189,16 +258,59 @@ class Module:
         inline: Inline = ...,
         debug_name: str | None = None,
     ) -> Function: ...
+    def symbol(self, name: str) -> str:
+        """The symbol the exported function or global `name` has once the module is
+        compiled, for code of other modules of its package to call (`external`)."""
+    def external(self, name: str, params: Sequence[Type], ret: Type) -> Function:
+        """A function defined outside the module under the symbol `name`: of another
+        module of the package (`symbol`) or of the runtime (`ptl_kernel_*`). Resolved
+        when the package is linked; it has no body."""
     def ir(self) -> str:
         """The module as LLVM IR text."""
     def verify(self) -> None: ...
     def compile(self, opt_level: int = 3) -> CompiledModule: ...
 
+class ObjectFile:
+    """A module compiled before, as an object file: for example one the disk cache
+    (`pytensor/link/llvm/cache.py`) stored in an earlier process. `compile_many` links
+    it with the modules it compiles, without LLVM.
+
+    `symbols`: (name, symbol) of its exported functions and globals, as the module had
+    them (`CompiledModule.symbols`), a function first. `label`: what it is called in
+    perf maps. `ir`: a function returning its IR before optimization, called when
+    something asks for it (`CompiledModule.ir`). `target`: what it was compiled for,
+    default the host."""
+
+    def __init__(
+        self,
+        data: bytes,
+        symbols: Sequence[tuple[str, str]],
+        label: str,
+        ir: Callable[[], str],
+        target: Target | None = None,
+    ) -> None: ...
+
 def compile_many(
-    modules: Sequence[Module], opt_level: int = 3
-) -> list[CompiledModule]: ...
-def target_simd() -> tuple[int, int]:
-    """The JIT target's SIMD registers: (width in bits, number of registers)."""
+    units: Sequence[Module | ObjectFile],
+    opt_level: int = 3,
+    keep_objects: bool = False,
+) -> list[CompiledModule]:
+    """Compile the modules among `units` in parallel and link everything as one
+    package; a compiled module per unit, in order. `keep_objects`: keep the object
+    file generated for each module (`CompiledModule.take_object`)."""
+
+def export_object(
+    modules: Sequence[Module],
+    exports: Sequence[tuple[str, str]],
+    opt_level: int = 3,
+) -> bytes:
+    """Link `modules`, all generated for one target, into one object file for it: an
+    exported package, which a program linked with the runtime crate calls without
+    Python or the JIT. The modules are linked into one LLVM module, so code is
+    inlined across them; everything but `exports` becomes internal, then the module
+    is optimized at `opt_level` and compiled once. `exports`: (symbol, name) of what
+    stays visible, by the symbol it has in its module (`Module.symbol`), under `name`,
+    e.g. a package's entry function. Afterwards the modules can't change."""
 
 def call_kernel(
     address: int, inputs: Sequence[np.ndarray], outputs: Sequence[Any], config: int = 0
@@ -232,6 +344,12 @@ class Builder:
     """Builds the body of one function. Every method checks its operands and raises."""
 
     @property
+    def target(self) -> Target:
+        """What the module's code is generated for (`Module.target`): code that
+        depends on it reads it here, such as the layout of the kernel ABI's array
+        (`Target.ptarray_offsets`)."""
+
+    @property
     def terminated(self) -> bool:
         """The current block has ended (with `ret`)."""
     def add(self, a: Operand, b: Operand, nsw: bool = False) -> Value:
@@ -246,6 +364,10 @@ class Builder:
         """Stack memory for `count` values of `ty`, in the entry block (64-byte aligned)."""
     def and_(self, a: Operand, b: Operand) -> Value: ...
     def ashr(self, a: Operand, b: Operand) -> Value: ...
+    def function_ptr(self, f: Function) -> Value:
+        """The address of the function `f` of this module (one it defines or
+        declares), as a ptr value: for code that hands a function on, such as a
+        package's entry giving the runtime its kernel and its release function."""
     def call(self, f: Function, args: Sequence[Operand]) -> Value | None:
         """Call a function of this module."""
     def call_ptr(
@@ -258,6 +380,20 @@ class Builder:
     def const_bool(self, value: bool) -> Value: ...
     def const_float(self, ty: Type, value: float) -> Value: ...
     def const_int(self, ty: Type, value: int) -> Value: ...
+    def const_bytes(self, data: bytes, align: int = 1) -> Value:
+        """Pointer to private constant bytes `data`, aligned to `align` bytes: the
+        contents of an array constant, or a kernel saved to be loaded at run time."""
+    def global_ptr(self, name: str, exported: bool = False) -> Value:
+        """Pointer to a new global `name` holding a pointer, NULL at first: an entry of
+        the module's link table. An `exported` one keeps a symbol, so its address can be
+        looked up once compiled (`CompiledModule.address(name)`)."""
+    def global_zeros(
+        self, name: str, size: int, align: int = 8, exported: bool = False
+    ) -> Value:
+        """Pointer to a new global `name`: `size` writable bytes, zero at first,
+        aligned to `align` bytes. An `exported` one keeps a symbol, so its address can
+        be looked up once compiled (`CompiledModule.address(name)`) and read from
+        outside, as the program's profile counters are."""
     def const_array(self, ty: Type, values: Sequence[float]) -> Value:
         """Pointer to a private constant array of `ty` (a float or integer type) holding
         `values`."""
@@ -287,6 +423,8 @@ class Builder:
     def insert_element(
         self, vector: Value, value: Operand, index: Operand
     ) -> Value: ...
+    def shuffle(self, a: Value, mask: list[int], b: Value | None = None) -> Value:
+        """LLVM's shufflevector: the elements of `a` (then `b`) at `mask`'s indices."""
     def reduce_fadd(self, vector: Value) -> Value:
         """The sum of the elements of a float vector."""
     def fold(
@@ -397,16 +535,35 @@ class Builder:
         """Free what an output holds, by its `data`, `owner` and `flags` (an i32): the
         reference to `owner` for `PT_OWNED`, the scratch memory at `data` for
         `PT_SCRATCH`."""
-    def rt_error_context(self, ctx: Value, context: str) -> None:
-        """Prefix the error reported on `ctx` with `context` ("context: message")."""
+    def rt_error_frame(self, ctx: Value, step: int) -> None:
+        """The error reported on `ctx` passes up through a level of the program, which
+        failed at its step `step`: record it in the error's path."""
+    def rt_error_iteration(
+        self, ctx: Value, iteration: Operand, drop_frames: bool = False
+    ) -> None:
+        """The error reported on `ctx` passes out of iteration `iteration` (i64) of a
+        loop; the next frame takes it. With `drop_frames`, the frames recorded so far
+        are dropped: they are steps of a graph that isn't one of the user's, such as a
+        Blockwise's core."""
     def rt_clock_ns(self) -> Value:
         """Nanoseconds on a monotonic clock (i64), for profiling."""
     def rt_counter_add(self, counter: Value, n: Operand) -> None:
         """Add `n` (i64) to the u64 at `counter`, atomically (profiling counters)."""
-    def rt_fail(self, ctx: Value, message: str, code: int = 1) -> None:
-        """Report an error on `ctx` (the function should then return nonzero):
-        `message`, with the error code `code` (`pytensor_llvm.runtime.ERR_VALUE` etc.),
-        which decides the exception the call raises."""
+    def error_site(
+        self, kind: int, flags: int, exception: str, message: str, origin: str
+    ) -> Value:
+        """A pointer to a constant `PtErrorSite` of the module: a place that can fail,
+        of the error kind `kind` (`pytensor_llvm.runtime.ERR_VALUE` etc.) with `flags`
+        (`PT_RECOVERABLE`), the qualified name of its exception class, its message, and
+        the node it belongs to. The strings must not contain NUL. Make one per site and
+        module, and fail at it with `rt_fail`:
+
+            site = b.error_site(ERR_VALUE, 0, "ValueError", "shapes don't match", "Add")
+        """
+    def rt_fail(self, ctx: Value, site: Value) -> None:
+        """Report a failure at the error site `site` on `ctx`; the function should then
+        return nonzero. The call is cold: the code around it is laid out for not
+        failing."""
     def rt_scratch(self, ctx: Value, nbytes: Operand, at_entry: bool = False) -> Value:
         """Scratch memory: `nbytes` (i64), 64-byte aligned, valid until `rt_scratch_free`
         or the release of an earlier mark. Null on failure, with the error set.

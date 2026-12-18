@@ -24,17 +24,17 @@
 //! check its arguments against: generated kernels know their types and ignore them,
 //! Rust kernels check them (`crate::kernels`).
 //!
-//! Each output of a kernel has a mode (`OutputMode`), fixed in the kernel's config:
-//! * provided: the caller passes memory (`data` is not NULL), shape and strides; the
-//!   kernel writes elements.
-//! * allocated: `data` is NULL. The kernel calls `ctx->rt->alloc_result` and fills
-//!   data, shape, strides, owner and flags. Used when the output shape is only known
-//!   while running.
-//! * view of input i: `data` is NULL. The kernel fills data, shape and strides pointing
-//!   into input i's memory, and copies input i's `owner` (no new reference: the caller
-//!   keeps the input alive as long as the view).
+//! The caller says per call how each output comes to be:
+//! * provided: the caller sets `PT_PROVIDED` and passes memory, shape and strides; the
+//!   kernel writes elements. (`data` may be NULL for an empty array: the flag, not
+//!   `data`, says that memory is provided.)
+//! * otherwise the kernel produces the output: it calls `ctx->rt->alloc_result` and
+//!   fills data, shape, strides, owner and flags (allocated), or fills data, shape and
+//!   strides pointing into input i's memory and copies input i's `owner` (a view of
+//!   input i: no new reference, the caller keeps the input alive as long as the
+//!   view). Used when the output shape is only known while running.
 //!
-//! `flags` says who frees an output's memory. The caller sets `PT_WANT_SCRATCH` to ask
+//! `flags` also says who frees an output's memory. The caller sets `PT_WANT_SCRATCH` to ask
 //! for scratch memory for an allocated output, memory that can't outlive the call
 //! (`crate::runtime`); otherwise it gets a buffer. The kernel's side (`alloc_result`)
 //! sets one of:
@@ -54,15 +54,42 @@
 //! step, where the caller vouches for the memory, and everything after is safe.
 
 use crate::runtime::PtCtx;
-use pyo3::prelude::*;
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const ABI_VERSION: u32 = 1;
+/// The ABI version as a literal, for `RUNTIME_SYMBOL`.
+macro_rules! abi_version {
+    () => {
+        1
+    };
+}
+
+pub const ABI_VERSION: u32 = abi_version!();
+
+/// The symbol only a runtime of this crate version and ABI defines, e.g.
+/// `ptl_runtime_v0.1.0_abi1`. A package's entry calls it, so a package linked with
+/// another runtime fails to link, naming the version it was exported for.
+pub const RUNTIME_SYMBOL: &str = concat!(
+    "ptl_runtime_v",
+    env!("CARGO_PKG_VERSION"),
+    "_abi",
+    abi_version!()
+);
+
+/// `RUNTIME_SYMBOL`: does nothing.
+#[unsafe(export_name = concat!(
+    "ptl_runtime_v",
+    env!("CARGO_PKG_VERSION"),
+    "_abi",
+    abi_version!()
+))]
+pub extern "C" fn ptl_runtime_version() {}
 
 /// `PtArray::flags` (in): the caller asks for scratch memory for an allocated output.
 pub const PT_WANT_SCRATCH: i32 = 1;
+/// `PtArray::flags` (in): the caller provides the output's memory, to write into.
+pub const PT_PROVIDED: i32 = 8;
 /// `PtArray::flags` (out): the caller holds one reference to `owner`.
 pub const PT_OWNED: i32 = 2;
 /// `PtArray::flags` (out): `data` is the start of scratch memory the caller frees.
@@ -81,7 +108,11 @@ pub struct PtArray {
     pub flags: i32,
 }
 
+// The layout the C header and generated code assume: four pointers and three i32s.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<PtArray>() == 48);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<PtArray>() == 28);
 
 /// Byte size of an array of `shape`, with numpy's limits: no negative lengths, and the
 /// size must fit in `isize`. Every allocation sized from a shape goes through this, so
@@ -207,18 +238,6 @@ pub type KernelFn = unsafe extern "C" fn(
     n_outputs: i32,
     config: *const u8,
 ) -> i32;
-
-/// How an output comes to be.
-#[pyclass(module = "pytensor_llvm.runtime", eq, eq_int, frozen, from_py_object)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputMode {
-    /// the caller provides the memory; the kernel writes the elements
-    Provided,
-    /// the kernel allocates and hands over one reference
-    Allocated,
-    /// the kernel returns a view of an input
-    View,
-}
 
 // ------------------------------------------------------------------ buffers
 

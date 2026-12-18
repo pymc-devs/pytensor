@@ -55,7 +55,7 @@ jobs:
           persist-credentials: false
       - name: Check formatting
         working-directory: rust/pytensor-llvm
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
   build:
     name: "build: ${{ matrix.name }}"
@@ -142,14 +142,20 @@ jobs:
           path: .llvm
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
-      # Only on Linux: elsewhere the test binary can't link without libpython
-      # (pyo3's extension-module).
+      # The runtime crate, which has the Rust tests: it needs neither LLVM nor
+      # libpython, so its tests link everywhere (the extension's would need libpython
+      # outside Linux: pyo3's extension-module).
       - name: Rust tests
+        working-directory: rust/pytensor-llvm
+        run: cargo test --release -p pytensor-llvm-runtime
+
+      # Exported packages run on wasm32 with the runtime built without its thread pool.
+      - name: Runtime for wasm32
         if: matrix.name == 'linux-x86_64'
         working-directory: rust/pytensor-llvm
         run: |
-          export LLVM_SYS_231_PREFIX="$GITHUB_WORKSPACE/.llvm"
-          cargo test --release
+          rustup target add wasm32-unknown-unknown
+          cargo build --release -p pytensor-llvm-runtime --target wasm32-unknown-unknown --no-default-features
 
       - name: Build wheel
         working-directory: rust/pytensor-llvm
@@ -229,3 +235,16 @@ jobs:
 
       - name: Run tests
         run: python -m pytest tests/link/llvm -r A --durations=20
+
+      # The disk cache's keys: the suite twice with one cache, generating the modules it
+      # finds there too and failing if their IR differs from the stored one
+      # (`Options.cache_verify`). The second run checks the key of every module the
+      # first stored.
+      - name: Verify the cache keys
+        if: matrix.name == 'linux-x86_64' && matrix.python-version == '3.12'
+        env:
+          PYTENSOR_LLVM_CACHE_DIR: ${{ runner.temp }}/llvm-cache
+          PYTENSOR_LLVM_CACHE_VERIFY: "1"
+        run: |
+          python -m pytest tests/link/llvm -q
+          python -m pytest tests/link/llvm -q

@@ -6,15 +6,17 @@ at row `(i + lookback + t) % len` and writes its output taps the same way. nit-s
 buffers shorter than the trace are rotated (in place) so the last value is at the end,
 while-loops are truncated to the iterations run, and unused rows of regular loops are
 zeroed. nit-sot buffers whose rows have no static shape are allocated by the first
-iteration.
+iteration. Without any iteration their shape is unknown, and the Scan fails.
 
 A state's buffer is the outer buffer itself when the Scan may destroy it (`inplace`,
 not for while-loops); else a new one, into which only the initial rows are copied.
 
 Every iteration runs the inner graph, the loop body (`Codegen.graph_function`). Nodes
 we generate are inlined, the others are calls of their Rust or numba kernels. The body
-is specialized for the layouts of what the loop passes it: rows of the sequences, rows
-of the buffers, and the non-sequences.
+is planned with the Scan's step (`llvm_plan`), for the layouts of what the loop passes
+it: rows of the sequences, rows of the buffers, the untraced states and the
+non-sequences. Planning knows these from the Scan's inputs and the layouts it declares
+for its outputs, which the buffers have.
 
 Each output of the body has an `OutputDestination` that says where it goes: `_StateRow` (a row
 of a state's buffer), `_NitSotRow` (a row of a nit-sot buffer) or `_UntracedState`; a while-loop's
@@ -51,11 +53,14 @@ from pytensor.link.llvm.codegen.interface import (
 from pytensor.link.llvm.codegen.num import cast, constant, load, store
 from pytensor.link.llvm.codegen.types import ir
 from pytensor.link.llvm.layout import Layout
-from pytensor.link.llvm.planning.signature import overwritten_layout
+from pytensor.link.llvm.planning.signature import known_layouts, overwritten_layout
 from pytensor.link.llvm.registry import (
+    NodePlan,
+    llvm_cache_key,
     llvm_emit,
-    llvm_layout,
+    llvm_plan,
     llvm_supports,
+    op_cache_key,
     supported_types,
 )
 from pytensor.link.llvm.types import element_type, is_absent
@@ -69,17 +74,76 @@ if TYPE_CHECKING:
 def register():
     from pytensor.scan.op import Scan
 
-    @llvm_layout.register(Scan)
-    def _(op, node, input_layouts, ctx):
-        # buffers allocated by the loop, C-contiguous (as the Rust kernel's), or the
-        # initial values they can be written into
-        return [
+    @llvm_plan.register(Scan)
+    def _(op, node, input_layouts, ctx) -> NodePlan:
+        """The outputs are buffers allocated by the loop, C-contiguous (as the Rust
+        kernel's), or the initial values they can be written into. The body is planned
+        for the layouts of what the loop passes it:
+
+        * a sequence's row: its layout without the first axis;
+        * a traced state's row: the declared layout of its output, which its buffer
+          has, without the first axis. A buffer that is its initial value may know
+          more (when the declared layout is that of no new memory), which the body
+          isn't specialized for;
+        * an untraced state: the memory allocated for its output;
+        * a non-sequence: its layout."""
+        input_layouts = known_layouts(node, input_layouts)
+        layouts = [
             None
             if is_absent(output.type)
             else overwritten_layout(node, k, input_layouts)
             or Layout.c(output.type.ndim)
             for k, output in enumerate(node.outputs)
         ]
+
+        def row(layout, var):
+            return layout.remove_axis(
+                0, list(var.type.shape), var.type.numpy_dtype.itemsize
+            )
+
+        ins = list(range(len(op.fgraph.inputs)))
+        outer_ins = list(range(len(node.inputs)))
+        outer_outs = list(range(len(node.outputs)))
+        body: list[Layout | None] = [None] * len(ins)
+        for k, j in zip(op.inner_seqs(ins), op.outer_seqs(outer_ins), strict=True):
+            body[k] = row(input_layouts[j], node.inputs[j])
+        state_outs = [
+            *op.outer_mitmot_outs(outer_outs),
+            *op.outer_mitsot_outs(outer_outs),
+            *op.outer_sitsot_outs(outer_outs),
+        ]
+        read_taps = [
+            *op.info.mit_mot_in_slices,
+            *op.info.mit_sot_in_slices,
+            *op.info.sit_sot_in_slices,
+        ]
+        state_reads_at = [
+            *op.inner_mitmot(ins),
+            *op.inner_mitsot(ins),
+            *op.inner_sitsot(ins),
+        ]
+        rows = [
+            row(layouts[j], node.outputs[j])
+            for j, taps in zip(state_outs, read_taps, strict=True)
+            for _ in taps
+        ]
+        for k, layout in zip(state_reads_at, rows, strict=True):
+            body[k] = layout
+        for k, j in zip(
+            op.inner_untraced_sit_sot(ins),
+            op.outer_untraced_sit_sot_outs(outer_outs),
+            strict=True,
+        ):
+            var, layout = node.outputs[j], layouts[j]
+            if layout is not None:
+                shape, itemsize = list(var.type.shape), var.type.numpy_dtype.itemsize
+                body[k] = layout.allocation(shape, itemsize) or layout
+        for k, j in zip(
+            op.inner_non_seqs(ins), op.outer_non_seqs(outer_ins), strict=True
+        ):
+            body[k] = input_layouts[j]
+        planned = ctx.planner.graph(op.fgraph, body)
+        return NodePlan(layouts, [None] * len(node.outputs), {"body": planned})
 
     @llvm_supports.register(Scan)
     def _(op, node) -> bool:
@@ -92,6 +156,10 @@ def register():
             *op.outer_sitsot(inputs),
         ]
         return supported_types(node) and all(var.type.ndim >= 1 for var in with_rows)
+
+    @llvm_cache_key.register(Scan)
+    def _(op, node):
+        return op_cache_key(op, fgraph=op.fgraph, info=op.info)
 
     @llvm_emit.register(Scan)
     def _(op, node, cg, inputs, outputs):
@@ -170,7 +238,6 @@ class _NitSotBuffer:
     stored_rows: ir.Value
     #: None: the rows have no static shape, the first iteration allocates it
     buffer: Array | None
-    row_ndim: int
 
     def row_key(self):
         """The key of its row in the loop's `_RowCounters`."""
@@ -314,7 +381,6 @@ def _allocate_nit_sot_buffers(cg, op, node, inputs, outputs) -> list[_NitSotBuff
             n_rows=n_rows,
             stored_rows=b.smax(n_rows, 1),
             buffer=None,
-            row_ndim=inner.type.ndim,
         )
         if all(s is not None for s in inner.type.shape):
             row_shape = [b.i64(s) for s in inner.type.shape]
@@ -477,11 +543,6 @@ def _rotate_and_trim(cg, out, buffer: Array, trace_len, is_while: bool):
 # ------------------------------------------------------------------ the scan
 
 
-def _row_layout(a: Array) -> Layout:
-    """The layout of one row of `a` (what `a.at(b, i)` has)."""
-    return a.layout.remove_axis(0, a.static_shape(), a.itemsize)
-
-
 def emit_scan(
     op: Scan,
     node: Apply,
@@ -524,19 +585,8 @@ def emit_scan(
     untraced_out_at = op.inner_untraced_sit_sot_outs(outs)
     nit_sot_at = op.inner_nitsot_outs(outs)
 
-    # the body, for the layouts of what the loop passes it
-    body_layouts: list = [None] * len(ins)
-    for k, seq in zip(op.inner_seqs(ins), sequences, strict=True):
-        body_layouts[k] = _row_layout(seq)
-    for k, (s, _) in zip(state_reads_at, state_reads, strict=True):
-        body_layouts[k] = _row_layout(s.buffer)
-    for k, out in zip(untraced_in_at, untraced, strict=True):
-        if out is not None:
-            body_layouts[k] = out.destination.allocated_layout
-    for k, a in zip(op.inner_non_seqs(ins), non_sequences, strict=True):
-        if isinstance(a, Array):
-            body_layouts[k] = a.layout
-    body = cg.graph_function(fgraph, body_layouts, name="body")
+    # the body, as planned for the layouts of what the loop passes it
+    body = cg.graph_function("body")
 
     # whether the body may produce each write tap straight into its row, decided once.
     # If only the run time decides, it writes into `aside` when it may not.
@@ -591,7 +641,7 @@ def emit_scan(
                 cond = Captured(cg, cond_type)
                 results[-1] = cond
 
-            body.emit_call(cg, args, results)
+            body.emit_call(cg, args, results, iteration=i)
 
             if cond_type is not None:
                 value = cond.scalar()
@@ -615,10 +665,13 @@ def emit_scan(
     for nit in nit_sots:
         buffer = nit.buffer
         if buffer is None:
-            # allocated by the first iteration; if none ran: an empty array
-            buffer = nit.output.destination.allocate_once(
-                [nit.n_rows, *(b.i64(0),) * nit.row_ndim]
+            # The first iteration allocated it. If none ran, the row shape is unknown.
+            cg.check(
+                b.ne(steps_run, 0),
+                "Scan: a nit-sot output whose rows have no static shape needs at "
+                "least one step to know its shape",
             )
+            buffer = nit.output.destination.current()
         _rotate_and_trim(cg, nit.output, buffer, steps_run, info.as_while)
         with b.if_(b.eq(nit.n_rows, 0)):
             nit.output.destination.truncate(nit.n_rows)
