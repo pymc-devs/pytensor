@@ -1167,19 +1167,22 @@ def test_non_negative_comparison():
         exp(x) > negative,
         exp(x) <= negative,
     ]
-    result = RewriteTester([x], outputs)
-    expected = [pt.alloc(np.array(value), 3) for value in [True, False] * 3]
-    result.assert_graph(*expected, strict_dtype=True)
-    result.assert_eval(np.array([-1000, 0, 1.0]))
+
+    result = RewriteTester([x], outputs, include="stabilize")
+    expected = [~pt.isnan(x), pt.alloc(np.array(False), 3)]
+    result.assert_graph(*(expected * 3), strict_dtype=True)
+
+    result.assert_eval(np.array([-1000, 0, np.nan]))
 
 
 def test_non_negative_comparison_nan_unsafe_excluded():
-    x = pt.dvector("x", shape=(3,))
-    zero = pt.constant(np.zeros(3, dtype="int8"))
-    out = exp(x) >= zero
-    result = RewriteTester([x], [out], exclude=["nan_unsafe"])
-    result.assert_graph(out)
-    result.assert_eval(np.array([np.nan, -np.inf, 0]))
+    x = pt.dvector("x")
+    out = exp(x) >= 0
+
+    result = RewriteTester([x], [out], include="stabilize", exclude=["nan_unsafe"])
+    result.assert_graph(~pt.isnan(x))
+
+    result.assert_eval(np.array([np.nan, -np.inf, -1000.0, 0, np.inf]))
 
 
 def test_non_negative_comparison_unresolved():

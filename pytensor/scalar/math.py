@@ -1216,6 +1216,7 @@ class Sigmoid(UnaryScalarOp):
 
     monotonic_increasing = True
     non_negative = True
+    preserves_isnan = True
     nfunc_spec = ("scipy.special.expit", 1, 1)
 
     def impl(self, x):
@@ -1282,6 +1283,7 @@ class Softplus(UnaryScalarOp):
 
     monotonic_increasing = True
     non_negative = True
+    preserves_isnan = True
 
     def impl(self, x):
         # Same formula as the compiled backends. Cast integers first: numpy would compute
