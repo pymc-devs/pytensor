@@ -119,6 +119,31 @@ def test_carry_gradient(mode, steps):
     )
 
 
+def test_unchanged_carry():
+    weight = pt.scalar("weight")
+    xs = pt.vector("xs")
+
+    def step(carry, x):
+        w, total = carry
+        return (w, total + w * x), w * x
+
+    (final_weight, total), ys = loop(step, (weight, pt.zeros(())), xs)
+    assert final_weight is weight
+    info = ys.owner_op.info
+    assert (info.n_sit_sot, info.n_non_seqs) == (1, 1)
+
+    fn = pytensor.function([weight, xs], [final_weight, total, pt.grad(total, weight)])
+    np.testing.assert_allclose(fn(2.0, [1, 2, 3]), [2, 12, 6])
+
+
+def test_unchanged_carry_only():
+    weight = pt.scalar("weight")
+    length = pt.iscalar("length")
+    final, _ = loop(lambda w, _: (w, None), weight, length=length)
+    fn = pytensor.function([weight, length], final)
+    assert fn(2.0, 0) == 2.0
+
+
 def test_loop_gradients_match_scan():
     initial = pt.scalar("initial")
     xs = pt.vector("xs")
