@@ -22,6 +22,7 @@ Modules
    graph/index
    gradient
    link/index
+   looping
    printing
    scan
    sparse/index
@@ -49,6 +50,8 @@ Graph
 
 Control flow
 ============
+
+.. autofunction:: pytensor.looping.loop
 
 .. autofunction:: pytensor.scan(...)
 
