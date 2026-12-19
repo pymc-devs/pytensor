@@ -282,7 +282,7 @@ def loop(
     # Convert to inner inputs, (also learn about how they map to Scan outputs_info semantics)
     mit_sot_idxs = []
     sit_sot_idxs = []
-    implicit_sit_sot_idxs = []
+    tensor_carry_idxs = []
     untraced_sit_sot_idxs = []
     init_flat_inner_with_shifts: list[Variable | InnerShiftedArg] = []
     for i, init_i in enumerate(init_flat):
@@ -299,7 +299,7 @@ def loop(
                 sit_sot_idxs.append(i)
             init_flat_inner_with_shifts.append(init_inner)
         elif isinstance(init_i, TensorVariable):
-            implicit_sit_sot_idxs.append(i)
+            tensor_carry_idxs.append(i)
             init_flat_inner_with_shifts.append(init_i.type())
         else:
             untraced_sit_sot_idxs.append(i)
@@ -380,6 +380,23 @@ def loop(
         if break_cond_inner.ndim != 0 or break_cond_inner.dtype != "bool":
             raise TypeError("The stop condition must be a scalar boolean tensor")
 
+    # Truncated BPTT can cut the path to the initial carry even when its
+    # update is the identity. A non-sequence would still receive gradients.
+    implicit_sit_sot_idxs = []
+    invariant_idxs = []
+    for i in tensor_carry_idxs:
+        if (
+            truncate_gradient == -1
+            and update_flat_inner[i] is init_flat_inner_with_shifts[i]
+        ):
+            invariant_idxs.append(i)
+        else:
+            implicit_sit_sot_idxs.append(i)
+
+    # Keep the loop's input dependencies if it would otherwise have no outputs.
+    if not ys_flat_inner and len(invariant_idxs) == len(init_flat):
+        implicit_sit_sot_idxs, invariant_idxs = invariant_idxs, []
+
     # Get inputs aligned for Scan and unpack ShiftedArgs
     scan_inner_inputs, _ = flatten_tree(
         (
@@ -397,6 +414,7 @@ def loop(
             ],
             [init_flat_inner_with_shifts[idx] for idx in implicit_sit_sot_idxs],
             [init_flat_inner_with_shifts[idx] for idx in untraced_sit_sot_idxs],
+            [init_flat_inner_with_shifts[idx] for idx in invariant_idxs],
         )
     )
     # Get outputs aligned for Scan and unpack ShiftedArgs.update
@@ -441,7 +459,7 @@ def loop(
         sit_sot_in_slices=((-1,),) * (len(sit_sot_idxs) + len(implicit_sit_sot_idxs)),
         n_untraced_sit_sot=len(untraced_sit_sot_idxs),
         n_nit_sot=len(ys_flat_inner),
-        n_non_seqs=len(inner_constants),
+        n_non_seqs=len(invariant_idxs) + len(inner_constants),
         as_while=break_cond_inner is not None,
     )
 
@@ -507,6 +525,7 @@ def loop(
             implicit_sit_sot_outer_inputs,
             untraced_sit_sot_outer_inputs,
             ((n_steps,) * info.n_nit_sot),
+            [init_flat[idx] for idx in invariant_idxs],
             constants,
         )
     )

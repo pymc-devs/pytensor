@@ -123,6 +123,40 @@ def test_carry_gradient(mode, steps, explicit_full_gradient):
     )
 
 
+@pytest.mark.parametrize("truncate", [False, True])
+def test_unchanged_carry(truncate):
+    weight = pt.scalar("weight")
+    xs = pt.vector("xs")
+
+    def step(carry, x):
+        w, total = carry
+        return (w, total + w * x), w * x
+
+    (final_weight, total), ys = loop(
+        step, (weight, pt.zeros(())), xs, truncate_gradient=2 if truncate else -1
+    )
+    values = [1, 2, 3]
+    info = ys.owner_op.info
+    if truncate:
+        assert (info.n_sit_sot, info.n_non_seqs) == (2, 0)
+        expected_grad = 0
+    else:
+        assert final_weight is weight
+        assert (info.n_sit_sot, info.n_non_seqs) == (1, 1)
+        expected_grad = sum(values)
+
+    fn = pytensor.function([weight, xs], [final_weight, total, pt.grad(total, weight)])
+    np.testing.assert_allclose(fn(2.0, values), [2, 2 * sum(values), expected_grad])
+
+
+def test_unchanged_carry_only():
+    weight = pt.scalar("weight")
+    length = pt.iscalar("length")
+    final, _ = loop(lambda w, _: (w, None), weight, length=length)
+    fn = pytensor.function([weight, length], final)
+    assert fn(2.0, 0) == 2.0
+
+
 @pytest.mark.parametrize("truncate_gradient", [-1, 2])
 def test_loop_gradients_match_scan(truncate_gradient):
     initial = pt.scalar("initial")
