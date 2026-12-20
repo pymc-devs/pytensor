@@ -1137,10 +1137,11 @@ class TestJacobian:
         np.testing.assert_allclose(func_v(val, val), np.zeros((3, 2, 4, 4)))
 
 
-def test_hessian():
+@pytest.mark.parametrize("vectorize", [False, True], ids=lambda x: f"vectorize={x}")
+def test_hessian(vectorize):
     x = vector()
     y = pt_sum(x**2)
-    Hx = hessian(y, x)
+    Hx = hessian(y, x, vectorize=vectorize)
     f = pytensor.function([x], Hx)
     vx = np.arange(10).astype(pytensor.config.floatX)
     assert np.allclose(f(vx), np.eye(10) * 2)

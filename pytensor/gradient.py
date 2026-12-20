@@ -2015,7 +2015,7 @@ def jacobian(
     vectorize=False,
 ):
     """
-    Compute the full Jacobian, row by row.
+    Compute the full Jacobian.
 
     Parameters
     ----------
@@ -2034,6 +2034,12 @@ def jacobian(
         - 'ignore': considers that the gradient on these parameters is zero.
         - 'warn': consider the gradient zero, and print a warning.
         - 'raise': raise an exception.
+    vectorize : bool, default False
+        By default, compute one Jacobian row at a time. If True, compute
+        all rows together. This often reduces runtime at the cost of higher
+        peak memory use because intermediate results for multiple rows
+        are held in memory at once. Some graphs cannot be vectorized,
+        for example when intermediate arrays have different shapes across rows.
 
     Returns
     -------
@@ -2112,8 +2118,11 @@ def jacobian(
     return as_list_or_tuple(using_list, using_tuple, jacobian_matrices)
 
 
-def hessian(cost, wrt, consider_constant=None, disconnected_inputs="raise"):
-    """
+def hessian(
+    cost, wrt, consider_constant=None, disconnected_inputs="raise", vectorize=False
+):
+    """Compute the Hessian of ``cost`` separately for each input in ``wrt``.
+
     Parameters
     ----------
     cost: Scalar (0-dimensional) variable.
@@ -2129,6 +2138,13 @@ def hessian(cost, wrt, consider_constant=None, disconnected_inputs="raise"):
         - 'ignore': considers that the gradient on these parameters is zero.
         - 'warn': consider the gradient zero, and print a warning.
         - 'raise': raise an exception.
+    vectorize : bool, default False
+        By default, compute one row of each Hessian at a time. If True,
+        compute all rows of each Hessian together. This often reduces
+        runtime at the cost of higher peak memory use because intermediate
+        results for multiple rows are held in memory at once. Some graphs
+        cannot be vectorized, for example when intermediate arrays have
+        different shapes across rows.
 
     Returns
     -------
@@ -2174,16 +2190,12 @@ def hessian(cost, wrt, consider_constant=None, disconnected_inputs="raise"):
         # It is possible that the inputs are disconnected from expr,
         # even if they are connected to cost.
         # This should not be an error.
-        hess = pytensor.scan(
-            lambda i, y, x: grad(
-                y[i],
-                x,
-                consider_constant=consider_constant,
-                disconnected_inputs="ignore",
-            ),
-            sequences=pytensor.tensor.arange(expr.shape[0]),
-            non_sequences=[expr, input],
-            return_updates=False,
+        hess = jacobian(
+            expr,
+            input,
+            consider_constant=consider_constant,
+            disconnected_inputs="ignore",
+            vectorize=vectorize,
         )
         hessians.append(hess)
     return as_list_or_tuple(using_list, using_tuple, hessians)
