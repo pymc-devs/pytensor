@@ -11,6 +11,7 @@ from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.destroyhandler import inplace_candidates
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import (
+    MergeFeature,
     copy_stack_trace,
     dfs_rewriter,
     in2out,
@@ -19,6 +20,7 @@ from pytensor.graph.rewriting.basic import (
 from pytensor.raise_op import Assert
 from pytensor.scalar import Add, ScalarConstant, ScalarMinimum, Sub
 from pytensor.scalar import constant as scalar_constant
+from pytensor.scalar import int64 as scalar_int64
 from pytensor.tensor.basic import (
     Alloc,
     ARange,
@@ -1716,14 +1718,14 @@ def local_convert_negative_indices(fgraph, node):
         if val >= 0:
             continue
 
-        new_val = val + dim_length
+        new_val = int(val) + dim_length
         if new_val < 0:
             # This is an invalid index, keep original to not confuse the user
             return None
 
         if new_idxs is None:
             new_idxs = list(idxs)
-        new_idxs[i] = new_val
+        new_idxs[i] = MergeFeature.get_scalar_constant(fgraph, scalar_int64, new_val)
 
     if new_idxs is None:
         # No negative indices to convert

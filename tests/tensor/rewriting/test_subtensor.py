@@ -12,11 +12,17 @@ from pytensor.compile.ops import DeepCopyOp
 from pytensor.configdefaults import config
 from pytensor.graph import FunctionGraph, rewrite_graph, vectorize_graph
 from pytensor.graph.basic import Constant, Variable, equal_computations
-from pytensor.graph.rewriting.basic import check_stack_trace, in2out, out2in
+from pytensor.graph.rewriting.basic import (
+    MergeFeature,
+    check_stack_trace,
+    in2out,
+    out2in,
+)
 from pytensor.tensor.basic import Alloc, ExtractDiag, _convert_to_int8
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.math import Dot, dot, exp, sqr
+from pytensor.tensor.rewriting.basic import topo_constant_folding
 from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
 from pytensor.tensor.rewriting.subtensor import (
     _index_provably_unique,
@@ -25,6 +31,7 @@ from pytensor.tensor.rewriting.subtensor import (
     local_adv_idx_to_slice,
     local_advanced_read_of_write_constant_indices,
     local_blockwise_inc_subtensor,
+    local_convert_negative_indices,
     local_inc_subtensor_remove_broadcastable_index,
     local_join_subtensors,
     local_read_of_write_same_indices,
@@ -3592,6 +3599,18 @@ def test_cholesky_unconstrain_grad(exp_before_materialize):
     loss_out, grad_out = f(x)
     np.testing.assert_allclose(loss_out, expected_loss)
     np.testing.assert_allclose(grad_out, expected_grad)
+
+
+def test_reuse_scalar_index():
+    x = pt.vector("x", shape=(6,))
+    idx = ps.constant(4, dtype="int64") + ps.constant(1, dtype="int64")
+    fg = FunctionGraph([x], [x[5], x[-1], x[idx]], features=[MergeFeature()])
+
+    topo_constant_folding.rewrite(fg)
+    in2out(local_convert_negative_indices).rewrite(fg)
+
+    original, normalized, folded = (out.owner.inputs[1] for out in fg.outputs)
+    assert original is normalized is folded
 
 
 def test_local_convert_negative_indices():

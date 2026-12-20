@@ -532,6 +532,25 @@ class MergeFeature(Feature):
 
     """
 
+    @staticmethod
+    def get_scalar_constant(fgraph, scalar_type, data):
+        """Reuse a scalar already in the graph, even before the next merge pass.
+
+        Rewrites can also run without MergeFeature. In that case, or on a
+        miss, create the constant and let the graph register it on import.
+        """
+        from pytensor.scalar.basic import ScalarConstantSignature
+
+        if (feature := getattr(fgraph, "merge_feature", None)) is not None:
+            signature = ScalarConstantSignature((scalar_type, data))
+            existing = feature.atomic_sig_inv.get(signature, None)
+            if existing is not None:
+                return existing
+        # A shared scalar should not retain the trace of its first caller.
+        constant = scalar_type.make_constant(data)
+        constant.tag.trace = []
+        return constant
+
     def on_attach(self, fgraph):
         if hasattr(fgraph, "merge_feature"):
             raise AlreadyThere()

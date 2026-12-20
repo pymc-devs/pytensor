@@ -34,6 +34,7 @@ from pytensor.graph import FunctionGraph, Op
 from pytensor.graph.basic import Apply, Constant
 from pytensor.graph.fg import Output
 from pytensor.graph.rewriting.basic import (
+    MergeFeature,
     NodeProcessingGraphRewriter,
     NodeRewriter,
     Rewriter,
@@ -57,6 +58,7 @@ from pytensor.scalar import (
     Cast,
     Identity,
     Mul,
+    ScalarType,
     Second,
     Switch,
 )
@@ -1265,6 +1267,9 @@ def unconditional_constant_folding(fgraph, node):
                 shape=data.shape,
                 name=output.type.name,
             )
+        elif isinstance(output.type, ScalarType):
+            rval.append(MergeFeature.get_scalar_constant(fgraph, output.type, data))
+            continue
         else:
             output_type = output.type
 
