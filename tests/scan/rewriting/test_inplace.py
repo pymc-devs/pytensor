@@ -54,12 +54,14 @@ class TestScanInplaceOptimizer:
 
         _ = ScanInplaceOptimizer().apply(fgraph)
 
-        # The graphs shouldn't change; only the `Op.destroy_map`s
-        assert equal_computations([scan_out], fgraph.outputs)
-
-        fgraph_op = fgraph.outputs[0].owner.inputs[0].owner.op
-        assert fgraph_op.destroy_map == {0: [1]}
-        assert not scan_out.owner.inputs[0].owner.op.destroy_map
+        # The step graph stays the same, but the inplace Scan is a distinct Op.
+        original = scan_out.owner.inputs[0].owner
+        inplace = fgraph.outputs[0].owner.inputs[0].owner
+        assert equal_computations(original.inputs, inplace.inputs)
+        assert original.op.fgraph == inplace.op.fgraph
+        assert original.op != inplace.op
+        assert not original.op.destroy_map
+        assert inplace.op.destroy_map == {0: [1]}
 
     @utt.assertFailure_fast
     def test_simple_rnn(self):

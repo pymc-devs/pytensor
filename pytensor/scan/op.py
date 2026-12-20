@@ -1440,7 +1440,11 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         if self.allow_gc != other.allow_gc:
             return False
 
-        return self.fgraph == other.fgraph
+        return (
+            self.destroy_map == other.destroy_map
+            and self.view_map == other.view_map
+            and self.fgraph == other.fgraph
+        )
 
     def __str__(self):
         inplace = "none"
@@ -1466,6 +1470,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
                 self.truncate_gradient,
                 self.name,
                 self.allow_gc,
+                self.hashable_alias_maps(),
             )
         )
 

@@ -680,9 +680,13 @@ class TestOpFromGraph(unittest_tools.InferShapeTester):
         op_inline = OpFromGraph([x, y], [e], inline=True)
         assert op1 != op_inline
 
-        # destroy_map participates in equality
+        # Buffer aliasing is part of the Op's identity.
         op_destroy = OpFromGraph([x, y], [e], destroy_map={0: (0,)})
+        op_view = OpFromGraph([x, y], [e], view_map={0: (0,)})
         assert op1 != op_destroy
+        assert op1 != op_view
+        assert op_destroy != op_view
+        assert len({hash(op1), hash(op_destroy), hash(op_view)}) == 3
 
         # Multi-output OFGs are also hashed and compared based on their inner graph structure
         op_multi1 = OpFromGraph([x, y], [x + y, x * y])

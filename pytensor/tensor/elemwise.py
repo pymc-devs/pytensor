@@ -458,6 +458,8 @@ class Elemwise(OpenMPOp):
             and type(self.scalar_op) is type(other.scalar_op)
             and self.scalar_op == other.scalar_op
             and self.inplace_pattern == other.inplace_pattern
+            and self.destroy_map == other.destroy_map
+            and self.view_map == other.view_map
         )
 
     def __getstate__(self):

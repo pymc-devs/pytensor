@@ -519,7 +519,9 @@ class OpFromGraph(HasInnerFunction, Op):
         )
 
     def __hash__(self):
-        return hash((type(self), self.fgraph, self.is_inline))
+        return hash(
+            (type(self), self.fgraph, self.is_inline, self.hashable_alias_maps())
+        )
 
     def __str__(self):
         name = self.__class__.__name__ if self.name is None else self.name
@@ -955,8 +957,7 @@ class SymbolicOp(OpFromGraph):
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         if "__props__" in cls.__dict__:
-            # MetaType installs props-only __hash__ and __eq__ which ignores the inner graph
-            # override with fgraph-aware version
+            # The default __props__ equality and hash ignore the inner graph.
             cls.__hash__ = OpFromGraph.__hash__
             cls.__eq__ = OpFromGraph.__eq__
 

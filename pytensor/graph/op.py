@@ -14,6 +14,7 @@ from pytensor.graph.basic import Apply, Variable
 from pytensor.graph.traversal import io_toposort
 from pytensor.graph.utils import (
     MetaObject,
+    MetaType,
     add_tag_trace,
 )
 
@@ -49,7 +50,30 @@ def is_thunk_type(thunk: ThunkCallableType) -> ThunkType:
     return res
 
 
-class Op(MetaObject):
+class MetaOp(MetaType):
+    """Include input aliasing in the default equality and hash for Ops with ``__props__``."""
+
+    def __new__(cls, name, bases, dct):
+        if dct.get("__props__") is not None:
+
+            def __hash__(self):
+                return hash((type(self), self._props(), self.hashable_alias_maps()))
+
+            def __eq__(self, other):
+                return self is other or (
+                    type(self) is type(other)
+                    and self._props() == other._props()
+                    and self.destroy_map == other.destroy_map
+                    and self.view_map == other.view_map
+                )
+
+            dct.setdefault("__hash__", __hash__)
+            dct.setdefault("__eq__", __eq__)
+
+        return super().__new__(cls, name, bases, dct)
+
+
+class Op(MetaObject, metaclass=MetaOp):
     """A class that models and constructs operations in a graph.
 
     A `Op` instance has several responsibilities:
@@ -119,6 +143,15 @@ class Op(MetaObject):
     This information is needed when rebuilding a graph with new inputs,
     as nodes with these Ops must be rebuilt even if the input types haven't changed.
     """
+
+    def hashable_alias_maps(self):
+        """Hash output-to-input mappings independently of dict insertion order."""
+        if not self.destroy_map and not self.view_map:
+            return ()
+        return (
+            frozenset((out, tuple(ins)) for out, ins in self.destroy_map.items()),
+            frozenset((out, tuple(ins)) for out, ins in self.view_map.items()),
+        )
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)

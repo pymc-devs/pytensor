@@ -12,6 +12,7 @@ Questions and notes about scan that should be answered :
 import os
 import pickle
 import shutil
+from copy import copy
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -811,6 +812,22 @@ class TestScan:
         scan2 = scan(lambda _x: _x + 1, y, return_updates=False)
         assert scan1.owner.op == scan2.owner.op
         assert hash(scan1.owner.op) == hash(scan2.owner.op)
+
+    @pytest.mark.parametrize("attr", ["destroy_map", "view_map"])
+    def test_frozen_scan_alias_maps(self, attr):
+        x = vector()
+        out = scan(lambda v: v + 1, x, return_updates=False)
+        op = out.owner.op
+        other = copy(op)
+        setattr(other, attr, {0: [1]})
+
+        assert op != other
+        assert hash(op) != hash(other)
+
+        inputs = [i.type() for i in out.owner.inputs]
+        original = FunctionGraph(inputs, [op(*inputs)]).freeze()
+        changed = FunctionGraph(inputs, [other(*inputs)]).freeze()
+        assert original != changed
 
     def test_hash_equality_after_inner_optimization(self):
         """Regression test for #1601: the frozen inner graph keeps a `Scan` `Op`'s

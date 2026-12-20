@@ -74,18 +74,6 @@ class IfElse(_NoPythonOp):
         self.n_outs = n_outs
         self.name = name
 
-    def __eq__(self, other):
-        if type(self) is not type(other):
-            return False
-        if self.as_view != other.as_view:
-            return False
-        if self.n_outs != other.n_outs:
-            return False
-        return True
-
-    def __hash__(self):
-        return hash((type(self), self.as_view, self.n_outs))
-
     def __str__(self):
         args = []
         if self.name is not None:

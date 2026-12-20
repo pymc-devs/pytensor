@@ -79,18 +79,9 @@ def rewrite_inner_graph(fgraph, match, rewrite):
     for node in fgraph.apply_nodes:
         if (meta := unwrap(node)) is not None:
             inner_op, inner_node, _ = meta
-            # Ops sharing a frozen inner graph but with different destroy/view maps
-            # bake differently (the maps decide which taps may be destroyed and which
-            # boundary deepcopies are needed), so they must group separately.
-            # The node input types are not redundant with the op's hash/eq either:
-            # they can be more specific than the op's nominal types (e.g. static
-            # shapes), and per-node contracts like Scan's destroyability depend on them.
-            key = (
-                inner_op,
-                tuple(i.type for i in inner_node.inputs),
-                tuple((o, tuple(v)) for o, v in sorted(inner_op.destroy_map.items())),
-                tuple((o, tuple(v)) for o, v in sorted(inner_op.view_map.items())),
-            )
+            # Core input types can be more specific than the Op's nominal types,
+            # e.g. a static buffer length can change which Scan taps are destroyable.
+            key = (inner_op, tuple(i.type for i in inner_node.inputs))
             groups[key].append(node)
             node_meta[node] = meta
     if not groups:
