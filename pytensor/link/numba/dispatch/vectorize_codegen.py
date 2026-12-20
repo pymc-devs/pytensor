@@ -392,7 +392,7 @@ def make_outputs(
         ]
         shape = batch_shape + core_shape
         if i in scalar_outputs:
-            # The epilogue reads this one-cell array before returning a scalar,
+            # The epilogue reads this size-one array before returning a scalar,
             # so its data never escapes. NULL meminfo needs no NRT allocation.
             ll_dtype = ctx.get_data_type(dtype)
             data = cgutils.alloca_once(builder, ll_dtype)
@@ -435,7 +435,10 @@ def make_outputs(
 
 
 class _OutputSlice:
-    """Emit stores for one output of the vectorized loop.
+    """Provide an array view for the current iteration.
+
+    Handle ordinary outputs, indexed writes, and reductions that
+    ``_ScalarReduction`` and ``_PartialReduction`` cannot handle directly.
 
     ``__init__`` selects this iteration's output cell or core slice. ``write``
     emits ``out[...] = value`` or an in-place accumulation after the core call.
@@ -540,14 +543,16 @@ class _OutputSlice:
             store.set_metadata("noalias", self.noalias)
 
 
-class _ScalarReductionAccumulator:
-    """Emit a one-cell reduction into the vectorized loop.
+class _ScalarReduction:
+    """Accumulate a single result across iterations and store it after the loop.
 
-    This is a Python helper used while Numba compiles the intrinsic, not an
-    object created for each element at runtime. One accumulator is made per
-    eligible output. ``__init__`` emits the identity initialization before the loop,
-    ``write`` emits the loop-body update, and ``finish`` emits the final
-    output store after the loop. Conceptually, the generated code is::
+    The result can be a scalar or a size-one tensor. For reductions that
+    update different output elements during the loop, see ``_PartialReduction``.
+
+    Numba creates one helper per eligible output at compile time.
+    ``__init__`` emits the identity initialization before the loop, ``write``
+    emits the loop-body update, and ``finish`` emits the final store after
+    the loop. The generated code is equivalent to::
 
         acc = identity
         for index in fused_iteration:
@@ -578,10 +583,6 @@ class _ScalarReductionAccumulator:
         self.op_name = op_name
         self.alias_scope = alias_scope
         self.noalias = noalias
-        if not _supports_scalar_reduction(op_name, self.dtype):
-            raise NotImplementedError(
-                f"Scalar reduction codegen does not support {op_name} for {self.dtype}"
-            )
         self.accumulator = cgutils.alloca_once(
             builder, context.get_value_type(self.dtype)
         )
@@ -603,6 +604,51 @@ class _ScalarReductionAccumulator:
             self.builder, value
         )
         store = self.builder.store(data_value, self.output.data)
+        store.set_metadata("alias.scope", self.alias_scope)
+        store.set_metadata("noalias", self.noalias)
+
+
+class _PartialReduction:
+    """Load, update, and store one output element per iteration.
+
+    This shares scalar arithmetic with ``_ScalarReduction``. The output buffer
+    holds the running totals and is prefilled with the identity. Indexed
+    increments go through ``_OutputSlice``.
+
+    Both methods emit code inside the loop::
+
+        for index in fused_iteration:
+            cell = output_index(index)
+            acc = output[cell]
+            value = core_scalar(inputs_at(index))
+            output[cell] = reduce(acc, cast(value, accumulator_dtype))
+    """
+
+    def __init__(
+        self, context, builder, output_ptr, dtype, op_name, alias_scope, noalias
+    ):
+        self.context = context
+        self.builder = builder
+        self.output_ptr = output_ptr
+        self.dtype = dtype
+        self.op_name = op_name
+        self.alias_scope = alias_scope
+        self.noalias = noalias
+        self.model = context.data_model_manager[dtype]
+
+        data = builder.load(output_ptr)
+        data.set_metadata("alias.scope", alias_scope)
+        data.set_metadata("noalias", noalias)
+        self.current = self.model.from_data(builder, data)
+
+    def write(self, value, value_type):
+        """Combine the scalar core result with the loaded value and store it."""
+        value = self.context.cast(self.builder, value, value_type, self.dtype)
+        updated = _combine_scalar_reduction(
+            self.builder, self.op_name, self.dtype, self.current, value
+        )
+        data = self.model.as_data(self.builder, updated)
+        store = self.builder.store(data, self.output_ptr)
         store.set_metadata("alias.scope", self.alias_scope)
         store.set_metadata("noalias", self.noalias)
 
@@ -634,9 +680,7 @@ class _CoreCall:
         self.codegen = context.get_function(core_func, core_signature)
         self.output_handlers = output_handlers
         if handles_out:
-            if any(
-                isinstance(out, _ScalarReductionAccumulator) for out in output_handlers
-            ):
+            if any(isinstance(out, _ScalarReduction) for out in output_handlers):
                 raise TypingError("An output-handling core cannot return scalars")
         else:
             return_type = core_signature.return_type
@@ -705,8 +749,10 @@ def make_loop_call(
     idx_bc: tuple[tuple[bool, ...], ...] | None = None,
     output_write_spec: tuple[tuple[tuple[int, int], ...] | None, ...] | None = None,
     inplace: tuple[tuple[int, int], ...] = (),
-    scalar_reductions: dict[int, tuple[str, Any]] | None = None,
-    output_updates: dict[int, str] | None = None,
+    *,
+    scalar_reductions: dict[int, tuple[str, Any]],
+    partial_reductions: dict[int, str],
+    output_updates: dict[int, str],
 ):
     safe = (False, False)
 
@@ -754,7 +800,7 @@ def make_loop_call(
     # These accumulators carry reduced values in scalar slots while the common
     # loop below still handles input indexing and alias metadata.
     scalar_accumulators = {
-        i: _ScalarReductionAccumulator(
+        i: _ScalarReduction(
             context,
             builder,
             outputs[i],
@@ -764,7 +810,7 @@ def make_loop_call(
             out_alias_sets[i],
             out_noalias_sets[i],
         )
-        for i, (op_name, identity) in (scalar_reductions or {}).items()
+        for i, (op_name, identity) in scalar_reductions.items()
     }
 
     def _wrap_negative_index(idx_val, dim_size, signed):
@@ -955,12 +1001,14 @@ def make_loop_call(
 
         input_vals.append(read_val)
 
-    # Create output slices to pass to inner func
-    output_slices = {}
+    # Only the remaining handlers need an output address for this iteration.
+    output_handlers: list[
+        _ScalarReduction | _PartialReduction | _OutputSlice | None
+    ] = [scalar_accumulators.get(i) for i in range(n_outputs)]
     for output_i, (out, out_type, out_bc) in enumerate(
         zip(outputs, output_types, output_bc, strict=True)
     ):
-        if output_i in scalar_accumulators:
+        if output_handlers[output_i] is not None:
             continue
         core_ndim = out_type.ndim - len(out_bc)
         size_type = out.shape.type.element  # pyright: ignore[reportAttributeAccessIssue]
@@ -1014,13 +1062,26 @@ def make_loop_call(
             write_idx,
             *safe,
         )
+        if output_i in partial_reductions:
+            output_handlers[output_i] = _PartialReduction(
+                context,
+                builder,
+                write_ptr,
+                out_type.dtype,
+                partial_reductions[output_i],
+                out_alias_sets[output_i],
+                out_noalias_sets[output_i],
+            )
+            continue
+
+        # Fall back to an array view for this output.
         core_shape = (
             output_shape[-effective_core_ndim:] if effective_core_ndim > 0 else []
         )
         core_strides = (
             output_strides[-effective_core_ndim:] if effective_core_ndim > 0 else []
         )
-        output_slices[output_i] = _OutputSlice(
+        output_handlers[output_i] = _OutputSlice(
             typingctx,
             context,
             builder,
@@ -1031,13 +1092,9 @@ def make_loop_call(
             size_type,
             out_alias_sets[output_i],
             out_noalias_sets[output_i],
-            output_updates.get(output_i) if output_updates else None,
+            output_updates.get(output_i),
         )
 
-    output_handlers = [
-        scalar_accumulators[i] if i in scalar_accumulators else output_slices[i]
-        for i in range(n_outputs)
-    ]
     _CoreCall(
         context,
         builder,
@@ -1131,11 +1188,9 @@ def _vectorized(
     ``((out_0, out_1), source_axis, (mode_0, mode_1))`` means that index updates
     each output with its corresponding mode, ``"set"`` or ``"inc"``.
 
-    ``reduce_outputs`` lists ``(output_idx, identity, reducer,
-    use_scalar_accumulator, scalar_output)`` entries. Reduction outputs carry ``bc=True`` on
-    reduced axes. Eligible one-cell reductions use a loop-carried scalar
-    accumulator; the others initialize an output buffer and update one cell
-    per iteration.
+    ``reduce_outputs`` lists ``(output_idx, identity, reducer, scalar_output)``
+    entries. Reduced axes have ``bc=True``. The scalar_output flag tells the
+    epilogue to return a native scalar.
 
     For non-indexed/non-reducing calls, these are ``()``.
 
@@ -1164,16 +1219,6 @@ def _vectorized(
     output_dtypes = _decode_literal(output_dtypes, "output_dtypes")
     inplace_pattern = _decode_literal(inplace_pattern, "inplace_pattern")
     reduce_entries = _decode_literal(reduce_outputs, "reduce_outputs")
-    reduce_identities = {entry[0]: entry[1] for entry in reduce_entries}
-    scalar_reductions = {
-        entry[0]: (entry[2], entry[1])
-        for entry in reduce_entries
-        if len(entry) > 3 and entry[3]
-    }
-    output_updates = {entry[0]: entry[2] for entry in reduce_entries if len(entry) > 2}
-    scalar_outputs = frozenset(
-        entry[0] for entry in reduce_entries if len(entry) > 4 and entry[4]
-    )
     indexed_inputs, idx_broadcastable = _decode_literal(
         indexed_inputs, "indexed_inputs"
     )
@@ -1182,6 +1227,7 @@ def _vectorized(
     if not isinstance(core_handles_out, types.Literal):
         raise TypingError("core_handles_out must be literal")
     core_handles_out = core_handles_out.literal_value
+    output_updates = {}
     for entry in indexed_outputs:
         if entry is None:
             continue
@@ -1311,19 +1357,31 @@ def _vectorized(
         else:
             ret_type = types.Tuple(out_types)
 
-    if any(
-        not all(output_bc_patterns[i])
-        or i in write_out_idxs
-        or any(out_idx == i for out_idx, _ in inplace_pattern)
-        for i in scalar_reductions
-    ):
-        raise TypingError("Invalid scalar reduction output")
+    # Choose the handler and where to put the identity for each reduction.
+    scalar_outputs = frozenset(i for i, _, _, scalar in reduce_entries if scalar)
+    scalar_reductions = {}
+    partial_reductions = {}
+    reduce_identities = {}
+    inplace_outputs = {i for i, _ in inplace_pattern}
+    for i, identity, reducer, _ in reduce_entries:
+        can_use_scalar_arithmetic = (
+            not core_handles_out
+            and core_out_types[i].ndim == 0
+            and i not in write_out_idxs
+            and i not in inplace_outputs
+            and _supports_scalar_reduction(reducer, out_types[i].dtype)
+        )
+        if can_use_scalar_arithmetic and all(output_bc_patterns[i]):
+            # Only the accumulator needs initialization. It writes the output once.
+            scalar_reductions[i] = (reducer, identity)
+            continue
 
-    remaining_reduce_identities = {
-        i: identity
-        for i, identity in reduce_identities.items()
-        if i not in scalar_reductions
-    }
+        # Both remaining handlers read the output on the first update.
+        reduce_identities[i] = identity
+        if can_use_scalar_arithmetic:
+            partial_reductions[i] = reducer
+        else:
+            output_updates[i] = reducer
 
     sig = ret_type(*arg_types)
 
@@ -1482,7 +1540,7 @@ def _vectorized(
             source_input_types,
             output_core_shapes,
             update_outputs=update_outputs_dict,
-            reduce_identities=remaining_reduce_identities or None,
+            reduce_identities=reduce_identities or None,
             scalar_outputs=scalar_outputs,
         )
 
@@ -1514,8 +1572,9 @@ def _vectorized(
             idx_bc=idx_broadcastable,
             output_write_spec=output_write_spec,
             inplace=inplace_pattern,
-            scalar_reductions=scalar_reductions or None,
-            output_updates=output_updates or None,
+            scalar_reductions=scalar_reductions,
+            partial_reductions=partial_reductions,
+            output_updates=output_updates,
         )
 
         return _codegen_return_outputs(

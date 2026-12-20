@@ -1003,33 +1003,6 @@ def _build_reduce_impl_src(nout, post_specs, scalar_positions, n_outer):
     return build_source_code(code)
 
 
-def _single_cell_reduction_outputs(
-    node, elemwise_node, reduced_outputs, indexed_outputs
-):
-    """Find reductions whose output has one statically known accumulator cell."""
-    if len(reduced_outputs) != len(elemwise_node.outputs):
-        return ()
-
-    supported_reducers = (Add, Mul, AND, OR, XOR, Maximum, Minimum)
-    write_outputs = {
-        output_i
-        for entry in indexed_outputs
-        if entry is not None
-        for output_i in entry[0]
-    }
-    return tuple(
-        i
-        for i, (spec, out) in enumerate(zip(reduced_outputs, node.outputs, strict=True))
-        if spec is not None
-        and i not in write_outputs
-        and i not in elemwise_node.op.inplace_pattern
-        and (isinstance(out.type, ScalarType) or all(out.type.broadcastable))
-        and type(spec[0]) in supported_reducers
-        and np.dtype(spec[3]).kind
-        in ("iuf" if type(spec[0]) in (Add, Mul, Maximum, Minimum) else "iub")
-    )
-
-
 @register_funcify_and_cache_key(FusedElemwise)
 @register_funcify_and_cache_key(ScalarizedElemwise)
 def numba_funcify_FusedElemwise(op, node, **kwargs):
@@ -1062,14 +1035,6 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
     nin_elemwise = len(elemwise_node.inputs)
     nout = len(elemwise_node.outputs)
     reduced_outputs = reduced_outputs or ((None,) * nout)
-
-    scalar_reduction_outputs = (
-        ()
-        if getattr(scalar_op_fn, "handles_out", False)
-        else _single_cell_reduction_outputs(
-            node, elemwise_node, reduced_outputs, indexed_outputs
-        )
-    )
 
     inc_outputs = frozenset(
         out_idx
@@ -1120,7 +1085,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
     # true CAReduce output below.
     output_bc_patterns_list = []
     output_dtypes_list = []
-    reduce_identities = []
+    reduce_entries = []
     post_specs: list = []
     has_reductions = bool(reduced_idxs)
     for i, inner_out in enumerate(elemwise_node.outputs):
@@ -1130,7 +1095,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
             output_dtypes_list.append(node.outputs[i].type.dtype)
             post_specs.append(None)
             continue
-        _reduce_op, axes, identity, acc_dtype = spec
+        reduce_op, axes, identity, acc_dtype = spec
         bc = list(inner_out.type.broadcastable)
         for ax in axes:
             bc[ax] = True
@@ -1140,8 +1105,13 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
         out_dtype = node.outputs[i].type.dtype
         cast_needed = np.dtype(acc_dtype) != np.dtype(out_dtype)
         scalar_output = isinstance(node.outputs[i].type, ScalarType)
-        reduce_identities.append(
-            (i, _reduce_identity(identity, acc_dtype), scalar_output)
+        reduce_entries.append(
+            (
+                i,
+                _reduce_identity(identity, acc_dtype),
+                type(reduce_op).__name__,
+                scalar_output,
+            )
         )
         post_specs.append((kept_axes, out_dtype, cast_needed, scalar_output))
 
@@ -1172,18 +1142,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
     inplace_pattern_enc = encode_literals(inplace_pattern)
     indexed_inputs_enc = encode_literals((indexed_inputs, idx_broadcastable))
     indexed_outputs_enc = encode_literals(indexed_outputs)
-    reduce_outputs_enc = encode_literals(
-        tuple(
-            (
-                i,
-                identity,
-                type(reduced_outputs[i][0]).__name__,
-                i in scalar_reduction_outputs,
-                scalar_output,
-            )
-            for i, identity, scalar_output in reduce_identities
-        )
-    )
+    reduce_outputs_enc = encode_literals(tuple(reduce_entries))
 
     def fused_elemwise_fn(*outer_inputs):
         # Python-mode fallback (e.g. Numba's ``eval_python_only`` path, which
@@ -1245,7 +1204,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
         def ov_fused_elemwise_fn(*outer_inputs):
             return impl_fn
 
-    cache_version = 12
+    cache_version = 13
     if scalar_cache_key is None:
         key = None
     else:
