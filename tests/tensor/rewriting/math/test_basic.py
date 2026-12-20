@@ -65,7 +65,6 @@ from pytensor.tensor.math import (
     erf,
     erfc,
     exp,
-    expm1,
     floor_div,
     ge,
     gt,
@@ -73,9 +72,6 @@ from pytensor.tensor.math import (
     kv,
     le,
     log,
-    log1mexp,
-    log1p,
-    log1pexp,
     lt,
     maximum,
     minimum,
@@ -88,7 +84,6 @@ from pytensor.tensor.math import (
     reciprocal,
     sign,
     sinh,
-    softplus,
     sqr,
     sqrt,
     sub,
@@ -111,7 +106,6 @@ from pytensor.tensor.rewriting.math.basic import (
     local_div_to_reciprocal,
     local_grad_log_erfc_neg,
     local_greedy_distributor,
-    local_log_sqrt_sqr,
     local_mul_canonizer,
     local_reduce_broadcastable,
     local_reduce_chain,
@@ -120,6 +114,7 @@ from pytensor.tensor.rewriting.math.basic import (
     mul_canonizer,
     non_negative_comparison,
 )
+from pytensor.tensor.rewriting.math.exponential import local_log_sqrt_sqr
 from pytensor.tensor.shape import Shape_i, SpecifyShape, specify_shape
 from pytensor.tensor.type import (
     TensorType,
@@ -134,7 +129,6 @@ from pytensor.tensor.type import (
     ftensor4,
     fvector,
     imatrices,
-    imatrix,
     iscalar,
     ivector,
     lscalar,
@@ -150,6 +144,7 @@ from pytensor.tensor.type import (
 )
 from pytensor.tensor.variable import TensorConstant
 from tests import unittest_tools as utt
+from tests.tensor.rewriting.math import _elemwise_int_dtype
 from tests.unittest_tools import RewriteTester, assert_equal_computations
 
 
@@ -193,10 +188,6 @@ def inputs(xbc=(0, 0), ybc=(0, 0), zbc=(0, 0)):
     y = TensorType(dtype="float64", shape=ybc)("y")
     z = TensorType(dtype="float64", shape=zbc)("z")
     return x, y, z
-
-
-def _elemwise_int_dtype(x):
-    return "int8" if config.cast_policy == "custom" else x.dtype
 
 
 def test_add_canonizer_problem0():
@@ -1099,55 +1090,6 @@ def test_cast_in_mul_canonizer():
     f([1], [1])
 
 
-@utt.assertFailure_fast
-def test_log1p():
-    m = config.mode
-    if m == "FAST_COMPILE":
-        m = "FAST_RUN"
-    m = get_mode(m)
-    m = m.excluding("fusion")
-    # check some basic cases
-    x = dvector()
-    f = function([x], log(1 + (x)), mode=m)
-    assert [node.op for node in f.maker.fgraph.toposort()] == [log1p]
-    f = function([x], log(1 + (-x)), mode=m)
-    assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] == [
-        ps.neg,
-        ps.log1p,
-    ]
-    f = function([x], -log(1 + (-x)), mode=m)
-    assert [node.op.scalar_op for node in f.maker.fgraph.toposort()] == [
-        ps.neg,
-        ps.log1p,
-        ps.neg,
-    ]
-
-    # check trickier cases (and use different dtype)
-    y = fmatrix()
-    f = function([x, y], log(pt.fill(y, 1) + (x)), mode=m)
-    # the first three ops are Shape_i, Shape_i, and Dimshuffle
-    topo = f.maker.fgraph.toposort()
-    assert topo[-1].op == pt.alloc
-    assert log1p in [node.op for node in topo]
-
-    f = function([x, y], log(0 + (x) + pt.fill(y, 1.0)), mode=m)
-    topo = f.maker.fgraph.toposort()
-    assert topo[-1].op == pt.alloc
-    assert log1p in [node.op for node in topo]
-
-    f = function([x, y], log(2 + (x) - pt.fill(y, 1.0)), mode=m)
-    topo = f.maker.fgraph.toposort()
-    assert topo[-1].op == pt.alloc
-    assert log1p in [node.op for node in topo]
-
-    f([1e-7, 10], [[0, 0], [0, 0]])  # debugmode will verify values
-
-    # should work for int
-    z = imatrix()
-    f = function([z], log(1 + (z)), mode=m)
-    assert [node.op for node in f.maker.fgraph.toposort()] == [log1p]
-
-
 def test_local_elemwise_sub_zeros():
     scal = scalar()
     vect = vector()
@@ -1875,300 +1817,6 @@ class TestFuncInverse:
         assert len(topo) == 1
 
 
-class TestExpLog:
-    def setup_method(self):
-        mode = get_default_mode()
-        self.mode = mode.including(
-            "local_exp_log",
-            "local_exp_log_nan_switch",
-        ).excluding("fusion")
-
-    def test_log_exp(self):
-        # log(exp(x)) -> x
-        data = np.random.random((4, 3)).astype("float32")
-        x = fmatrix()
-        f = function([x], log(exp(x)), mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.Log | ps.Exp)
-        ]
-        assert len(ops_graph) == 0
-        np.testing.assert_array_equal(f(data), data)
-
-    def test_log_exp_integer_upcast(self):
-        x = ivector("x")
-        f = function([x], log(exp(x)), mode=self.mode)
-        ops_graph = [
-            node
-            for node in f.maker.fgraph.toposort()
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.Log | ps.Exp)
-        ]
-        assert len(ops_graph) == 0
-
-    @pytest.mark.parametrize("dtype", ["float32", "int32"])
-    def test_log1p_expm1(self, dtype):
-        # log1p(expm1(x)) -> x
-        data = (np.random.random((4, 3)) * 100).astype(dtype)
-        x = matrix(dtype=dtype)
-        f = function([x], log1p(expm1(x)), mode=self.mode, allow_input_downcast=True)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.Log | ps.Exp | ps.Log1p | ps.Expm1)
-        ]
-        assert len(ops_graph) == 0
-        np.testing.assert_array_equal(f(data), data)
-
-    @pytest.mark.parametrize("exp_op", [exp, expm1])
-    def test_exp_log(self, exp_op):
-        # exp(log(x)) -> switch(x >= 0, x, nan)
-        # expm1(log(x)) -> switch(x >= 0, x - 1, nan)
-        data_valid = np.random.random((4, 3)).astype("float32")
-        data_valid[0, 0] = 0  # edge case
-        data_invalid = data_valid - 1
-
-        x = fmatrix()
-        f = function([x], exp_op(log(x)), mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.Log | ps.Log1p | ps.Exp | ps.Expm1)
-        ]
-        assert len(ops_graph) == 0
-
-        if exp_op == exp:
-            expected = data_valid
-        else:
-            expected = data_valid - 1
-        np.testing.assert_almost_equal(f(data_valid), expected)
-        assert np.all(np.isnan(f(data_invalid)))
-
-    @pytest.mark.parametrize("exp_op", [exp, expm1])
-    def test_exp_log1p(self, exp_op):
-        # exp(log1p(x)) -> switch(x >= -1, x + 1, nan)
-        # expm1(log1p(x)) -> switch(x >= -1, x, nan)
-        data_valid = np.random.random((4, 3)).astype("float32") * 2 - 1
-        data_valid[0, 0] = -1  # edge case
-        data_invalid = data_valid - 2
-
-        x = fmatrix()
-        f = function([x], exp_op(log1p(x)), mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.Log | ps.Log1p | ps.Exp | ps.Expm1)
-        ]
-        assert len(ops_graph) == 0
-
-        if exp_op == exp:
-            expected = data_valid + 1
-        else:
-            expected = data_valid
-        np.testing.assert_almost_equal(f(data_valid), expected)
-        assert np.all(np.isnan(f(data_invalid)))
-
-    @pytest.mark.parametrize("exp_op", [exp, expm1])
-    def test_exp_log1mexp(self, exp_op):
-        # exp(log1mexp(x)) -> switch(x <= 0, 1 - exp(x), nan)
-        # expm1(log1mexp(x)) -> switch(x <= 0, - exp(x), nan)
-        data_valid = -np.random.random((4, 3)).astype("float32")
-        data_valid[0, 0] = 0  # edge case
-        data_invalid = data_valid + 1
-
-        x = fmatrix()
-        f = function([x], exp_op(log1mexp(x)), mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(
-                node.op.scalar_op, ps.Log | ps.Log1p | ps.Log1mexp | ps.Expm1
-            )
-        ]
-        assert len(ops_graph) == 0
-
-        if exp_op == exp:
-            expected = 1 - np.exp(data_valid)
-        else:
-            expected = -np.exp(data_valid)
-        np.testing.assert_almost_equal(f(data_valid), expected)
-        assert np.all(np.isnan(f(data_invalid)))
-
-    @pytest.mark.parametrize("cast_policy", ["custom", "numpy+floatX"])
-    @pytest.mark.parametrize("exp_op", [exp, expm1])
-    def test_exp_softplus(self, exp_op, cast_policy):
-        # exp(softplus(x)) -> 1 + exp(x)
-        # expm1(softplus(x)) -> exp(x)
-        data_valid = np.random.random((4, 3)).astype("float32") * 2 - 1
-
-        x = fmatrix()
-        with config.change_flags(cast_policy=cast_policy):
-            f = function([x], exp_op(softplus(x)), mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(
-                node.op.scalar_op,
-                ps.Log | ps.Log1p | ps.Softplus | ps.Expm1 | ps.Switch,
-            )
-        ]
-        assert len(ops_graph) == 0
-
-        if exp_op == exp:
-            expected = 1 + np.exp(data_valid)
-        else:
-            expected = np.exp(data_valid)
-        np.testing.assert_almost_equal(
-            f(data_valid),
-            expected,
-            decimal=6,
-        )
-
-    def test_log1pexp_log(self):
-        # log1pexp(log(x)) -> log1p(x)
-        data_valid = np.random.random((4, 3)).astype("float32") * 2
-        data_valid[0, 0] = 0  # edge case
-        data_invalid = data_valid - 2
-
-        x = fmatrix()
-        f = function([x], log1pexp(log(x)), mode=self.mode.excluding("inplace"))
-        assert equal_computations(
-            f.maker.fgraph.outputs,
-            [
-                pt.switch(
-                    x >= np.zeros((1, 1), dtype=_elemwise_int_dtype(x)),
-                    pt.log1p(x),
-                    np.array([[np.nan]], dtype=np.float32),
-                )
-            ],
-        )
-
-        expected = np.log1p(data_valid)
-        np.testing.assert_almost_equal(f(data_valid), expected)
-        assert np.all(np.isnan(f(data_invalid)))
-
-    def test_log1mexp_log(self):
-        # log1mexp(log(x)) -> log1p(-x)
-        rng = np.random.default_rng(1996)
-        data_valid = rng.random((4, 3)).astype("float32")
-        data_valid[0, 0] = 0  # edge case
-        data_valid[0, 1] = 1  # another edge case
-        data_invalid = np.concatenate([data_valid + 1.1, data_valid - 1.1])
-
-        x = fmatrix()
-        f = function([x], log1mexp(log(x)), mode=self.mode.excluding("inplace"))
-        assert equal_computations(
-            f.maker.fgraph.outputs,
-            [
-                pt.switch(
-                    x >= np.zeros((1, 1), dtype=_elemwise_int_dtype(x)),
-                    pt.log1p(-x),
-                    np.array([[np.nan]], dtype=np.float32),
-                )
-            ],
-        )
-
-        expected = np.log1p(-data_valid)
-        np.testing.assert_almost_equal(f(data_valid), expected)
-        assert np.all(np.isnan(f(data_invalid)))
-
-    def test_log1mexp_log1mexp(self):
-        # log1mexp(log1mexp(x)) -> x
-        data_valid = -np.random.random((4, 3)).astype("float32")
-        data_valid[0, 0] = 0  # edge case
-        data_invalid = data_valid + 1.1
-
-        x = fmatrix()
-        f = function([x], log1mexp(log1mexp(x)), mode=self.mode.excluding("inplace"))
-        assert equal_computations(
-            f.maker.fgraph.outputs,
-            [
-                pt.switch(
-                    x <= np.zeros((1, 1), dtype=_elemwise_int_dtype(x)),
-                    x,
-                    np.array([[np.nan]], dtype=np.float32),
-                )
-            ],
-        )
-
-        expected = data_valid
-        np.testing.assert_almost_equal(f(data_valid), expected)
-        assert np.all(np.isnan(f(data_invalid)))
-
-    @pytest.mark.parametrize(
-        ["nested_expression", "expected_switches"],
-        [
-            (lambda x: exp(log(exp(log(exp(x))))), 0),
-            (lambda x: exp(log(exp(log(x)))), 1),
-        ],
-    )
-    def test_exp_log_nested(self, nested_expression, expected_switches):
-        # Make sure nested exp-log graphs have as little `nan` switches as necessary
-        x = fvector()
-        f = function([x], nested_expression(x), mode=self.mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(node.op.scalar_op, ps.Switch)
-        ]
-        assert len(ops_graph) == expected_switches
-
-
-def test_log_sqrt():
-    x = pt.tensor("x", shape=(None, None))
-    result = RewriteTester(
-        [x], [log(sqrt(x))], include=None, custom_rewrite=local_log_sqrt_sqr
-    )
-
-    result.assert_graph(0.5 * log(x))
-    result.assert_eval(np.array([[1.0, 2.0], [3.0, 4.0]]))
-
-
-def test_log_sqrt_integer_input():
-    # A 0.5 factor typed from the integer input would truncate to 0
-    x = ivector("x")
-    result = RewriteTester(
-        [x], [log(sqrt(x))], include=None, custom_rewrite=local_log_sqrt_sqr
-    )
-
-    result.assert_graph(0.5 * log(x))
-    result.assert_eval(np.array([2, 3, 4], dtype="int32"))
-
-
-@pytest.mark.parametrize(
-    "dtype, with_abs",
-    [(config.floatX, False), (config.floatX, True), ("complex128", True)],
-    ids=["real", "real_abs", "complex_abs"],
-)
-def test_log_sqr(dtype, with_abs):
-    x = pt.matrix("x", dtype=dtype)
-    squared = pt_abs(sqr(x)) if with_abs else sqr(x)
-    result = RewriteTester(
-        [x], [log(squared)], include=None, custom_rewrite=local_log_sqrt_sqr
-    )
-
-    result.assert_graph(2.0 * log(pt_abs(x)))
-    values = np.array([[1.0, -2.0], [3.0, -4.0]], dtype=dtype)
-    if dtype.startswith("complex"):
-        values += 2j
-    result.assert_eval(values)
-
-
 def test_sign_prod_output_cast():
     x = pt.dvector()
     z = pt.zvector()
@@ -2251,21 +1899,6 @@ def test_abs_of_all_unit_factors():
         )
     )
     result.assert_eval(np.array([1.0, -1.0]), np.array([-1.0, -1.0]))
-
-
-def test_log_sqr_extreme_magnitudes():
-    # sqr() saturates to inf above ~1e154 and to zero below ~1e-162 in float64, so the
-    # rewritten graph is deliberately not equivalent to the original one here
-    x = pt.vector("x")
-    result = RewriteTester(
-        [x], [log(sqr(x))], include=None, custom_rewrite=local_log_sqrt_sqr
-    )
-
-    x_test = np.array([1e200, 1e-200, 3.0])
-    [orig_out] = result.orig_fn(x_test)
-    [rewr_out] = result.rewr_fn(x_test)
-    assert np.isinf(orig_out).sum() == 2
-    np.testing.assert_allclose(rewr_out, 2 * np.log(np.abs(x_test)))
 
 
 def test_useless_abs():
@@ -4156,118 +3789,6 @@ def test_local_sumsqr2dot():
     )
 
 
-def test_local_mul_exp_to_exp_add():
-    # Default and FAST_RUN modes put a Composite op into the final graph,
-    # whereas FAST_COMPILE doesn't.  To unify the graph the test cases analyze across runs,
-    # we'll avoid the insertion of Composite ops in each mode by skipping Fusion rewrites
-    mode = (
-        get_default_mode()
-        .excluding("fusion", "scalarize")
-        .including("local_mul_exp_to_exp_add")
-    )
-
-    x = scalar("x")
-    y = scalar("y")
-    z = scalar("z")
-    w = scalar("w")
-    expx = exp(x)
-    expy = exp(y)
-    expz = exp(z)
-    expw = exp(w)
-
-    # e^x * e^y * e^z * e^w = e^(x+y+z+w)
-    op = expx * expy * expz * expw
-    f = function([x, y, z, w], op, mode)
-    utt.assert_allclose(f(3, 4, 5, 6), np.exp(3 + 4 + 5 + 6))
-    graph = f.maker.fgraph.toposort()
-    assert all(isinstance(n.op, Elemwise) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Add) for n in graph)
-    assert not any(isinstance(n.op.scalar_op, ps.Mul) for n in graph)
-
-    # e^x * e^y * e^z / e^w = e^(x+y+z-w)
-    op = expx * expy * expz / expw
-    f = function([x, y, z, w], op, mode)
-    utt.assert_allclose(f(3, 4, 5, 6), np.exp(3 + 4 + 5 - 6))
-    graph = f.maker.fgraph.toposort()
-    assert all(isinstance(n.op, Elemwise) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Add) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Sub) for n in graph)
-    assert not any(isinstance(n.op.scalar_op, ps.Mul) for n in graph)
-    assert not any(isinstance(n.op.scalar_op, ps.TrueDiv) for n in graph)
-
-    # e^x * e^y / e^z * e^w = e^(x+y-z+w)
-    op = expx * expy / expz * expw
-    f = function([x, y, z, w], op, mode)
-    utt.assert_allclose(f(3, 4, 5, 6), np.exp(3 + 4 - 5 + 6))
-    graph = f.maker.fgraph.toposort()
-    assert all(isinstance(n.op, Elemwise) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Add) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Sub) for n in graph)
-    assert not any(isinstance(n.op.scalar_op, ps.Mul) for n in graph)
-    assert not any(isinstance(n.op.scalar_op, ps.TrueDiv) for n in graph)
-
-    # e^x / e^y / e^z = (e^x / e^y) / e^z = e^(x-y-z)
-    op = expx / expy / expz
-    f = function([x, y, z], op, mode)
-    utt.assert_allclose(f(3, 4, 5), np.exp(3 - 4 - 5))
-    graph = f.maker.fgraph.toposort()
-    assert all(isinstance(n.op, Elemwise) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Sub) for n in graph)
-    assert not any(isinstance(n.op.scalar_op, ps.TrueDiv) for n in graph)
-
-    # e^x * y * e^z * w = e^(x+z) * y * w
-    op = expx * y * expz * w
-    f = function([x, y, z, w], op, mode)
-    utt.assert_allclose(f(3, 4, 5, 6), np.exp(3 + 5) * 4 * 6)
-    graph = f.maker.fgraph.toposort()
-    assert all(isinstance(n.op, Elemwise) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Add) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Mul) for n in graph)
-
-    # expect same for matrices as well
-    mx = matrix("mx")
-    my = matrix("my")
-    f = function([mx, my], exp(mx) * exp(my), mode, allow_input_downcast=True)
-    M1 = np.array([[1.0, 2.0], [3.0, 4.0]])
-    M2 = np.array([[5.0, 6.0], [7.0, 8.0]])
-    utt.assert_allclose(f(M1, M2), np.exp(M1 + M2))
-    graph = f.maker.fgraph.toposort()
-    assert all(isinstance(n.op, Elemwise) for n in graph)
-    assert any(isinstance(n.op.scalar_op, ps.Add) for n in graph)
-    assert not any(isinstance(n.op.scalar_op, ps.Mul) for n in graph)
-
-    # Specialization simplifies the sum of opposite exponents.
-    result = RewriteTester(
-        [x], [expx * exp(-x)], include=("canonicalize", "specialize")
-    )
-    result.assert_graph(constant(1.0, dtype=x.dtype), strict_dtype=True)
-    result.assert_eval(42.0)
-
-    # e^x / e^x = e^(x-x) = e^0 = 1
-    f = function([x], expx / expx, mode)
-    utt.assert_allclose(f(42), 1)
-    graph = f.maker.fgraph.toposort()
-    assert isinstance(graph[0].inputs[0], TensorConstant)
-
-
-def test_local_div_exp_to_mul_exp():
-    x = scalar("x")
-    y = scalar("y")
-
-    # y / exp(x) -> y * exp(-x)
-    out = y / exp(x)
-    expected = y * exp(neg(x))
-
-    rewritten = rewrite_graph(out, include=("specialize",))
-    assert_equal_computations([rewritten], [expected])
-
-    # 1 / exp(x) -> exp(-x)
-    out = true_div(np.float64(1.0), exp(x))
-    expected = exp(neg(x))
-    rewritten = rewrite_graph(out, include=("specialize",))
-    assert_equal_computations([rewritten], [expected])
-
-
 def test_power_quotient_products():
     a, b, x, y, z, w = pt.fscalars("a", "b", "x", "y", "z", "w")
     outputs = [
@@ -4350,76 +3871,6 @@ def test_local_mul_pow_to_pow_add():
     assert any(isinstance(n.op.scalar_op, ps.Mul) for n in graph)
 
 
-def test_local_expm1():
-    x = matrix("x")
-    u = scalar("u")
-
-    y = exp(x) - 1.0
-    z = exp(x) - 2.0
-    t = exp(x) - x
-    s = exp(u) - np.ones((4, 3)).astype(config.floatX)
-    MODE = get_default_mode().including("local_expm1")
-    f = function([x], y, mode=MODE)
-    g = function([x], z, mode=MODE)
-    h = function([x], t, mode=MODE)
-    r = function([u], s, mode=MODE)
-    x_val = np.random.random((4, 3)).astype(config.floatX)
-    f_val = f(x_val)
-    f_test = function([x], expm1(x), mode=MODE)
-
-    utt.assert_allclose(f_val, f_test(x_val))
-
-    assert any(
-        isinstance(n.op, Elemwise) and isinstance(n.op.scalar_op, ps.basic.Expm1)
-        for n in f.maker.fgraph.toposort()
-    )
-
-    assert not any(
-        isinstance(n.op, Elemwise) and isinstance(n.op.scalar_op, ps.basic.Expm1)
-        for n in g.maker.fgraph.toposort()
-    )
-
-    assert not any(
-        isinstance(n.op, Elemwise) and isinstance(n.op.scalar_op, ps.basic.Expm1)
-        for n in h.maker.fgraph.toposort()
-    )
-
-    assert any(
-        isinstance(n.op, Elemwise) and isinstance(n.op.scalar_op, ps.basic.Expm1)
-        for n in r.maker.fgraph.toposort()
-    )
-
-
-class TestSoftplusRewrites:
-    def setup_method(self):
-        if pytensor.config.mode == "FAST_COMPILE":
-            m = pytensor.compile.mode.get_mode("FAST_RUN").excluding(
-                "local_elemwise_fusion"
-            )
-        else:
-            m = pytensor.compile.mode.get_default_mode().excluding(
-                "local_elemwise_fusion"
-            )
-        self.m = m
-
-    def test_log1pexp_to_softplus(self):
-        m = pytensor.config.mode
-        if m == "FAST_COMPILE":
-            m = "FAST_RUN"
-
-        x = vector()
-
-        out = log(1 + exp(x))
-        f = pytensor.function([x], out, mode=self.m)
-
-        # Fix ticket #4581 first
-        # assert check_stack_trace(f, ops_to_check='all')
-        topo = f.maker.fgraph.toposort()
-        assert len(topo) == 1
-        assert isinstance(topo[0].op.scalar_op, pytensor.scalar.Softplus)
-        f(np.random.random(54).astype(config.floatX))
-
-
 def test_local_useless_conj():
     default_mode = get_default_mode()
 
@@ -4492,89 +3943,6 @@ def test_local_add_neg_to_sub(first_negative):
     y_test = np.full(5, 2.0, dtype=config.floatX)
     exp = -x_test + y_test if first_negative else x_test + (-y_test)
     assert np.allclose(f(x_test, y_test), exp)
-
-
-@pytest.mark.parametrize(
-    "op_name",
-    ["log_1_minus_exp", "log1p_minus_exp", "log_minus_expm1", "log_minus_exp_minus_1"],
-)
-def test_log1mexp_stabilization(op_name):
-    mode = Mode("py").including("stabilize")
-
-    x = vector()
-    if op_name == "log_1_minus_exp":
-        f = function([x], log(1 - exp(x)), mode=mode)
-    elif op_name == "log1p_minus_exp":
-        f = function([x], log1p(-exp(x)), mode=mode)
-    elif op_name == "log_minus_expm1":
-        f = function([x], log(-expm1(x)), mode=mode)
-    elif op_name == "log_minus_exp_minus_1":
-        f = function([x], log(-(exp(x) - 1)), mode=mode)
-
-    nodes = [node.op for node in f.maker.fgraph.toposort()]
-    assert nodes == [pt.log1mexp]
-
-    # Check values that would under or overflow without rewriting
-    assert f([-(2.0**-55)]) != -np.inf
-    overflow_value = -500.0 if config.floatX == "float64" else -100.0
-    assert f([overflow_value]) < 0
-
-    # Check values around the switch point np.log(0.5)
-    assert np.allclose(
-        f(np.array([-0.8, -0.6], dtype=config.floatX)),
-        np.log(1 - np.exp([-0.8, -0.6])),
-    )
-
-
-def test_logdiffexp_stabilization():
-    rng = np.random.default_rng(3559)
-    mode = Mode("py").including("stabilize").excluding("fusion")
-
-    x = fmatrix("x")
-    y = fmatrix("y")
-    f = function([x, y], log(exp(x) - exp(y)), mode=mode)
-
-    graph = f.maker.fgraph.toposort()
-    assert (
-        len(
-            [
-                node
-                for node in graph
-                if isinstance(node.op, Elemwise)
-                and isinstance(node.op.scalar_op, ps.Exp | ps.Log)
-            ]
-        )
-        == 0
-    )
-    assert (
-        len(
-            [
-                node
-                for node in graph
-                if isinstance(node.op, Elemwise)
-                and isinstance(node.op.scalar_op, ps.Log1mexp)
-            ]
-        )
-        == 1
-    )
-
-    y_test = rng.normal(size=(3, 2)).astype("float32")
-    x_test = rng.normal(size=(3, 2)).astype("float32") + y_test.max()
-    np.testing.assert_almost_equal(
-        f(x_test, y_test), np.log(np.exp(x_test) - np.exp(y_test))
-    )
-    # Test edge cases
-    np.testing.assert_array_equal(
-        f([[-np.inf, -np.inf, -1]], [[-1, -np.inf, -np.inf]]),
-        [[np.nan, -np.inf, -1]],
-    )
-
-    # The difference y - x would wrap in uint8.
-    x = scalar("x", dtype="uint8")
-    y = scalar("y", dtype="uint8")
-    out = log(exp(x) - exp(y))
-    result = RewriteTester([x, y], [out], include="stabilize")
-    result.assert_graph(out)
 
 
 def test_polygamma_specialization():
@@ -5046,14 +4414,6 @@ class TestBlockDiagDotToDotBlockDiag:
         assert_equal_computations([rewritten], [original])
 
 
-def test_log_reciprocal():
-    x = pt.dscalar("x")
-    out = pt.log(pt.reciprocal(x))
-    expected = -pt.log(x)
-    rewritten = rewrite_graph(out, include=["stabilize", "specialize"])
-    assert_equal_computations([rewritten], [expected])
-
-
 def test_sign_reciprocal():
     x = pt.dscalar("x")
     out = pt.sign(pt.reciprocal(x))
@@ -5070,44 +4430,6 @@ def test_sign_complex_reciprocal():
     )
     result.assert_graph(out)
     result.assert_eval(np.array([1 + 2j, 2j]))
-
-
-@pytest.mark.parametrize(
-    "build, expected_fn",
-    [
-        (lambda x: pt.log(3.0 / x), lambda x: pt.log(np.float64(3.0)) - pt.log(x)),
-        (lambda x: pt.log(x / 3.0), lambda x: pt.log(x) - pt.log(np.float64(3.0))),
-        (lambda x: pt.log(1.0 / x), lambda x: -pt.log(x)),
-    ],
-    ids=["pos_const_num", "pos_const_den", "one_over_x"],
-)
-def test_log_div_positive_constant(build, expected_fn):
-    x = pt.dscalar("x")
-    rewritten = rewrite_graph(
-        build(x), include=["canonicalize", "stabilize", "specialize"]
-    )
-    expected = rewrite_graph(
-        expected_fn(x), include=["canonicalize", "stabilize", "specialize"]
-    )
-    assert_equal_computations([rewritten], [expected])
-
-
-def test_log_div_non_constant_not_rewritten():
-    x = pt.dscalar("x")
-    y = pt.dscalar("y")
-    out = pt.log(x / y)
-    rewritten = rewrite_graph(out, include=["canonicalize", "stabilize", "specialize"])
-    # No constant to peel off — graph should still contain a true_div.
-    nodes = [v.owner for v in ancestors([rewritten]) if v.owner]
-    assert any(
-        isinstance(getattr(node.op, "scalar_op", None), ps.TrueDiv) for node in nodes
-    )
-
-
-def test_log_div_constant_keeps_precision():
-    # log(k / 2) must keep full precision, not fold log(2) at float32 (#2244).
-    k = pt.dscalar("k")
-    np.testing.assert_array_equal(function([k], pt.log(k / 2))(np.array(2.0)), 0.0)
 
 
 @pytest.mark.parametrize(

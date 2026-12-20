@@ -66,13 +66,27 @@ from pytensor.tensor.rewriting.basic import (
 from pytensor.tensor.rewriting.math.basic import (
     get_clients_at_depth1,
     get_clients_at_depth2,
-    is_1pexp,
     mul_div_factors,
     real_var,
     signed_real_var,
 )
 from pytensor.tensor.type import values_eq_approx_remove_inf
 from pytensor.tensor.variable import TensorConstant
+
+
+def is_1pexp(var):
+    """Return the argument of an exponential added to an exact one."""
+    if var.owner_op != add or var.owner.nin != 2:
+        return None
+    one, exponential = var.owner.inputs
+    if one.owner_op == exp:
+        one, exponential = exponential, one
+    if (
+        isinstance(one, TensorConstant)
+        and one.unique_value == 1
+        and exponential.owner_op == exp
+    ):
+        return exponential.owner.inputs[0]
 
 
 @register_stabilize
