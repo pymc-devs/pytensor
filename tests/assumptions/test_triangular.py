@@ -242,3 +242,63 @@ def test_lu_solve_factor_is_unknown_triangular():
     _, af = make_fgraph(pt.linalg.lu_solve((lu, pivots), b))
     assert af.get(lu, LOWER_TRIANGULAR) == FactState.UNKNOWN
     assert af.get(lu, UPPER_TRIANGULAR) == FactState.UNKNOWN
+
+
+@pytest.mark.parametrize("key", [LOWER_TRIANGULAR, UPPER_TRIANGULAR])
+def test_block_diag_rectangular_inputs_not_triangular(key):
+    x = pt.matrix("x", dtype="float64", shape=(3, 2))
+    bd = pt.linalg.block_diag(pt.eye(1, 2), x * pt.eye(3, 2))
+    _, af = make_fgraph(bd)
+    assert af.get(bd, key) == FactState.UNKNOWN
+
+    # Unknown-shape blocks could be rectangular at runtime, so stay UNKNOWN
+    u = assume(pt.matrix("u"), **{key.name: True})
+    v = assume(pt.matrix("v"), **{key.name: True})
+    bd_dyn = pt.linalg.block_diag(u, v)
+    _, af_dyn = make_fgraph(bd_dyn)
+    assert af_dyn.get(bd_dyn, key) == FactState.UNKNOWN
+
+    # Provably square blocks still propagate triangularity
+    s1 = assume(pt.matrix("s1", shape=(2, 2)), **{key.name: True})
+    s2 = assume(pt.matrix("s2", shape=(3, 3)), **{key.name: True})
+    bd_sq = pt.linalg.block_diag(s1, s2)
+    _, af_sq = make_fgraph(bd_sq)
+    assert af_sq.check(bd_sq, key)
+
+
+@pytest.mark.parametrize("key", [LOWER_TRIANGULAR, UPPER_TRIANGULAR])
+def test_kron_rectangular_inputs_not_triangular(key):
+    k = pt.linalg.kron(pt.eye(3, 2), pt.eye(2, 3))
+    _, af = make_fgraph(k)
+    assert af.get(k, key) == FactState.UNKNOWN
+
+    k_mixed = pt.linalg.kron(pt.eye(2), pt.eye(2, 3))
+    _, af_mixed = make_fgraph(k_mixed)
+    assert af_mixed.get(k_mixed, key) == FactState.UNKNOWN
+
+    s1 = assume(pt.matrix("s1", shape=(2, 2)), **{key.name: True})
+    s2 = assume(pt.matrix("s2", shape=(3, 3)), **{key.name: True})
+    k_sq = pt.linalg.kron(s1, s2)
+    _, af_sq = make_fgraph(k_sq)
+    assert af_sq.check(k_sq, key)
+
+
+def test_solve_with_rectangular_block_diag_and_kron_not_rewritten_triangular():
+    import numpy as np
+
+    import pytensor
+    from pytensor.compile.mode import Mode
+
+    x = pt.matrix("x", dtype="float64", shape=(3, 2))
+    a = pt.eye(4) + pt.linalg.block_diag(pt.eye(1, 2), x * pt.eye(3, 2))
+    sol_bd = pt.linalg.solve(a, pt.ones(4))
+    f_ref = pytensor.function([x], sol_bd, mode=Mode("py", None))
+    f_opt = pytensor.function([x], sol_bd, mode=Mode("py", "fast_run"))
+    val = np.ones((3, 2))
+    np.testing.assert_allclose(f_opt(val), f_ref(val))
+
+    k = pt.eye(6) + pt.linalg.kron(pt.eye(3, 2), pt.eye(2, 3))
+    sol_k = pt.linalg.solve(k, pt.ones(6))
+    fk_ref = pytensor.function([], sol_k, mode=Mode("py", None))
+    fk_opt = pytensor.function([], sol_k, mode=Mode("py", "fast_run"))
+    np.testing.assert_allclose(fk_opt(), fk_ref())

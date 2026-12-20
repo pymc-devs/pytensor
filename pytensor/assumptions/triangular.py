@@ -78,16 +78,47 @@ def _alloc_diag_upper(key, op, feature, fgraph, node, input_states):
     return [alloc_diag_band_is_zero(node)]
 
 
+def _is_square_matrix(var, fgraph) -> bool:
+    """Return True iff *var* is provably a square matrix on its trailing two axes."""
+    shape = var.type.shape
+    if len(shape) < 2:
+        return False
+    m, n = shape[-2], shape[-1]
+    if m is not None and n is not None:
+        return m == n
+    shape_feature = getattr(fgraph, "shape_feature", None)
+    if shape_feature is not None and var in shape_feature.shape_of:
+        sm, sn = shape_feature.shape_of[var][-2:]
+        return sm is sn
+    return False
+
+
+def _square_inputs_have_key(
+    key, op, feature, fgraph, node, input_states
+) -> list[FactState]:
+    """Propagate triangularity through ``BlockDiagonal`` / ``KroneckerProduct``
+    only when every input is triangular and provably square (or for a single block).
+
+    Rectangular triangular inputs can place nonzero entries across the main
+    diagonal of the combined matrix.
+    """
+    if not all(s is FactState.TRUE for s in input_states):
+        return [FactState.UNKNOWN]
+    if len(node.inputs) == 1:
+        return [FactState.TRUE]
+    return true_if(all(_is_square_matrix(inp, fgraph) for inp in node.inputs))
+
+
 register_assumption(LOWER_TRIANGULAR, Alloc)(alloc_has_zero_off_diagonal)
 register_assumption(UPPER_TRIANGULAR, Alloc)(alloc_has_zero_off_diagonal)
-register_assumption(LOWER_TRIANGULAR, BlockDiagonal)(all_inputs_have_key)
-register_assumption(UPPER_TRIANGULAR, BlockDiagonal)(all_inputs_have_key)
+register_assumption(LOWER_TRIANGULAR, BlockDiagonal)(_square_inputs_have_key)
+register_assumption(UPPER_TRIANGULAR, BlockDiagonal)(_square_inputs_have_key)
 register_assumption(LOWER_TRIANGULAR, MatrixInverse)(propagate_first)
 register_assumption(UPPER_TRIANGULAR, MatrixInverse)(propagate_first)
 register_assumption(LOWER_TRIANGULAR, Dot)(all_inputs_have_key)
 register_assumption(UPPER_TRIANGULAR, Dot)(all_inputs_have_key)
-register_assumption(LOWER_TRIANGULAR, KroneckerProduct)(all_inputs_have_key)
-register_assumption(UPPER_TRIANGULAR, KroneckerProduct)(all_inputs_have_key)
+register_assumption(LOWER_TRIANGULAR, KroneckerProduct)(_square_inputs_have_key)
+register_assumption(UPPER_TRIANGULAR, KroneckerProduct)(_square_inputs_have_key)
 register_assumption(LOWER_TRIANGULAR, Sqrtm)(propagate_first)
 register_assumption(UPPER_TRIANGULAR, Sqrtm)(propagate_first)
 register_assumption(LOWER_TRIANGULAR, Subtensor)(subtensor_propagates_matrix_property)
