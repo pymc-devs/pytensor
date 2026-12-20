@@ -158,12 +158,16 @@ to vectorize it to the full jacobian matrix.
 >>> J = vectorize_graph(J_row, replace={row_cotangent: pt.eye(x.size)})
 >>> f = pytensor.function([x], J)
 >>> f([4, 4])
-array([[ 8.,  0.],
-       [ 0.,  8.]])
+array([[8., 0.],
+       [0., 8.]])
 
-This avoids the overhead of scan, at the cost of higher memory usage if the jacobian expression has large intermediate operations.
-Also, not all graphs are safely vectorizable (e.g., if different rows require intermediate operations of different sizes).
-For these reasons `jacobian` uses scan by default. The behavior can be changed by setting `vectorize=True`.
+By default, ``jacobian`` computes one row at a time. Pass ``vectorize=True``
+to compute all rows together. This often runs faster, but intermediate
+results for multiple rows can occupy memory at the same time. If those
+results are large, computing one row at a time can substantially reduce
+peak memory use. Some graphs cannot be vectorized. For example, an
+intermediate array whose length depends on the row index can prevent
+the rows from being computed together.
 
 
 Computing the Hessian
@@ -184,11 +188,17 @@ scalar.
 >>> y = x ** 2
 >>> cost = y.sum()
 >>> gy = pt.grad(cost, x)
->>> H, updates = pytensor.scan(lambda i, gy,x : pt.grad(gy[i], x), sequences=pt.arange(gy.shape[0]), non_sequences=[gy, x])
->>> f = pytensor.function([x], H, updates=updates)
+>>> H = pytensor.gradient.jacobian(gy, x)
+>>> f = pytensor.function([x], H)
 >>> f([4, 4])
-array([[ 2.,  0.],
-       [ 0.,  2.]])
+array([[2., 0.],
+       [0., 2.]])
+
+By default, :func:`pytensor.gradient.hessian` computes one row at a time.
+Pass ``vectorize=True`` to compute all rows of each Hessian together,
+with the same trade-off between runtime and peak memory as for the Jacobian.
+As with the Jacobian, intermediate arrays with different shapes across rows
+can prevent vectorization.
 
 
 Jacobian times a Vector
