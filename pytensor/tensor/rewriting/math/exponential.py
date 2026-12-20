@@ -32,6 +32,7 @@ from pytensor.tensor.math import (
     log1pexp,
     mul,
     neg,
+    reciprocal,
     sign,
     sub,
     true_div,
@@ -234,30 +235,32 @@ def local_mul_exp_to_exp_add(fgraph, node):
 
 
 @register_specialize
-@node_rewriter([true_div])
+@node_rewriter([true_div, reciprocal])
 def local_div_exp_to_mul_exp(fgraph, node):
     """Replace ``A / exp(B)`` with ``A * exp(-B)``.
+
+    Also simplify ``reciprocal(exp(B))`` to ``exp(-B)``.
 
     Multiplication is generally cheaper than division and the resulting
     ``exp(-B)`` may fuse with other exponentials via
     ``local_mul_exp_to_exp_add``.
     """
-    num, denom = node.inputs
-
-    if not (
-        denom.owner
-        and isinstance(denom.owner.op, Elemwise)
-        and isinstance(denom.owner.op.scalar_op, ps.Exp)
-    ):
+    denom = node.inputs[-1]
+    # A reciprocal may have widened the exponential to the division's dtype.
+    match denom.owner_op_and_inputs:
+        case Elemwise(ps.Cast()), inner if np.can_cast(inner.dtype, denom.dtype):
+            denom = inner
+    if denom.owner_op != exp:
         return None
 
-    exp_arg = denom.owner.inputs[0]
+    [exp_arg] = denom.owner.inputs
     if exp_arg.type.kind in "ub":
         return None
-    new_out = num * exp(neg(exp_arg))
-    if new_out.dtype != node.outputs[0].dtype:
-        new_out = cast(new_out, dtype=node.outputs[0].dtype)
-    copy_stack_trace(node.outputs[0], new_out)
+
+    new_out = exp(neg(cast(exp_arg, node.out.dtype)))
+    if node.op == true_div:
+        new_out = node.inputs[0] * new_out
+    copy_stack_trace(node.out, new_out)
     return [new_out]
 
 
