@@ -22,7 +22,6 @@ from pytensor.tensor.math import (
     log1mexp,
     log1p,
     log1pexp,
-    neg,
     softplus,
     sqr,
     sqrt,
@@ -241,21 +240,33 @@ def test_local_mul_exp_to_exp_add():
 
 
 def test_local_div_exp_to_mul_exp():
-    x = scalar("x")
-    y = scalar("y")
-
-    # y / exp(x) -> y * exp(-x)
-    out = y / exp(x)
-    expected = y * exp(neg(x))
-
-    rewritten = rewrite_graph(out, include=("specialize",))
-    assert_equal_computations([rewritten], [expected])
-
-    # 1 / exp(x) -> exp(-x)
-    out = true_div(np.float64(1.0), exp(x))
-    expected = exp(neg(x))
-    rewritten = rewrite_graph(out, include=("specialize",))
-    assert_equal_computations([rewritten], [expected])
+    x, y = pt.dscalars("x", "y")
+    z = pt.fscalar("z")
+    one = np.float64(1.0)
+    narrowed = pt.reciprocal(exp(x).astype("float32"))
+    outputs = [
+        y / exp(x),
+        true_div(one, exp(x)),
+        pt.reciprocal(exp(x)),
+        y / exp(z),
+        true_div(one, exp(z)),
+        pt.reciprocal(exp(z).astype("float64")),
+        narrowed,
+    ]
+    result = RewriteTester([x, y, z], outputs, include="specialize")
+    wide = exp(-z.astype("float64"))
+    result.assert_graph(
+        y * exp(-x),
+        exp(-x),
+        exp(-x),
+        y * wide,
+        wide,
+        wide,
+        narrowed,
+        strict_dtype=True,
+    )
+    tail = np.exp(90.0)
+    result.assert_allclose([0.0, 2.0, -90.0], [2, 1, 1, 2 * tail, tail, tail, 1])
 
 
 @pytest.mark.parametrize(
