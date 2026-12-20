@@ -25,6 +25,8 @@ from pytensor.tensor.math import (
     expm1,
     ge,
     gt,
+    invert,
+    isnan_,
     le,
     log,
     log1mexp,
@@ -51,6 +53,7 @@ from pytensor.tensor.rewriting.basic import (
 )
 from pytensor.tensor.rewriting.math.basic import (
     get_clients_at_depth2,
+    inclusive_scalar_bound,
     mul_div_factors,
     signed_real_var,
     unit_offset,
@@ -519,3 +522,49 @@ def local_exp_neg_softplus(fgraph, node):
         result = -sigmoid(x)
     copy_stack_trace(node.out, result)
     return [result]
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([switch])
+def local_nan_safe_useless_switch(fgraph, node):
+    """Drop a guard when the live branch already returns NaN outside its domain.
+
+    switch(~isnan(x), exp(x), nan) -> exp(x)
+    switch(~isnan(x), log(x), nan) -> log(x)
+    switch(x >= 0, log(x), nan) -> log(x)
+    switch(x >= -1, log1p(x), nan) -> log1p(x)
+    """
+    condition, live_branch, nan = node.inputs
+    if live_branch.type != node.out.type or live_branch.type.kind != "f":
+        return None
+    if not (isinstance(nan, TensorConstant) and nan.is_nan):
+        return None
+
+    checked = None
+    if condition.owner_op == invert:
+        [mask] = condition.owner.inputs
+        if mask.owner_op == isnan_:
+            [checked] = mask.owner.inputs
+            if checked.type.kind == "c":
+                return None
+
+    inner = live_branch
+    while inner is not checked:
+        match inner.owner_op_and_inputs:
+            case Elemwise(ps.Log() | ps.Log1p()), arg if arg.type.kind == "f":
+                # Logarithms also return NaN below their domain.
+                cutoff = 0 if inner.owner_op == log else -1
+                match inclusive_scalar_bound(condition):
+                    case x, threshold, True if x is arg and threshold <= cutoff:
+                        break
+                inner = arg
+            case Elemwise(
+                ps.UnaryScalarOp(preserves_isnan=True) | ps.Neg() | ps_math.Log1mexp()
+            ), arg if arg.type.kind == "f":
+                inner = arg
+            case _:
+                return None
+
+    copy_stack_trace(node.out, live_branch)
+    return [live_branch]
