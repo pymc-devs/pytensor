@@ -2844,16 +2844,45 @@ def stack(tensors: Sequence["TensorLike"], axis: int = 0):
 
 
 def concatenate(tensor_list, axis=0):
-    """Alias for `join`(axis, *tensor_list).
+    """Concatenate tensors along an existing axis.
 
-    This function is similar to `join`, but uses the signature of
-    numpy's concatenate function.
+    This is equivalent to ``join(axis, *tensor_list)``, but uses the signature
+    of NumPy's ``concatenate`` function.
+
+    Parameters
+    ----------
+    tensor_list : list or tuple of TensorLike
+        Tensors to concatenate. They must have the same number of dimensions
+        (at least one), and the same shape except along `axis`.
+    axis : int, optional
+        Existing axis along which to concatenate the tensors. Symbolic axes
+        are not supported. Default is 0.
+
+    Returns
+    -------
+    TensorVariable
+        The concatenated tensor, with the same number of dimensions as the
+        inputs.
 
     Raises
     ------
     TypeError
-        The tensor_list must be a tuple or list.
+        If `tensor_list` is not a tuple or list.
 
+    See Also
+    --------
+    join : Same operation, with the axis given first.
+    stack : Join tensors along a new axis.
+
+    Examples
+    --------
+    >>> import pytensor.tensor as pt
+    >>> a = pt.as_tensor([[1, 2], [3, 4]])
+    >>> b = pt.as_tensor([[5, 6]])
+    >>> pt.concatenate([a, b], axis=0).eval()
+    array([[1, 2],
+           [3, 4],
+           [5, 6]])
     """
     # Check someone did not make the common mistake to do something like:
     #   c = concatenate(x, y)
