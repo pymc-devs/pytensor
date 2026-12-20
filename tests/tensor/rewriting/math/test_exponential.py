@@ -12,7 +12,7 @@ from pytensor.configdefaults import config
 from pytensor.graph.basic import equal_computations
 from pytensor.graph.rewriting.utils import rewrite_graph
 from pytensor.graph.traversal import ancestors
-from pytensor.tensor.basic import constant
+from pytensor.tensor.basic import constant, switch
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.math import abs as pt_abs
 from pytensor.tensor.math import (
@@ -789,3 +789,31 @@ class TestExpLog:
             and isinstance(node.op.scalar_op, ps.Switch)
         ]
         assert len(ops_graph) == expected_switches
+
+
+class TestNanGuards:
+    def test_nan_safe_useless_switch(self):
+        x = pt.dvector("x")
+        guard = exp(x) >= 0
+        guarded_log1p = switch(x >= np.array([0.0]), log1p(x), np.array([np.nan]))
+        outputs = [
+            switch(guard, exp(x), np.nan),
+            switch(guard, -softplus(-x), np.nan),
+            switch(x >= -1, log(x), np.nan),
+            switch(x >= -1, log1p(x), np.nan),
+            guarded_log1p,
+            switch(guard, np.array([3.0]), np.array([-np.inf])),
+        ]
+        result = RewriteTester([x], outputs, include="stabilize")
+        result.assert_graph(
+            exp(x),
+            -softplus(-x),
+            log(x),
+            log1p(x),
+            guarded_log1p,
+            switch(~pt.isnan(x), np.array([3.0]), np.array([-np.inf])),
+        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            result.assert_eval(
+                np.array([np.nan, -np.inf, -1000.0, -1.0, -0.5, 0, 1.0, np.inf])
+            )

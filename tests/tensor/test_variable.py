@@ -317,6 +317,15 @@ def test_dense_types():
     assert isinstance(x, DenseTensorConstant)
 
 
+def test_tensor_constant_is_single_nan():
+    assert constant(np.nan).is_single_nan
+    assert constant([[np.nan]]).is_single_nan
+    assert not constant(np.inf).is_single_nan
+    assert not constant(complex(np.nan, 0)).is_single_nan
+    assert not constant([np.nan, np.nan]).is_single_nan
+    assert not constant([]).is_single_nan
+
+
 class TestTensorConstantSignature:
     vals = [
         [np.nan, np.inf, 0, 1],
