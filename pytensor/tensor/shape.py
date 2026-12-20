@@ -368,6 +368,12 @@ def register_shape_i_c_code(typ, code, check_input, version=()):
     Shape_i.c_code_and_version[typ] = (code, check_input, version)
 
 
+def _is_none_dim(dim):
+    return dim is None or (
+        isinstance(dim, Variable) and isinstance(dim.type, NoneTypeT)
+    )
+
+
 class SpecifyShape(COp):
     """
     L{Op} that puts into the graph the user-provided shape.
@@ -391,11 +397,7 @@ class SpecifyShape(COp):
         x = ptb.as_tensor_variable(x)
 
         shape = tuple(
-            NoneConst
-            if (
-                s is None or (isinstance(s, Variable) and isinstance(s.type, NoneTypeT))
-            )
-            else ptb.as_tensor_variable(s, ndim=0)
+            NoneConst if _is_none_dim(s) else ptb.as_tensor_variable(s, ndim=0)
             for s in shape
         )
 
@@ -543,7 +545,7 @@ def specify_shape(
 
     # If shape is a symbolic 1d vector of fixed length, we separate the items into a
     # tuple with one entry per shape dimension
-    if len(shape) == 1 and shape[0] not in (None, Ellipsis):
+    if len(shape) == 1 and shape[0] is not Ellipsis and not _is_none_dim(shape[0]):
         shape_vector = ptb.as_tensor_variable(shape[0])  # type: ignore[arg-type]
         if shape_vector.ndim == 1:
             try:
@@ -565,7 +567,9 @@ def specify_shape(
     # If the specified shape is already encoded in the input static shape, do nothing
     # This ignores PyTensor constants in shape
     new_shape_info = any(
-        s != xts for (s, xts) in zip(shape, x.type.shape, strict=False) if s is not None
+        s != xts
+        for s, xts in zip(shape, x.type.shape, strict=False)
+        if not _is_none_dim(s)
     )
 
     # If shape does not match x.ndim, we rely on the `Op` to raise a ValueError
@@ -589,12 +593,7 @@ def _vectorize_specify_shape(op, node, x, *shape):
     batched_ndims = x.type.ndim - old_x.type.ndim
 
     if any(
-        as_tensor_variable(dim).type.ndim != 0
-        for dim in shape
-        if not (
-            (isinstance(dim, Variable) and isinstance(dim.type, NoneTypeT))
-            or dim is None
-        )
+        as_tensor_variable(dim).type.ndim != 0 for dim in shape if not _is_none_dim(dim)
     ):
         raise NotImplementedError(
             "It is not possible to vectorize the shape argument of SpecifyShape"

@@ -40,7 +40,7 @@ from pytensor.tensor.type import (
     tensor3,
     vector,
 )
-from pytensor.tensor.type_other import NoneConst
+from pytensor.tensor.type_other import NoneConst, none_type_t
 from pytensor.tensor.variable import TensorVariable
 from pytensor.typed_list import make_list
 from tests import unittest_tools as utt
@@ -429,6 +429,11 @@ class TestSpecifyShape(utt.InferShapeTester):
         y = specify_shape(x, shape=s)
         f = pytensor.function([x], y, mode=self.mode)
         assert f([15]) == [15]
+
+    @pytest.mark.parametrize("dim", [NoneConst, none_type_t()])
+    def test_symbolic_none_dimension(self, dim):
+        x = vector()
+        assert specify_shape(x, (dim,)) is x
 
     def test_partial_shapes(self):
         x = matrix()
