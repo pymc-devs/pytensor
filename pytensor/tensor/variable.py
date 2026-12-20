@@ -1,4 +1,5 @@
 import copy
+import math
 import traceback as tb
 import warnings
 from collections.abc import Iterable
@@ -1044,6 +1045,15 @@ class TensorConstant(TensorVariable, Constant[_TensorTypeType]):
 
     def signature(self):
         return TensorConstantSignature((self.type, self.data))
+
+    @property
+    def is_nan(self) -> bool:
+        """True for a single floating-point NaN of any rank."""
+        return (
+            self.type.kind == "f"
+            and self.data.size == 1
+            and math.isnan(self.data.item())
+        )
 
     @property
     def unique_value(self) -> np.ndarray | np.generic | None:

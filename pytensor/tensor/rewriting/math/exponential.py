@@ -25,6 +25,8 @@ from pytensor.tensor.math import (
     expm1,
     ge,
     gt,
+    invert,
+    isnan_,
     le,
     log,
     log1mexp,
@@ -51,6 +53,7 @@ from pytensor.tensor.rewriting.basic import (
 )
 from pytensor.tensor.rewriting.math.basic import (
     get_clients_at_depth2,
+    inclusive_scalar_bound,
     mul_div_factors,
     signed_real_var,
     unit_offset,
@@ -519,3 +522,59 @@ def local_exp_neg_softplus(fgraph, node):
         result = -sigmoid(x)
     copy_stack_trace(node.out, result)
     return [result]
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([switch])
+def local_nan_safe_useless_switch(fgraph, node):
+    """Drop a guard when the live branch already returns NaN outside its domain.
+
+    switch(~isnan(x), exp(x), nan) -> exp(x)
+    switch(~isnan(x), log(x), nan) -> log(x)
+    switch(x >= 0, log(x), nan) -> log(x)
+    switch(x >= -1, log1p(x), nan) -> log1p(x)
+    """
+    condition, live_branch, nan = node.inputs
+    if live_branch.type != node.out.type or live_branch.type.kind != "f":
+        return None
+    if not (isinstance(nan, TensorConstant) and nan.is_nan):
+        return None
+
+    if condition.owner_op == invert:
+        [mask] = condition.owner.inputs
+        if mask.owner_op != isnan_:
+            return None
+        [x] = mask.owner.inputs
+        if x.type.kind == "c":
+            return None
+
+        inner = live_branch
+        # Only f(NaN) = NaN is needed, even if f can produce other NaNs.
+        while inner is not x:
+            match inner.owner_op_and_inputs:
+                case Elemwise(
+                    ps.UnaryScalarOp(preserves_isnan=True)
+                    | ps.Neg()
+                    | ps.Log()
+                    | ps.Log1p()
+                    | ps_math.Log1mexp()
+                ), arg if arg.type.kind == "f":
+                    inner = arg
+                case _:
+                    return None
+    elif live_branch.owner_op in (log, log1p):
+        # A lower bound is redundant if it only rejects inputs for which
+        # the logarithm already returns NaN.
+        bound = inclusive_scalar_bound(condition)
+        if bound is None:
+            return None
+        x, threshold, lower = bound
+        domain_min = 0 if live_branch.owner_op == log else -1
+        if not (lower and threshold <= domain_min and live_branch.owner.inputs[0] is x):
+            return None
+    else:
+        return None
+
+    copy_stack_trace(node.out, live_branch)
+    return [live_branch]
