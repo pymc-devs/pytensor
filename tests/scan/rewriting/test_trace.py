@@ -586,6 +586,19 @@ class TestReduceTrace:
         else:
             assert buffer_size_fn(val_test) == 50
 
+    def test_nit_sot_tail_longer_than_scan(self):
+        xs = vector("xs")
+        _, ys = scan(
+            lambda x, prev: (x + prev, 2 * prev),
+            sequences=xs,
+            outputs_info=[pt.constant(1, dtype=xs.dtype), None],
+            return_updates=False,
+        )
+        fn = function([xs], ys[-3:], mode=self.mode)
+
+        np.testing.assert_array_equal(fn([1, 2]), [2, 4])
+        np.testing.assert_array_equal(fn([1, 2, 3, 4]), [4, 8, 14])
+
     def test_symbolic_stop_not_dropped(self):
         x0 = scalar("x0")
         sym_stop = iscalar("sym_stop")

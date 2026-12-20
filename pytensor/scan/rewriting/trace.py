@@ -814,7 +814,7 @@ def scan_reduce_trace_rewrite(
                         + op_info.n_untraced_sit_sot
                     )
                     if nw_inputs[pos] == node.inputs[0]:
-                        nw_inputs[pos] = pt.as_tensor_variable(val)
+                        nw_inputs[pos] = minimum(val, n_steps)
                     replaced_outs.append(op_info.n_mit_mot + idx)
                 else:
                     continue
