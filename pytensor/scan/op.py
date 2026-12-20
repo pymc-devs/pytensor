@@ -83,7 +83,13 @@ from pytensor.graph.traversal import graph_inputs
 from pytensor.graph.type import HasShape
 from pytensor.link.vm import VMLinker
 from pytensor.printing import op_debug_information
-from pytensor.scan.utils import ScanProfileStats, Validator, forced_replace, safe_new
+from pytensor.scan.utils import (
+    ScanProfileStats,
+    Validator,
+    expand_empty,
+    forced_replace,
+    safe_new,
+)
 from pytensor.tensor.basic import as_tensor_variable
 from pytensor.tensor.math import minimum
 from pytensor.tensor.shape import Shape_i
@@ -3121,26 +3127,15 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         for _idx, y in enumerate(inner_inp_sitsot):
             x = self.outer_non_seqs(inputs)[_idx]
             if isinstance(y.type, NullType):
-                # Cannot use dC_dXtm1s.dtype, so we use floatX instead.
-                outer_inp_sitsot.append(
-                    pt.zeros(
-                        [grad_steps + 1] + [x.shape[i] for i in range(x.ndim)],
-                        dtype=config.floatX,
-                    )
-                )
-                # replace y by a zero tensor of the right shape
                 inner_inp_sitsot[_idx] = pt.zeros(
                     diff_inputs[ins_pos + _idx].shape, dtype=config.floatX
                 )
 
-            else:
-                outer_inp_sitsot.append(
-                    pt.zeros(
-                        [grad_steps + 1]
-                        + (list(x.shape) if isinstance(x.type, HasShape) else []),
-                        dtype=y.dtype,
-                    )
-                )
+            # Non-sequence gradients accumulate from zero. Even with truncated
+            # gradients, the backward Scan writes all grad_steps entries after the seed.
+            shape = x.shape if isinstance(x.type, HasShape) else ()
+            seed = pt.zeros(shape, dtype=inner_inp_sitsot[_idx].dtype)
+            outer_inp_sitsot.append(expand_empty(seed[None], grad_steps))
 
         n_sitsot_outs = len(outer_inp_sitsot)
 
