@@ -32,9 +32,10 @@ from pytensor.tensor.rewriting.subtensor import (
     local_advanced_read_of_write_constant_indices,
     local_blockwise_inc_subtensor,
     local_convert_negative_indices,
+    local_inc_subtensor_of_inc_subtensor,
     local_inc_subtensor_remove_broadcastable_index,
     local_join_subtensors,
-    local_read_of_write_same_indices,
+    local_read_of_write,
     local_useless_slice,
     local_write_of_write_same_indices,
 )
@@ -989,7 +990,7 @@ class TestSubtensorIncSubtensor:
     def setup_class(cls):
         cls.rng = np.random.default_rng(utt.fetch_seed())
         cls.mode = get_default_mode().including(
-            "local_read_of_write_same_indices",
+            "local_read_of_write",
         )
 
     @pytest.mark.parametrize(
@@ -1710,11 +1711,121 @@ class TestLocalSubtensorMerge:
         np.testing.assert_array_equal(f(x_val), x_val[100::-1][0])
 
 
+class TestIncSubtensorOfIncSubtensor:
+    def test_basic(self):
+        x = pt.dvector("x")
+        y = pt.dvector("y")
+        v = pt.dscalar("v")
+        # Also check that merging two int8 indices doesn't overflow (120 + 20 = 140).
+        start = ps.constant(120, dtype="int8")
+        index = ps.constant(20, dtype="int8")
+        out = x[start:].inc(y[index].inc(v))
+
+        result = utt.RewriteTester([x, y, v], [out], include="specialize")
+        result.assert_graph(x[start:].inc(y)[140].inc(v))
+        result.assert_eval(np.arange(150.0), np.arange(30.0), 0.5)
+
+    def test_matrix(self):
+        x = pt.dmatrix("x")
+        y = pt.dmatrix("y")
+        v = pt.dvector("v")
+        out = x[1:, 2:].inc(y[1:3, -1].inc(v))
+
+        result = utt.RewriteTester([x, y, v], [out], include="specialize")
+        result.assert_graph(x[1:, 2:].inc(y)[2:4, -1].inc(v))
+        result.assert_eval(
+            np.arange(20.0).reshape(4, 5), np.eye(3), np.array([0.5, 1.5])
+        )
+
+    def test_partial_merge(self):
+        x = pt.dmatrix("x")
+        y = pt.dmatrix("y")
+        # Only the first axis can be merged without knowing the axis lengths.
+        out = x[1:, ::2].inc(y[1, 2].inc(0.5))
+
+        result = utt.RewriteTester([x, y], [out], include="specialize")
+        result.assert_graph(out)
+
+    def test_zero_base(self):
+        x = pt.dvector("x")
+        v = pt.dscalar("v")
+        suffix = pt.zeros_like(x[2:])[-1].inc(v)
+
+        result = utt.RewriteTester([x, v], [x[2:].inc(suffix)], include="specialize")
+        result.assert_graph(x[-1].inc(v))
+        result.assert_eval(np.arange(5.0), 0.5)
+
+    def test_broadcast(self):
+        x = pt.dvector("x")
+        v = pt.dscalar("v")
+        # The update broadcasts to every entry of the suffix.
+        out = x[1:].inc(pt.zeros((1,), dtype=v.dtype)[-1].inc(v))
+
+        result = utt.RewriteTester(
+            [x, v],
+            [out],
+            include=None,
+            custom_rewrite=local_inc_subtensor_of_inc_subtensor,
+        )
+        result.assert_graph(out)
+
+    def test_multiple_clients(self):
+        x = pt.dvector("x")
+        y = pt.dvector("y")
+        updated = y[-1].inc(0.5)
+        out = x[1:].inc(updated)
+
+        result = utt.RewriteTester([x, y], [out, updated], include="specialize")
+        result.assert_graph(out, updated)
+
+
+class TestReadOfWriteDisjointIndices:
+    @pytest.mark.parametrize("length", [None, 5])
+    def test_increment_last_entry(self, length):
+        x = pt.dvector("x", shape=(length,))
+        v = pt.dscalar("v")
+        updated = x[-1].inc(v)
+
+        result = utt.RewriteTester(
+            [x, v],
+            [updated[::-1][0], updated[::-1][1:], updated[:-1]],
+            include=("canonicalize", "specialize"),
+        )
+        result.assert_graph(x[-1 if length is None else 4] + v, x[-2::-1], x[:-1])
+        result.assert_eval(np.arange(5.0), 0.5)
+
+    def test_scalar_write(self):
+        x = pt.dvector("x")
+        v = pt.dscalar("v")
+        updated = x[-2].set(v)
+
+        result = utt.RewriteTester(
+            [x, v],
+            [updated[:-2], updated[-3::-1], updated[-2:], updated[-1], updated[3]],
+        )
+        result.assert_graph(x[:-2], x[-3::-1], updated[-2:], x[-1], updated[3])
+        result.assert_eval(np.arange(5.0), 0.5)
+
+    def test_disjoint_on_one_axis(self):
+        x = pt.dmatrix("x")
+        i, j = pt.iscalars("i", "j")
+        updated = x[i, :3].set(1.0)
+
+        result = utt.RewriteTester(
+            [x, i, j],
+            [updated[j, 3:], updated[j, 3], updated[j, 2:]],
+            include=None,
+            custom_rewrite=local_read_of_write,
+        )
+        result.assert_graph(x[j, 3:], x[j, 3], updated[j, 2:])
+        result.assert_eval(np.arange(10.0).reshape(2, 5), 0, 0)
+
+
 class TestReadOfWriteSameIndices:
     def setup_method(self):
         mode = get_default_mode()
         self.mode = mode.including(
-            "local_read_of_write_same_indices",
+            "local_read_of_write",
         ).excluding("fusion", "fuse_indexed_into_elemwise")
 
     @pytest.mark.parametrize(
@@ -1753,9 +1864,7 @@ class TestReadOfWriteSameIndices:
             [x, v, start],
             [x[:, start:, :].set(v)[:, start:, :]],
             include=None,
-            custom_rewrite=in2out(
-                local_read_of_write_same_indices, ignore_newtrees=True
-            ),
+            custom_rewrite=in2out(local_read_of_write, ignore_newtrees=True),
         )
         result.assert_graph(pt.alloc(v, *x[:, start:, :].shape))
 
@@ -1804,7 +1913,7 @@ class TestReadOfWriteSameIndices:
 
         o = inc_subtensor(x[rows, cols], y)[rows, cols]
         result = utt.RewriteTester(
-            [x, y], [o], include=[], custom_rewrite=local_read_of_write_same_indices
+            [x, y], [o], include=[], custom_rewrite=local_read_of_write
         )
         result.assert_graph(x[rows, cols] + y)
 
@@ -1819,7 +1928,7 @@ class TestReadOfWriteSameIndices:
 
         o = inc_subtensor(x[rows, cols], y)[rows, cols]
         result = utt.RewriteTester(
-            [x, y, n], [o], include=[], custom_rewrite=local_read_of_write_same_indices
+            [x, y, n], [o], include=[], custom_rewrite=local_read_of_write
         )
         result.assert_graph(x[rows, cols] + y)
 
@@ -1835,7 +1944,7 @@ class TestReadOfWriteSameIndices:
             [x, v, mask],
             [o],
             include=[],
-            custom_rewrite=local_read_of_write_same_indices,
+            custom_rewrite=local_read_of_write,
         )
         result.assert_graph(x[mask] + v)
 
@@ -1852,7 +1961,7 @@ class TestReadOfWriteSameIndices:
         idx = pt.arange(k)
         o = inc_subtensor(x[idx], v)[idx]
         result = utt.RewriteTester(
-            [x, v, k], [o], include=[], custom_rewrite=local_read_of_write_same_indices
+            [x, v, k], [o], include=[], custom_rewrite=local_read_of_write
         )
         result.assert_graph(x[idx] + v)
 
@@ -1862,7 +1971,7 @@ class TestReadOfWriteSameIndices:
             [x, v, k],
             [o_mixed],
             include=[],
-            custom_rewrite=local_read_of_write_same_indices,
+            custom_rewrite=local_read_of_write,
         )
         result_mixed.assert_graph(o_mixed)
 
@@ -3628,3 +3737,13 @@ def test_local_convert_negative_indices():
     # TODO: If Subtensor decides to raise on make_node, this test can be removed
     rewritten_out = rewrite_graph(x[:, :, -2])
     assert equal_computations([rewritten_out], [x[:, :, -2]])
+
+
+@pytest.mark.parametrize("op", [inc_subtensor, set_subtensor])
+def test_convert_negative_write_indices(op):
+    x = pt.dmatrix("x", shape=(None, 3))
+    v = pt.dscalar("v")
+
+    result = utt.RewriteTester([x, v], [op(x[1:, -2], v)])
+    result.assert_graph(op(x[1:, 1], v))
+    result.assert_eval(np.arange(12.0).reshape(4, 3), 0.5)

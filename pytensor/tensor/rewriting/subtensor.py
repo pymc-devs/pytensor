@@ -94,7 +94,7 @@ from pytensor.tensor.subtensor import (
     slice_len,
     unflatten_index_variables,
 )
-from pytensor.tensor.type import TensorType
+from pytensor.tensor.type import TensorType, integer_dtypes
 from pytensor.tensor.variable import TensorConstant, TensorVariable
 
 
@@ -936,7 +936,7 @@ def _merge_scalar_into_slice_unsafe(inner_slice, scalar_index, dim, xshape):
     return None
 
 
-def _local_subtensor_merge_rewrite(fgraph, node, *, merge_integer_index):
+def merge_nested_subtensors(fgraph, node, *, merge_integer_index):
     """Merge ``Subtensor(Subtensor(x))`` into fewer operations.
 
     Both modes try shape-free slice+slice merges and constant-only
@@ -946,6 +946,9 @@ def _local_subtensor_merge_rewrite(fgraph, node, *, merge_integer_index):
     When *merge_integer_index* is ``True`` (``local_subtensor_merge_integer``),
     scalar-into-slice merges are additionally attempted even with symbolic
     bounds (tagged ``shape_unsafe`` because it assumes indices are in-bounds).
+
+    The gradient of x[I][J] produces nested increments. See
+    local_inc_subtensor_of_inc_subtensor for the corresponding write.
     """
 
     u, *outer_index_vars = node.inputs
@@ -968,6 +971,34 @@ def _local_subtensor_merge_rewrite(fgraph, node, *, merge_integer_index):
     except AttributeError:
         ushape = tuple(u.shape)
 
+    result = merge_basic_indices(
+        fgraph,
+        indices_inner,
+        indices_outer,
+        xshape,
+        ushape,
+        merge_integer_index=merge_integer_index,
+    )
+    if result is None:
+        return None
+    merged_inner, unmerged_outer = result
+    out = x[tuple(merged_inner)]
+    if unmerged_outer:
+        out = out[tuple(unmerged_outer)]
+
+    copy_stack_trace([node.outputs[0], u], out)
+    return [out]
+
+
+def merge_basic_indices(
+    fgraph, indices_inner, indices_outer, xshape, ushape, *, merge_integer_index
+):
+    """Compose the indices of u = x[inner] and u[outer].
+
+    Return the merged indices into x and any remaining indices into that
+    result, or None if nothing merged. Reads can keep a second indexing
+    operation. Writes require a single index into the destination.
+    """
     merged_inner = []
     unmerged_outer = []
     pos_outer = 0
@@ -1034,26 +1065,21 @@ def _local_subtensor_merge_rewrite(fgraph, node, *, merge_integer_index):
     while unmerged_outer and unmerged_outer[-1] == slice(None):
         unmerged_outer.pop()
 
-    out = x[tuple(merged_inner)]
-    if unmerged_outer:
-        out = out[tuple(unmerged_outer)]
-
-    copy_stack_trace([node.outputs[0], u], out)
-    return [out]
+    return merged_inner, unmerged_outer
 
 
 @register_canonicalize
 @register_specialize
 @node_rewriter([Subtensor])
 def local_subtensor_merge_slice(fgraph, node):
-    return _local_subtensor_merge_rewrite(fgraph, node, merge_integer_index=False)
+    return merge_nested_subtensors(fgraph, node, merge_integer_index=False)
 
 
 @register_canonicalize("shape_unsafe")
 @register_specialize("shape_unsafe")
 @node_rewriter([Subtensor])
 def local_subtensor_merge_integer(fgraph, node):
-    return _local_subtensor_merge_rewrite(fgraph, node, merge_integer_index=True)
+    return merge_nested_subtensors(fgraph, node, merge_integer_index=True)
 
 
 @register_specialize
@@ -1466,6 +1492,9 @@ def local_set_to_inc_subtensor(fgraph, node):
     Only valid when ``idx`` is duplicate-free: a dense set is last-wins while an
     inc accumulates, so duplicate indices would over-count.
 
+    Here the read feeds the write. For a read of the updated tensor,
+    see local_read_of_write.
+
     TODO FIXME: Why doesn't this apply to all `*IncSubtensor*` `Op`\s?  If it
     did this wouldn't need to also be included in the "specialize" pass.
 
@@ -1699,41 +1728,33 @@ def local_useless_subtensor(fgraph, node):
 
 
 @register_canonicalize
-@node_rewriter([Subtensor])
+@register_specialize
+@node_rewriter([Subtensor, IncSubtensor])
 def local_convert_negative_indices(fgraph, node):
-    """Convert negative indices in `Subtensor` with static length to positive indices."""
-    x, *raw_idxs = node.inputs
-    idxs = indices_from_subtensor(raw_idxs, node.op.idx_list)
-
-    new_idxs = None
-    for i, (dim_length, idx) in enumerate(zip(x.type.shape, idxs)):
-        if (
-            dim_length is None
-            or isinstance(idx, slice)
-            or not isinstance(idx, Constant)
-        ):
+    """Normalize negative integer indices on basic reads and writes with known lengths."""
+    offset = 2 if isinstance(node.op, IncSubtensor) else 1
+    inputs = None
+    for length, pos in zip(node.inputs[0].type.shape, node.op.idx_list):
+        if length is None or isinstance(pos, slice):
             continue
-
-        val = idx.data
-        if val >= 0:
+        idx = node.inputs[offset + pos]
+        if not (isinstance(idx, ScalarConstant) and idx.data < 0):
             continue
-
-        new_val = int(val) + dim_length
-        if new_val < 0:
-            # This is an invalid index, keep original to not confuse the user
+        positive = int(idx.data) + length
+        if positive < 0:
+            # Leave invalid indices alone so the original error is preserved.
             return None
+        if inputs is None:
+            inputs = list(node.inputs)
+        inputs[offset + pos] = MergeFeature.get_scalar_constant(
+            fgraph, scalar_int64, positive
+        )
 
-        if new_idxs is None:
-            new_idxs = list(idxs)
-        new_idxs[i] = MergeFeature.get_scalar_constant(fgraph, scalar_int64, new_val)
-
-    if new_idxs is None:
-        # No negative indices to convert
+    if inputs is None:
         return None
-
-    new_subtensor = x[tuple(new_idxs)]
-    copy_stack_trace(node.outputs, new_subtensor)
-    return [new_subtensor]
+    out = node.op(*inputs)
+    copy_stack_trace(node.outputs, out)
+    return [out]
 
 
 def _arange_index_to_slice(idx):
@@ -2203,9 +2224,9 @@ compile.optdb.register(
 )
 
 
-# Register old name
-@register_canonicalize("local_incsubtensor_of_allocs")
-@register_stabilize("local_incsubtensor_of_allocs")
+@register_canonicalize
+@register_stabilize
+@register_specialize
 @node_rewriter([IncSubtensor, AdvancedIncSubtensor])
 def local_incsubtensor_of_zeros(fgraph, node):
     """
@@ -2286,61 +2307,100 @@ def local_setsubtensor_of_constants(fgraph, node):
         return False
 
 
-@register_canonicalize("shape_unsafe")
 @register_specialize("shape_unsafe")
-@node_rewriter([Subtensor, AdvancedSubtensor])
-def local_read_of_write_same_indices(fgraph, node):
-    """Read of a write at the same indices: ``x[idx].set/inc(v)[idx]``.
+@node_rewriter([IncSubtensor])
+def local_inc_subtensor_of_inc_subtensor(fgraph, node):
+    """Accumulate a nested basic increment directly into the destination.
 
     .. code::
 
-        x[idx].set(v)[idx] -> v
-        x[idx].inc(v)[idx] -> x[idx] + v   (idx must be duplicate-free)
+        x[I].inc(y[J].inc(v))       -> x[I].inc(y)[K].inc(v)
+        x[start:].inc(y[-1].inc(v)) -> x[start:].inc(y)[-1].inc(v)
+        x[1:, 2:].inc(y[1:3, -1].inc(v)) -> x[1:, 2:].inc(y)[2:4, -1].inc(v)
 
-    Applies when the outer read and inner write share identical index
-    variables (``is`` check) and the same ``idx_list``.  The inc case
-    additionally requires duplicate-free indices: slices and scalar indices
-    are trivially unique, while advanced integer-array indices must be jointly
-    duplicate-free (see ``_indices_jointly_unique``).
+    K selects the entries of x[I][J] in x. This uses the same index
+    composition as local_subtensor_merge_slice and local_subtensor_merge_integer,
+    but both indices must be basic and fully composable. For an advanced
+    outer index, see local_adv_inc_subtensor_of_inc_subtensor.
 
-    Companion rewrites:
-
-    - ``local_advanced_read_of_write_constant_indices`` handles the multi-axis
-      case when read and write indices differ but are both constant.
-    - ``local_write_of_write_same_indices`` collapses nested write chains.
+    If y is zero, local_incsubtensor_of_zeros drops the first increment.
+    Tagged shape_unsafe because an out-of-bounds index in y can map to
+    an in-bounds index in x.
     """
-    if isinstance(node.op, Subtensor):
-        write_type = (IncSubtensor,)
-    else:
-        write_type = (AdvancedIncSubtensor,)
-
-    inner = node.inputs[0]
-    if not (inner.owner and isinstance(inner.owner.op, write_type)):
+    x, y, *indices = node.inputs
+    if node.op.set_instead_of_inc or not isinstance(y.owner_op, IncSubtensor):
         return None
-
-    if node.op.idx_list != inner.owner.op.idx_list:
+    if len(fgraph.clients[y]) > 1:
         return None
+    inner = y.owner.op
+    base, value, *inner_indices = y.owner.inputs
+    dest_idx = indices_from_subtensor(indices, node.op.idx_list)
+    update_idx = indices_from_subtensor(inner_indices, inner.idx_list)
 
-    x, v, *inner_idx_vars = inner.owner.inputs
-    outer_idx_vars = node.inputs[1:]
-
-    if not all(o is i for o, i in zip(outer_idx_vars, inner_idx_vars, strict=True)):
+    # Broadcasting across a selected axis would repeat the inner update.
+    if y.ndim != x.ndim - sum(not isinstance(i, slice) for i in dest_idx):
         return None
+    if any(
+        broadcastable and idx != slice(None)
+        for broadcastable, idx in zip(y.type.broadcastable, update_idx)
+    ):
+        return None
+    # Keep integer truncation and overflow at the original update.
+    if y.type.kind in "iub" and (x.dtype != y.dtype or value.dtype != y.dtype):
+        return None
+    # Setting an entry is equivalent to incrementing it only on a zero base.
+    if inner.set_instead_of_inc:
+        if (
+            get_underlying_scalar_constant_value(
+                base, elemwise=False, raise_not_constant=False
+            )
+            != 0
+        ):
+            return None
+        value = cast(value, y.dtype)
 
-    out = node.outputs[0]
+    # Two narrow indices can add up to a position outside their dtype.
+    update_idx = tuple(
+        i if isinstance(i, slice) else i.astype("int64") for i in update_idx
+    )
+    result = merge_basic_indices(
+        fgraph,
+        dest_idx,
+        update_idx,
+        shape_tuple(x),
+        shape_tuple(base),
+        merge_integer_index=True,
+    )
+    if result is None:
+        return None
+    merged, remaining = result
+    if remaining or any(
+        not isinstance(i, slice) and i.dtype not in integer_dtypes for i in merged
+    ):
+        return None
+    updated = node.op(x, base, *indices)
+    out = updated[tuple(merged)].inc(value)
+    copy_stack_trace(node.outputs, [updated, out])
+    return [out]
 
-    if inner.owner.op.set_instead_of_inc:
+
+def read_of_write_same_indices(fgraph, read, write):
+    x, v = write.inputs[:2]
+    read_inputs = read.inputs[1:]
+    out = read.outputs[0]
+
+    if write.op.set_instead_of_inc:
         r = cast(v, out.dtype)
         if not r.type.is_super(out.type):
             # Reading out.shape would retain the read being replaced and loop.
-            shape = get_simplified_shape(node.op(x, *outer_idx_vars), fgraph=fgraph)
+            shape = get_simplified_shape(read.op(x, *read_inputs), fgraph=fgraph)
             r = alloc(r, *shape)
         copy_stack_trace(out, r)
         return [r]
     else:
         # Inc case: advanced integer-array indices must be jointly duplicate-free;
         # slices and scalar indices are trivially unique.
-        indices = indices_from_subtensor(outer_idx_vars, node.op.idx_list)
+        indices = indices_from_subtensor(read_inputs, read.op.idx_list)
         if not _advanced_indices_jointly_unique(indices, fgraph):
             return None
 
@@ -2351,6 +2411,103 @@ def local_read_of_write_same_indices(fgraph, node):
         r = cast(x_at_idx + v, out.dtype)
         copy_stack_trace(out, r)
         return [r]
+
+
+def read_of_write_disjoint_indices(read, write):
+    """Skip a basic write if the read misses it on any one axis."""
+
+    def basic_indices_disjoint(a, b, length):
+        """Whether two constant basic indices provably select disjoint entries on one axis."""
+        # For a known length, range membership also detects gaps between strides.
+        if length is not None and isinstance(a, slice) != isinstance(b, slice):
+            slc, index = (a, b) if isinstance(a, slice) else (b, a)
+            index = int(index)
+            if index < 0:
+                index += length
+            return index not in range(*slc.indices(length))
+
+        # A slice includes its start and excludes its stop, even when reversed.
+        def bounds(idx):
+            if not isinstance(idx, slice):
+                idx = int(idx)
+                if length is not None and idx < 0:
+                    idx += length
+                return (idx, False), (idx, False)
+            if length is not None:
+                idx = slice(*idx.indices(length))
+            start, stop = (idx.start, False), (idx.stop, True)
+            return (
+                (stop, start)
+                if idx.step is not None and idx.step < 0
+                else (start, stop)
+            )
+
+        def before(upper, lower):
+            hi, hi_open = upper
+            lo, lo_open = lower
+            # Without a length compare only bounds counted from the same end.
+            if hi is None or lo is None or (length is None and (hi < 0) != (lo < 0)):
+                return False
+            return hi < lo or (hi == lo and (hi_open or lo_open))
+
+        a_min, a_max = bounds(a)
+        b_min, b_max = bounds(b)
+        return before(a_max, b_min) or before(b_max, a_min)
+
+    read_inputs = read.inputs[1:]
+    x, _, *write_inputs = write.inputs
+    read_indices = indices_from_subtensor(read_inputs, read.op.idx_list)
+    write_indices = indices_from_subtensor(write_inputs, write.op.idx_list)
+    for r, w, length in zip(read_indices, write_indices, x.type.shape):
+        try:
+            r = as_index_literal(r)
+            w = as_index_literal(w)
+        except NotScalarConstantError:
+            continue
+        if basic_indices_disjoint(r, w, length):
+            out = read.op(x, *read_inputs)
+            copy_stack_trace(read.outputs, out)
+            return [out]
+    return None
+
+
+@register_canonicalize("shape_unsafe")
+@register_specialize("shape_unsafe")
+@node_rewriter([Subtensor, AdvancedSubtensor])
+def local_read_of_write(fgraph, node):
+    """Simplify a read after a write at identical or disjoint indices.
+
+    .. code::
+
+        x[idx].set(v)[idx] -> v
+        x[idx].inc(v)[idx] -> x[idx] + v   (idx must be duplicate-free)
+        x[-1].inc(v)[-2::-1] -> x[-2::-1]
+        x[i, :3].set(v)[j, 3:] -> x[j, 3:]
+
+    For both basic and advanced indexing, identical indices must share
+    the same idx_list and index variables. For basic indexing, disjointness
+    on any one axis suffices to skip the write.
+
+    After an advanced write, local_slice_read_of_write handles a basic
+    slice and local_advanced_read_of_write_constant_indices handles
+    differing advanced indices, including partial overlap.
+
+    For a second write at the same indices, see local_write_of_write_same_indices.
+    For a read that feeds an advanced write, see local_set_to_inc_subtensor.
+    """
+    write = node.inputs[0].owner
+    basic = isinstance(node.op, Subtensor)
+    write_type = IncSubtensor if basic else AdvancedIncSubtensor
+    if not (write and isinstance(write.op, write_type)):
+        return None
+
+    if node.op.idx_list == write.op.idx_list and all(
+        r is w for r, w in zip(node.inputs[1:], write.inputs[2:], strict=True)
+    ):
+        return read_of_write_same_indices(fgraph, node, write)
+    if basic:
+        return read_of_write_disjoint_indices(node, write)
+    return None
 
 
 def _slice_to_arange(sl, dim_length):
@@ -2394,10 +2551,11 @@ def _slice_to_arange(sl, dim_length):
 @register_specialize("shape_unsafe")
 @node_rewriter([Subtensor])
 def local_slice_read_of_write(fgraph, node):
-    """Simplify ``x[write_idx].set/inc(v)[slices]`` when we slice the written axes.
+    """Simplify a basic slice following an advanced write.
 
-    Converts slice indices to ``arange`` on axes where the write uses advanced
-    indexing, then delegates to ``local_advanced_read_of_write_constant_indices``.
+    Convert the slice on the advanced-indexed axis to an arange and
+    delegate to local_advanced_read_of_write_constant_indices.
+    For a basic slice following a basic write, see local_read_of_write.
     """
     read_node = node
 
@@ -2470,11 +2628,10 @@ def local_advanced_read_of_write_constant_indices(fgraph, node):
     additionally requires unique joint write coords so each read coord
     matches at most one write.
 
-    Companion rewrites:
-
-    - ``local_read_of_write_same_indices`` handles the identity-check case
-      (symbolic indices allowed) for basic and advanced subtensors.
-    - ``local_write_of_write_same_indices`` collapses nested write chains.
+    local_slice_read_of_write converts a basic slice after an advanced
+    write to an advanced read and delegates here. For identical indices
+    (including symbolic ones) or disjoint basic indices, see local_read_of_write.
+    For consecutive writes, see local_write_of_write_same_indices.
     """
     inner = node.inputs[0]
     if not (inner.owner and isinstance(inner.owner.op, AdvancedIncSubtensor)):
@@ -2658,12 +2815,10 @@ def local_write_of_write_same_indices(fgraph, node):
     Typically arises from gradient accumulation or user code that writes
     then updates the same slice (e.g. Scan updates).
 
-    Companion rewrites:
-
-    - ``local_read_of_write_same_indices`` simplifies a read following a
-      write at the same indices.
-    - ``local_advanced_read_of_write_constant_indices`` handles multi-axis
-      reads with differing constant indices.
+    For a read following the first write, see local_read_of_write or
+    local_advanced_read_of_write_constant_indices. For an increment nested
+    in the value being written, see local_inc_subtensor_of_inc_subtensor
+    and local_adv_inc_subtensor_of_inc_subtensor.
     """
     # AdvancedIncSubtensor.ignore_duplicates is not a concern here:
     # the outer-set and inc+inc cases are valid regardless of duplicates,
