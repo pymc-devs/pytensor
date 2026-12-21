@@ -31,7 +31,9 @@ from pytensor.tensor.math import (
     mul,
     neg,
     reciprocal,
+    sigmoid,
     sign,
+    softplus,
     sub,
     true_div,
     variadic_add,
@@ -51,6 +53,7 @@ from pytensor.tensor.rewriting.math.basic import (
     unit_offset,
 )
 from pytensor.tensor.subtensor import _is_provably_positive
+from pytensor.tensor.type import values_eq_approx_remove_inf
 from pytensor.tensor.variable import TensorConstant
 
 
@@ -442,3 +445,32 @@ def local_exp_log_nan_switch(fgraph, node):
         old_out = node.outputs[0]
         new_out = switch(le(x, 0), x, np.asarray(np.nan, old_out.dtype))
         return [new_out]
+
+
+@register_stabilize
+@node_rewriter([log1mexp, exp, expm1])
+def local_exp_neg_softplus(fgraph, node):
+    """Simplify exponentials and log complements of negative softplus.
+
+    exp(-softplus(x)) -> sigmoid(-x)
+    expm1(-softplus(x)) -> -sigmoid(x)
+    log1mexp(-softplus(x)) -> -softplus(-x)
+    """
+    [value] = node.inputs
+    if value.owner_op != neg:
+        return None
+    [positive] = value.owner.inputs
+    if positive.owner_op != softplus:
+        return None
+
+    [x] = positive.owner.inputs
+    x = cast(x, node.out.dtype)
+    if node.op == log1mexp:
+        result = -softplus(-x)
+        result.tag.values_eq_approx = values_eq_approx_remove_inf
+    elif node.op == exp:
+        result = sigmoid(-x)
+    else:
+        result = -sigmoid(x)
+    copy_stack_trace(node.out, result)
+    return [result]
