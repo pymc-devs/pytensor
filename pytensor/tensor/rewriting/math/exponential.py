@@ -13,6 +13,7 @@ from pytensor.graph.rewriting.basic import (
 from pytensor.tensor.basic import (
     as_tensor_variable,
     cast,
+    constant,
     switch,
 )
 from pytensor.tensor.elemwise import Elemwise
@@ -23,11 +24,13 @@ from pytensor.tensor.math import (
     exp,
     expm1,
     ge,
+    gt,
     le,
     log,
     log1mexp,
     log1p,
     log1pexp,
+    lt,
     mul,
     neg,
     reciprocal,
@@ -55,6 +58,48 @@ from pytensor.tensor.rewriting.math.basic import (
 from pytensor.tensor.subtensor import _is_provably_positive
 from pytensor.tensor.type import values_eq_approx_remove_inf
 from pytensor.tensor.variable import TensorConstant
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([exp])
+def local_exp_bounds(fgraph, node):
+    """Compare the exponent directly before exp rounds to zero or one.
+
+    exp(x) > 0 -> x > -inf
+    exp(x) >= 1 -> x >= 0
+    exp(x) <= 1 -> x <= 0
+
+    ``non_negative_comparison`` handles exp(x) >= 0, exp(x) < 0 and
+    comparisons with negative constants.
+    """
+    [x] = node.inputs
+    if x.type.kind == "c":
+        return None
+
+    replacements = {}
+    for client, index in fgraph.clients[node.out]:
+        if client.op not in (ge, le, gt, lt):
+            continue
+        bound = client.inputs[1 - index]
+        if not (isinstance(bound, TensorConstant) and bound.type.kind != "c"):
+            continue
+        comparison = client.op, index
+        if client.op in (ge, le) and bound.unique_value == 1:
+            compare = ge if comparison in ((ge, 0), (le, 1)) else le
+            result = compare(x, constant(0, dtype=x.dtype))
+        elif (
+            comparison in ((gt, 0), (lt, 1))
+            and bound.unique_value == 0
+            and x.type.kind == "f"
+        ):
+            result = gt(x, constant(-np.inf, dtype=x.dtype))
+        else:
+            continue
+        replacements[client.out] = broadcast_like_elemwise(
+            result, client, fgraph=fgraph, stack_trace=True
+        )
+    return replacements or None
 
 
 @register_stabilize

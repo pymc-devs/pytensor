@@ -1,3 +1,5 @@
+import numpy as np
+
 from pytensor.graph.rewriting.basic import (
     PatternNodeRewriter,
     copy_stack_trace,
@@ -6,8 +8,9 @@ from pytensor.graph.rewriting.basic import (
 from pytensor.graph.rewriting.unify import OpPattern
 from pytensor.scalar.basic import Exp
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
-from pytensor.tensor.math import Sum, add, exp, log, sub, true_div
-from pytensor.tensor.rewriting.basic import register_stabilize
+from pytensor.tensor.math import Sum, add, exp, ge, isfinite, le, log, sub, true_div
+from pytensor.tensor.rewriting.basic import broadcast_like_elemwise, register_stabilize
+from pytensor.tensor.rewriting.math.basic import inclusive_scalar_bound
 from pytensor.tensor.special import (
     LogSoftmax,
     LogSumExp,
@@ -101,6 +104,42 @@ local_log_softmax_from_logsumexp = PatternNodeRewriter(
     name="local_log_softmax_from_logsumexp",
 )
 register_stabilize(local_log_softmax_from_logsumexp)
+
+
+@register_stabilize
+@node_rewriter([Softmax])
+def local_softmax_bounds(fgraph, node):
+    """Test both bounds using the softmax maximum.
+
+    softmax(x) >= 0 -> isfinite(max(x))
+    softmax(x) <= 1 -> isfinite(max(x))
+
+    Take the maximum over the softmax axes with ``keepdims=True`` and
+    broadcast the result to the original comparison shape.
+    """
+    [x] = node.inputs
+    if x.type.kind != "f":
+        return None
+
+    valid = None
+    replacements = {}
+    for client, _ in fgraph.clients[node.out]:
+        if client.op not in (ge, le):
+            continue
+        bound = inclusive_scalar_bound(client.out)
+        if bound is None:
+            continue
+        _, threshold, lower = bound
+        if threshold != (0 if lower else 1):
+            continue
+        if valid is None:
+            # A finite maximum allows masked -inf logits. A NaN or infinite maximum
+            # makes the entire slice NaN. Match Softmax's initial for empty slices.
+            valid = isfinite(x.max(axis=node.op.axis, keepdims=True, initial=-np.inf))
+        replacements[client.out] = broadcast_like_elemwise(
+            valid, client, fgraph=fgraph, stack_trace=True
+        )
+    return replacements or None
 
 
 @register_stabilize("symbolic_op_recognition", "fast_compile")
