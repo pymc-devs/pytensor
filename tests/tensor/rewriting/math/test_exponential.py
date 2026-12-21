@@ -62,6 +62,33 @@ def test_exp_bounds(dtype):
     result.assert_allclose([data], [data > -np.inf] * 2 + [data >= 0, data <= 0])
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "original, complement, tail, prob",
+    [
+        (pt.gammainc, pt.gammaincc, 50.0, 51 * np.exp(-50)),
+        (pt.gammaincc, pt.gammainc, 1e-10, 5e-21),
+    ],
+    ids=["upper", "lower"],
+)
+def test_gammainc_complement(dtype, original, complement, tail, prob):
+    a = pt.vector("a", dtype=dtype)
+    x = pt.vector("x", dtype=dtype)
+    p = original(a, x)
+    q = complement(a, x)
+    outputs = [1 - p, 1 + (-p), log(1 - p), log1p(-p), log1mexp(log(p))]
+    result = RewriteTester([a, x], outputs, include=("canonicalize", "stabilize"))
+    result.assert_graph(q, q, log(q), log(q), log(q), strict_dtype=True)
+
+    # At shape 2 the upper tail is (1 + x) * exp(-x) and the lower tail
+    # is x**2 / 2 to leading order near zero. The opposite tail rounds to 1.
+    result.assert_allclose(
+        [np.array([2], dtype=dtype), np.array([tail], dtype=dtype)],
+        [[prob]] * 2 + [[np.log(prob)]] * 3,
+        rtol=1e-6,
+    )
+
+
 def test_log_sqrt():
     x = pt.tensor("x", shape=(None, None))
     result = RewriteTester(
@@ -980,6 +1007,20 @@ class TestNanGuards:
 
 
 class TestExpLogSwitch:
+    def test_log1mexp_gamma_tail(self):
+        x = pt.dscalar("x")
+        a = pt.dscalar("a")
+        log_cdf = switch(x < 0, -np.inf, log(pt.gammainc(a, x)))
+        result = RewriteTester(
+            [a, x], [log1mexp(log_cdf)], include=("canonicalize", "stabilize")
+        )
+        result.assert_graph(switch(x < 0, -0.0, log(pt.gammaincc(a, x))))
+
+        a, x = result.rewr_fg.inputs
+        [log_sf] = result.rewr_fg.outputs
+        fn = function([a, x], [log_sf, pt.grad(log_sf, x)], mode=get_mode("FAST_RUN"))
+        np.testing.assert_allclose(fn(2, 50), [np.log(51) - 50, -50 / 51])
+
     def test_log1mexp_log1p_neg(self):
         p = pt.dvector("p")
         in_support = pt.vector("in_support", dtype="bool")

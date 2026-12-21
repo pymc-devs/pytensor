@@ -23,6 +23,8 @@ from pytensor.tensor.math import (
     eq,
     exp,
     expm1,
+    gammainc,
+    gammaincc,
     ge,
     gt,
     invert,
@@ -456,6 +458,45 @@ def local_exp_log(fgraph, node):
             return None
     copy_stack_trace(node.out, result)
     return [result]
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([sub, add, log1p, log1mexp])
+def local_gammainc_complement(fgraph, node):
+    """Evaluate the complementary regularized gamma function directly.
+
+    For P = gammainc(a, x) and Q = gammaincc(a, x), replace 1 - P with Q
+    and both log1p(-P) and log1mexp(log(P)) with log(Q), and vice versa.
+    """
+    logarithmic = node.op in (log1p, log1mexp)
+    if logarithmic:
+        [arg] = node.inputs
+        if arg.owner_op != (neg if node.op == log1p else log):
+            return None
+        [p] = arg.owner.inputs
+    else:
+        match unit_offset(node.out):
+            case p, -1, 1:
+                pass
+            case p, 1, 1 if p.owner_op == neg:
+                [p] = p.owner.inputs
+            case _:
+                return None
+
+    if p.owner_op == gammainc:
+        complement = gammaincc
+    elif p.owner_op == gammaincc:
+        complement = gammainc
+    else:
+        return None
+
+    result = complement(*p.owner.inputs)
+    if logarithmic:
+        # Avoid -inf when P rounds to one. For tiny P (e.g. small x), log(Q)
+        # can round to zero. Dedicated log-gamma tail Ops could preserve both tails.
+        result = log(result)
+    return [broadcast_like_elemwise(result, node, fgraph=fgraph, stack_trace=True)]
 
 
 @register_stabilize
