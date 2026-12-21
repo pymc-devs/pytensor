@@ -144,6 +144,35 @@ def test_sigmoid_complement_signed_integer_wraparound():
     result.assert_allclose([values], [[1.0, 0.0]])
 
 
+def test_sigmoid_upper_bound():
+    x = pt.dvector("x")
+    p = pt.sigmoid(x)
+    one = np.array([1.0])
+    almost_one = np.nextafter(one, 0)
+    outputs = [p >= 0, p <= 1, pt.ge(one, p), p < almost_one, p >= one]
+
+    result = RewriteTester([x], outputs, include=STABILIZATION_PASSES)
+    valid = ~pt.isnan(x)
+    result.assert_graph(valid, valid, valid, p < almost_one, p >= one)
+
+    result.assert_eval(np.array([-np.inf, 0, 1000, np.inf, np.nan]))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_sigmoid_strict_bounds(dtype):
+    x = pt.vector("x", dtype=dtype)
+    p = pt.sigmoid(x)
+    outputs = [p > 0, pt.lt(0, p), p < 1, pt.gt(1, p)]
+
+    result = RewriteTester([x], outputs, include=STABILIZATION_PASSES)
+    lower = x > np.array([-np.inf], dtype=dtype)
+    upper = x < np.array([np.inf], dtype=dtype)
+    result.assert_graph(lower, lower, upper, upper, strict_dtype=True)
+
+    data = np.array([-np.inf, -1000, 0, 1000, np.inf, np.nan], dtype=dtype)
+    result.assert_allclose([data], [data > -np.inf] * 2 + [data < np.inf] * 2)
+
+
 def test_sigmoid_logit():
     """Cancel a sigmoid applied to a logit."""
     x = pt.fmatrix("x")
