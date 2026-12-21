@@ -27,15 +27,14 @@ from pytensor.link.numba.dispatch.vectorize_codegen import (
     NO_INDEXED_INPUTS,
     NO_INDEXED_OUTPUTS,
     NO_REDUCE_OUTPUTS,
-    NO_SIZE,
     _jit_options,
     _vectorized,
     encode_literals,
+    static_output_shape,
 )
 from pytensor.link.utils import (
     compile_function_src,
 )
-from pytensor.tensor import get_vector_length
 from pytensor.tensor.random.op import RandomVariable, RandomVariableWithCoreShape
 from pytensor.tensor.random.utils import custom_rng_deepcopy
 from pytensor.tensor.type_other import NoneTypeT
@@ -417,8 +416,6 @@ def numba_funcify_RandomVariable_core(op: RandomVariable, **kwargs):
 
 @register_funcify_and_cache_key(RandomVariableWithCoreShape)
 def numba_funcify_RandomVariable(op: RandomVariableWithCoreShape, node, **kwargs):
-    core_shape = node.inputs[0]
-
     [rv_node] = op.fgraph.apply_nodes
     rv_op: RandomVariable = rv_node.op
 
@@ -444,10 +441,10 @@ def numba_funcify_RandomVariable(op: RandomVariableWithCoreShape, node, **kwargs
         case core_rv_fn:
             core_cache_key = "__None__"
 
-    size = rv_op.size_param(rv_node)
+    core_shape, _, size, *_ = node.inputs
+    if isinstance(size.type, NoneTypeT):
+        size = None
     dist_params = rv_op.dist_params(rv_node)
-    size_len = None if isinstance(size.type, NoneTypeT) else get_vector_length(size)
-    core_shape_len = get_vector_length(core_shape)
     inplace = rv_op.inplace
 
     core_op_fn = core_rv_fn
@@ -461,6 +458,9 @@ def numba_funcify_RandomVariable(op: RandomVariableWithCoreShape, node, **kwargs
     )
     output_bc_patterns = encode_literals(
         (rv_node.outputs[1].type.broadcastable[:batch_ndim],)
+    )
+    output_shapes = encode_literals(
+        (static_output_shape(node.outputs[1], batch_ndim, core_shape, size),)
     )
     output_dtypes = encode_literals((rv_node.default_output().type.dtype,))
     inplace_pattern = encode_literals(())
@@ -485,10 +485,9 @@ def numba_funcify_RandomVariable(op: RandomVariableWithCoreShape, node, **kwargs
                 True,  # allow_core_scalar
                 (rng,),
                 dist_params,
-                (numba_ndarray.to_fixed_tuple(core_shape, core_shape_len),),
-                NO_SIZE
-                if size_len is None
-                else numba_ndarray.to_fixed_tuple(size, size_len),
+                output_shapes,
+                (core_shape,),
+                size,
                 NO_INDEXED_INPUTS,
                 NO_INDEXED_OUTPUTS,
                 NO_REDUCE_OUTPUTS,
@@ -508,8 +507,8 @@ def numba_funcify_RandomVariable(op: RandomVariableWithCoreShape, node, **kwargs
             type(rv_op),
             random_rv_cache_version,
             tuple(rv_op._props_dict().items()),  # type: ignore[attr-defined]
-            size_len,
-            core_shape_len,
+            size is None,
+            output_shapes,
             input_bc_patterns,
             output_bc_patterns,
             core_cache_key,

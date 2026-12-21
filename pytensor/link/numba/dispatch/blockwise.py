@@ -2,10 +2,7 @@ from hashlib import sha256
 from typing import cast
 
 from numba.core.extending import overload
-from numba.np.unsafe.ndarray import to_fixed_tuple
 
-from pytensor.link.numba.cache import compile_numba_function_src
-from pytensor.link.numba.dispatch import basic as numba_basic
 from pytensor.link.numba.dispatch.basic import (
     numba_funcify_and_cache_key,
     register_funcify_and_cache_key,
@@ -18,8 +15,9 @@ from pytensor.link.numba.dispatch.vectorize_codegen import (
     _jit_options,
     _vectorized,
     encode_literals,
+    static_output_shape,
 )
-from pytensor.tensor import TensorVariable, get_vector_length
+from pytensor.tensor import TensorVariable
 from pytensor.tensor.blockwise import Blockwise, BlockwiseWithCoreShape
 
 
@@ -29,8 +27,6 @@ def numba_funcify_Blockwise(op: BlockwiseWithCoreShape, node, **kwargs):
     blockwise_op: Blockwise = blockwise_node.op
     core_op = blockwise_op.core_op
     nin = len(blockwise_node.inputs)
-    nout = len(blockwise_node.outputs)
-    core_shapes_len = tuple(get_vector_length(sh) for sh in node.inputs[nin:])
 
     core_node = blockwise_op._create_dummy_core_node(
         cast(tuple[TensorVariable], node.inputs[:nin]),
@@ -52,23 +48,14 @@ def numba_funcify_Blockwise(op: BlockwiseWithCoreShape, node, **kwargs):
     output_bc_patterns = encode_literals(
         tuple(out.type.broadcastable[:batch_ndim] for out in node.outputs)
     )
-    output_dtypes = encode_literals(tuple(out.type.dtype for out in node.outputs))
-    inplace_pattern = encode_literals(())
-
-    # Numba does not allow a tuple generator in the Jitted function so we have to compile a helper to convert core_shapes into tuples
-    # Alternatively, add an Op that converts shape vectors into tuples, like we did for JAX
-    src = "def to_tuple(core_shapes): return ("
-    for i in range(nout):
-        src += f"to_fixed_tuple(core_shapes[{i}], {core_shapes_len[i]}),"
-    src += ")"
-
-    to_tuple = numba_basic.numba_njit(
-        compile_numba_function_src(
-            src,
-            "to_tuple",
-            global_env={"to_fixed_tuple": to_fixed_tuple},
+    output_shapes = encode_literals(
+        tuple(
+            static_output_shape(out, batch_ndim, core_shape)
+            for out, core_shape in zip(node.outputs, node.inputs[nin:], strict=True)
         )
     )
+    output_dtypes = encode_literals(tuple(out.type.dtype for out in node.outputs))
+    inplace_pattern = encode_literals(())
 
     def blockwise(*inputs_and_core_shapes):
         raise NotImplementedError(
@@ -82,7 +69,6 @@ def numba_funcify_Blockwise(op: BlockwiseWithCoreShape, node, **kwargs):
                 inputs_and_core_shapes[:nin],
                 inputs_and_core_shapes[nin:],
             )
-            tuple_core_shapes = to_tuple(core_shapes)
             return _vectorized(
                 core_op_fn,
                 input_bc_patterns,
@@ -92,7 +78,8 @@ def numba_funcify_Blockwise(op: BlockwiseWithCoreShape, node, **kwargs):
                 False,  # allow_core_scalar
                 (),  # constant_inputs
                 inputs,
-                tuple_core_shapes,
+                output_shapes,
+                core_shapes,
                 NO_SIZE,
                 NO_INDEXED_INPUTS,
                 NO_INDEXED_OUTPUTS,
@@ -116,6 +103,7 @@ def numba_funcify_Blockwise(op: BlockwiseWithCoreShape, node, **kwargs):
                     tuple(blockwise_op.destroy_map.items()),
                     blockwise_op.signature,
                     input_bc_patterns,
+                    output_shapes,
                     core_op_key,
                     blockwise_cache_version,
                 ),
