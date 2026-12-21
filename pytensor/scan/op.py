@@ -879,7 +879,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         truncate_gradient: int = -1,
         name: str | None = None,
         profile: str | bool | None = None,
-        allow_gc: bool = True,
+        allow_gc: bool | None = None,
         strict: bool = True,
     ):
         r"""
@@ -963,7 +963,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         self.truncate_gradient = truncate_gradient
         self.name = name
         self.profile = profile
-        self.allow_gc = allow_gc
+        self.allow_gc = config.scan__allow_gc if allow_gc is None else allow_gc
         self.strict = strict
         self.mode = mode
 
