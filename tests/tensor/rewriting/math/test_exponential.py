@@ -257,6 +257,17 @@ def test_local_mul_exp_to_exp_add():
     assert isinstance(graph[0].inputs[0], TensorConstant)
 
 
+def test_shared_exponentials():
+    x, y, z, w = pt.dscalars("x", "y", "z", "w")
+    a, b = exp(x), exp(y)
+    product = y * exp(w)
+    shared = [a * b, a / b, y / a, pt.reciprocal(a), product / b, product, a, b]
+    outputs = [*shared, a * exp(z)]
+
+    result = RewriteTester([x, y, z, w], outputs, include="specialize")
+    result.assert_graph(*shared, exp(x + z))
+
+
 def test_local_div_exp_to_mul_exp():
     x, y = pt.dscalars("x", "y")
     z = pt.fscalar("z")

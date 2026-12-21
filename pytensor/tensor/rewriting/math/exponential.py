@@ -275,6 +275,7 @@ def local_mul_exp_to_exp_add(fgraph, node):
     """Combine exponentials across a product or quotient.
 
     For example, ``a * exp(x) / (exp(y) * z)`` becomes ``a * exp(x - y) / z``.
+    Combine only when at least one original exponential disappears.
     """
     # Canonicalization flattens each side. Collect exponents separately so
     # only those from the denominator are subtracted.
@@ -284,17 +285,33 @@ def local_mul_exp_to_exp_add(fgraph, node):
     for factors, args, rest in ((num, positive, new_num), (den, negative, new_den)):
         for factor in factors:
             if factor.owner_op == exp and factor.owner.inputs[0].type.kind not in "ub":
-                args.append(factor.owner.inputs[0])
+                args.append(factor)
             else:
                 rest.append(factor)
 
     if len(positive) + len(negative) < 2:
         return None
 
+    # A quotient can also remove unshared products on either side.
+    removed_nodes = {node}
+    if node.op == true_div:
+        removed_nodes.update(
+            side.owner
+            for side in node.inputs
+            if side.owner_op == mul and len(fgraph.clients[side]) == 1
+        )
+
+    # Repeated uses in the same product disappear together.
+    if not any(
+        all(client in removed_nodes for client, _ in fgraph.clients[factor])
+        for factor in positive + negative
+    ):
+        return None
+
     # If all exponentials are in the denominator, keep exp(sum) there.
-    exponent = variadic_add(*(positive or negative))
+    exponent = variadic_add(*(f.owner.inputs[0] for f in positive or negative))
     if positive and negative:
-        exponent -= variadic_add(*negative)
+        exponent -= variadic_add(*(f.owner.inputs[0] for f in negative))
     (new_num if positive else new_den).append(exp(exponent))
 
     # Keep unmatched factors on their original side and drop empty denominators.
@@ -310,6 +327,7 @@ def local_div_exp_to_mul_exp(fgraph, node):
     """Replace ``A / exp(B)`` with ``A * exp(-B)``.
 
     Also simplify ``reciprocal(exp(B))`` to ``exp(-B)``.
+    Keep the division if another client needs the original exponential.
 
     Multiplication is generally cheaper than division and the resulting
     ``exp(-B)`` may fuse with other exponentials via
@@ -319,8 +337,10 @@ def local_div_exp_to_mul_exp(fgraph, node):
     # A reciprocal may have widened the exponential to the division's dtype.
     match denom.owner_op_and_inputs:
         case Elemwise(ps.Cast()), inner if np.can_cast(inner.dtype, denom.dtype):
+            if len(fgraph.clients[denom]) > 1:
+                return None
             denom = inner
-    if denom.owner_op != exp:
+    if not (denom.owner_op == exp and len(fgraph.clients[denom]) == 1):
         return None
 
     [exp_arg] = denom.owner.inputs
