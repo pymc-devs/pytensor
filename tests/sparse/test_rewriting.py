@@ -5,18 +5,18 @@ import scipy as sp
 import pytensor
 import pytensor.sparse.math as smath
 from pytensor import sparse
-from pytensor.compile.mode import Mode, get_default_mode
+from pytensor.compile.mode import get_default_mode
 from pytensor.configdefaults import config
 from pytensor.graph.rewriting.basic import in2out
 from pytensor.link.numba import NumbaLinker
 from pytensor.sparse.rewriting import (
+    CSMGradC,
     SamplingDotCSR,
     local_sampling_dot_csr,
     sampling_dot_csr,
     sd_csc,
 )
 from pytensor.tensor.basic import as_tensor_variable
-from pytensor.tensor.math import sum as pt_sum
 from pytensor.tensor.shape import shape, specify_shape
 from pytensor.tensor.type import ivector, matrix, vector
 from tests import unittest_tools as utt
@@ -45,32 +45,40 @@ def test_local_csm_properties_csm():
         f(v.data, v.indices, v.indptr, v.shape)
 
 
-@pytest.mark.skip(reason="Rewrite disabled as it don't support unsorted indices")
-@pytest.mark.skipif(
-    not pytensor.config.cxx, reason="G++ not available, so we need to skip this test."
-)
-def test_local_csm_grad_c():
-    data = vector()
-    indices, indptr, shape = (ivector(), ivector(), ivector())
-    mode = get_default_mode()
+@pytest.mark.skipif(not config.cxx, reason="Requires a C++ compiler")
+@pytest.mark.parametrize("format", ["csr", "csc"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_local_csm_grad_c(format, dtype):
+    data = vector(dtype=dtype)
+    indices, indptr, shape = ivector(), ivector(), ivector()
+    x = sparse.CSM(format)(data, indices, indptr, shape)
+    g = sparse.matrix(format, dtype=dtype)
+    f = pytensor.function(
+        [data, indices, indptr, shape, g], pytensor.pullback(x, data, g), mode="CVM"
+    )
+    assert any(isinstance(node.op, CSMGradC) for node in f.maker.fgraph.toposort())
 
-    if pytensor.config.mode == "FAST_COMPILE":
-        mode = Mode(linker="c|py", optimizer="fast_compile")
+    # Both patterns contain duplicates and unsorted indices. The second
+    # segment is empty in x and the last segment is empty in g.
+    grad = sp.sparse.csr_matrix(
+        (np.array([1, 2, 3, 7, 8], dtype=dtype), [4, 2, 4, 1, 3], [0, 3, 5, 5]),
+        shape=(3, 5),
+    )
+    if format == "csc":
+        grad = grad.T
 
-    mode = mode.including("specialize", "local_csm_grad_c")
-    for CS, cast in [
-        (sparse.CSC, sp.sparse.csc_matrix),
-        (sparse.CSR, sp.sparse.csr_matrix),
-    ]:
-        cost = pt_sum(sparse.DenseFromSparse()(CS(data, indices, indptr, shape)))
-        f = pytensor.function(
-            [data, indices, indptr, shape], pytensor.grad(cost, data), mode=mode
-        )
-        assert not any(
-            isinstance(node.op, sparse.CSMGrad) for node in f.maker.fgraph.toposort()
-        )
-        v = cast(random_lil((10, 40), config.floatX, 3))
-        f(v.data, v.indices, v.indptr, v.shape)
+    # Shape and indices can be non-contiguous symbolic inputs.
+    shape_val = np.repeat(np.asarray(grad.shape, dtype="int32"), 2)[::2]
+    result = f(
+        np.arange(6, dtype=dtype),
+        np.array([1, 4, 2, 4, 0, 4], dtype="int32")[::-1],
+        np.array([0, 4, 4, 6], dtype="int32"),
+        shape_val,
+        grad,
+    )
+    np.testing.assert_array_equal(
+        result, np.array([4, 0, 4, 2, 0, 0], dtype=dtype), strict=True
+    )
 
 
 @pytest.mark.skipif(
