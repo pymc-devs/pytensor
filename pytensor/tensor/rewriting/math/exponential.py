@@ -421,6 +421,17 @@ def local_log_expm1(fgraph, node):
             return [result]
 
 
+def exp_product(value):
+    """Return x and c for either order of the factors in c * exp(x)."""
+    match value.owner_op_and_inputs:
+        case Elemwise(ps.Mul()), left, right:
+            if left.owner_op == exp:
+                return left.owner.inputs[0], right
+            if right.owner_op == exp:
+                return right.owner.inputs[0], left
+    return None
+
+
 @register_canonicalize
 @register_stabilize
 @register_specialize
@@ -429,6 +440,10 @@ def local_exp_log(fgraph, node):
     """Simplify exp and log compositions that need no new domain guard.
 
     log(exp(x)) -> x
+    log(c * exp(x)) -> log(c) + x
+    log(exp(x) / c) -> x - log(c)
+    log(c / exp(x)) -> log(c) - x
+    log(c * exp(x) / d) -> x + log(c / d)
     log1p(expm1(x)) -> x
     exp(softplus(x)) -> 1 + exp(x)
     expm1(softplus(x)) -> exp(x)
@@ -445,6 +460,21 @@ def local_exp_log(fgraph, node):
             # log(exp(x)) -> x and log1p(expm1(x)) -> x
             [x] = value.owner.inputs
             result = cast(x, dtype)
+        case ps.Log(), ps.Mul() if factors := exp_product(value):
+            x, c = factors
+            result = log(cast(c, dtype)) + cast(x, dtype)
+        case ps.Log(), ps.TrueDiv():
+            num, den = value.owner.inputs
+            if num.owner_op == exp:
+                result = cast(num.owner.inputs[0], dtype) - log(cast(den, dtype))
+            elif den.owner_op == exp:
+                result = log(cast(num, dtype)) - cast(den.owner.inputs[0], dtype)
+            elif factors := exp_product(num):
+                # Keep the quotient together since c and den can both be negative.
+                x, c = factors
+                result = cast(x, dtype) + log(cast(c, dtype) / cast(den, dtype))
+            else:
+                return None
         case ps.Exp(), ps_math.Softplus():
             # exp(softplus(x)) -> 1 + exp(x)
             [x] = value.owner.inputs

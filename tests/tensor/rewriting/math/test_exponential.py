@@ -652,6 +652,50 @@ class TestExpLog:
         ]
         assert len(ops_graph) == 0
 
+    def test_log_exp_product_and_division(self):
+        x = pt.dvector("x")
+        c = pt.dscalar("c")
+        outputs = [log(c * exp(x)), log(exp(x) * c), log(exp(x) / c)]
+
+        result = RewriteTester([x, c], outputs, include=("canonicalize", "stabilize"))
+        expected = log(c[None]) + x
+        result.assert_graph(expected, expected, x - log(c[None]))
+
+        data = np.array([-1000.0, 0.0, 1000.0])
+        expected = np.log(2.0) + data
+        result.assert_allclose([data, 2.0], [expected, expected, data - np.log(2.0)])
+        result.assert_allclose([data, 0.0], [-np.inf, -np.inf, np.inf])
+        result.assert_allclose([data, -2.0], [np.nan, np.nan, np.nan])
+
+    def test_log_shared_exp_denominator(self):
+        x = pt.dvector("x")
+        c = pt.dscalar("c")
+        scale = exp(x)
+        outputs = [log(c / scale), scale]
+
+        result = RewriteTester([x, c], outputs, include=("canonicalize", "stabilize"))
+        result.assert_graph(log(c[None]) - x, scale)
+
+        values = np.array([-1000.0, 0.0, 1000.0])
+        expected_scale = [0.0, 1.0, np.inf]
+        result.assert_allclose([values, 2.0], [np.log(2.0) - values, expected_scale])
+        result.assert_allclose([values, 0.0], [-np.inf, expected_scale])
+        result.assert_allclose([values, -2.0], [np.nan, expected_scale])
+
+    def test_log_exp_product_over_divisor(self):
+        x = pt.dscalar("x")
+        a, d = pt.dvectors("a", "d")
+        outputs = [log(a * exp(x) / d), log(exp(x) * a / d)]
+
+        result = RewriteTester(
+            [x, a, d], outputs, include=("canonicalize", "stabilize")
+        )
+        expected = x[None] + log(a / d)
+        result.assert_graph(expected, expected)
+
+        with np.errstate(invalid="ignore"):
+            result.assert_eval(0.5, [2.0, -2.0, 2.0, -2.0], [3.0, -3.0, -3.0, 3.0])
+
     @pytest.mark.parametrize("dtype", ["float32", "int32"])
     def test_log1p_expm1(self, exp_log_mode, dtype):
         # log1p(expm1(x)) -> x

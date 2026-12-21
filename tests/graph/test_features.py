@@ -66,15 +66,16 @@ def test_full_history():
     history.end()
     assert equal_computations(fg.outputs, [pt.special.log_softmax(x, axis=None)])
 
+    before_final = x - pt.logsumexp(x, keepdims=True)
     history.prev()
-    assert equal_computations(fg.outputs, [pt.log(pt.special.softmax(x, axis=None))])
+    assert equal_computations(fg.outputs, [before_final])
 
     for i in range(10):
         history.prev()
     assert equal_computations(fg.outputs, [out])
 
-    history.goto(2)
-    assert equal_computations(fg.outputs, [pt.log(pt.special.softmax(x, axis=None))])
+    history.goto(3)
+    assert equal_computations(fg.outputs, [before_final])
 
     for i in range(10):
         history.next()
