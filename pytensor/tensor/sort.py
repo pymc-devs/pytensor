@@ -111,27 +111,51 @@ class SortOp(Op):
 def sort(
     a, axis=-1, kind: KIND | None = None, order=None, *, stable: bool | None = None
 ):
-    """
+    """Sort a tensor in ascending order along an axis.
 
     Parameters
     ----------
-    a: TensorVariable
-        Tensor to be sorted
-    axis: int, optional
-        Axis along which to sort. If None, the array is flattened before
-        sorting. Must be a constant.
-    kind: {'quicksort', 'mergesort', 'heapsort' 'stable'}, optional
-        Sorting algorithm. Default is 'quicksort' unless stable is defined.
-    order: list, optional
-        For compatibility with numpy sort signature. Cannot be specified.
-    stable: bool, optional
-        Same as specifying kind = 'stable'. Cannot be specified at the same time as kind
+    a : tensor_like
+        Input tensor.
+    axis : int, TensorVariable or None, default -1
+        Axis to sort along, known when the graph is built. Negative axes
+        count from the end. Use ``None`` to flatten the input before sorting.
+    kind : {'quicksort', 'mergesort', 'heapsort', 'stable'}, optional
+        Sorting algorithm. Defaults to ``'quicksort'`` unless ``stable=True``.
+        Algorithm support depends on the backend; Numba only supports
+        ``'quicksort'`` for this function.
+    order : None, optional
+        For NumPy compatibility. Must be ``None``.
+    stable : bool, optional
+        ``True`` is equivalent to ``kind='stable'``. Do not pass ``kind``
+        together with ``stable``.
 
     Returns
     -------
-    array
-        A sorted copy of an array.
+    sorted_a : TensorVariable
+        Sorted values with the same dtype and shape as ``a``, except that
+        ``axis=None`` returns a vector.
 
+    See Also
+    --------
+    argsort : Return the indices that would sort the input.
+
+    Examples
+    --------
+    Compare sorting each row with sorting all elements together.
+
+    .. testcode::
+
+        import pytensor
+        import pytensor.tensor as pt
+
+        a = pt.lmatrix("a")
+        sort_rows_and_flattened = pytensor.function(
+            [a], [pt.sort(a), pt.sort(a, axis=None)]
+        )
+        rows, flattened = sort_rows_and_flattened([[3, 1], [4, 2]])
+        assert rows.tolist() == [[1, 3], [2, 4]]
+        assert flattened.tolist() == [1, 2, 3, 4]
     """
     kind = _parse_sort_args(kind, order, stable)
     a = as_tensor_variable(a)
@@ -195,14 +219,55 @@ class ArgSortOp(Op):
 def argsort(
     a, axis=-1, kind: KIND | None = None, order=None, stable: bool | None = None
 ):
-    """
-    Returns the indices that would sort an array.
+    """Return the indices that would sort a tensor in ascending order.
 
-    Perform an indirect sort along the given axis using the algorithm
-    specified by the kind keyword.  It returns an array of indices of
-    the same shape as a that index data along the given axis in sorted
-    order.
+    Parameters
+    ----------
+    a : tensor_like
+        Input tensor.
+    axis : int, TensorVariable or None, default -1
+        Axis to sort along, known when the graph is built. Negative axes
+        count from the end. Use ``None`` for indices into the flattened input.
+    kind : {'quicksort', 'mergesort', 'heapsort', 'stable'}, optional
+        Sorting algorithm. Defaults to ``'quicksort'`` unless ``stable=True``.
+    order : None, optional
+        For NumPy compatibility. Must be ``None``.
+    stable : bool, optional
+        ``True`` requests that equal values keep their original order, and is
+        equivalent to ``kind='stable'``. Do not pass ``kind`` together with
+        ``stable``.
 
+    Returns
+    -------
+    indices : TensorVariable
+        Symbolic ``int64`` tensor of indices along the selected axis, with
+        the same shape as ``a``. When ``axis=None``, the result is a vector.
+
+    See Also
+    --------
+    sort : Return the sorted values instead of indices.
+
+    Notes
+    -----
+    Numba supports ``'quicksort'`` and ``'mergesort'``; use ``'mergesort'``
+    for stable sorting with Numba. JAX and PyTorch request a stable sort
+    only for ``kind='stable'`` (or ``stable=True``). MLX ignores ``kind``.
+    JAX can return ``int32`` indices when 64-bit types are disabled.
+
+    Examples
+    --------
+    Use ``FAST_COMPILE`` to preserve the input order within ties with
+    ``stable=True``.
+
+    .. testcode::
+
+        import pytensor
+        import pytensor.tensor as pt
+
+        priority = pt.lvector("priority")
+        indices = pt.argsort(priority, stable=True)
+        stable_order = pytensor.function([priority], indices, mode="FAST_COMPILE")
+        assert stable_order([2, 1, 2, 1]).tolist() == [1, 3, 0, 2]
     """
     kind = _parse_sort_args(kind, order, stable)
     a = as_tensor_variable(a)
