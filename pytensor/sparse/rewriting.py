@@ -960,25 +960,31 @@ register_specialize(local_usmm_csx, "cxx_only")
 
 
 class CSMGradC(_NoPythonCOp):
-    __props__ = ()
+    __props__ = ("format",)
 
-    def make_node(self, a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr, b_dim):
+    def __init__(self, format):
+        self.format = format
+
+    def make_node(self, a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr):
         return Apply(
             self,
-            [a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr, b_dim],
+            [a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr],
             [b_val.type()],
         )
 
     def c_code(self, node, name, inputs, outputs, sub):
-        # retrieve dtype number
-        (a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr, _b_dim) = inputs
+        a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr = inputs
         (z,) = outputs
         typenum_z = node.outputs[0].type.dtype_specs()[2]
         if node.inputs[0].type.dtype in ("complex64", "complex128"):
             raise NotImplementedError("Complex types are not supported for a_val")
-        if node.inputs[3].type.dtype in ("complex64", "complex128"):
+        if node.inputs[4].type.dtype in ("complex64", "complex128"):
             raise NotImplementedError("Complex types are not supported for b_val")
 
+        # CSR stores rows (major axis) with column indices (minor axis).
+        # CSC stores columns (major axis) with row indices (minor axis).
+        major_axis = 0 if self.format == "csr" else 1
+        minor_axis = 1 - major_axis
         fail = sub["fail"]
         return f"""
         if (PyArray_NDIM({a_val}) != 1) {{PyErr_SetString(PyExc_NotImplementedError, "rank(a_val) != 1"); {fail};}}
@@ -1018,12 +1024,8 @@ class CSMGradC(_NoPythonCOp):
         }}
 
         {{
-            // sparse array has size MxK, dense KxN, output MxN
             npy_intp M = PyArray_DIMS({a_ptr})[0] - 1;
-            npy_intp a_dim_0 = ((npy_int32 *)PyArray_DATA({a_dim}))[0];
-            npy_intp a_dim_1 = ((npy_int32 *)PyArray_DATA({a_dim}))[1];
-
-            npy_intp sp_dim = (M == a_dim_0)?a_dim_1:a_dim_0;
+            npy_intp sp_dim = *(npy_int32 *)PyArray_GETPTR1({a_dim}, {minor_axis});
 
             // strides tell you how many bytes to skip to go to next column/row entry
             npy_intp Sz = PyArray_STRIDES({z})[0] / PyArray_ITEMSIZE({z});
@@ -1077,20 +1079,17 @@ class CSMGradC(_NoPythonCOp):
         """
 
     def c_code_cache_version(self):
-        return (4,)
+        return (5,)
 
 
-csm_grad_c = CSMGradC()
-
-
-@node_rewriter([sparse.csm_grad(None)])
+@node_rewriter([sparse.CSMGrad])
 def local_csm_grad_c(fgraph, node):
-    """
-    csm_grad(None) -> csm_grad_c
-
-    """
-    if node.op == sparse.csm_grad(None):
-        return [csm_grad_c(*node.inputs)]
+    """Replace CSMGrad with CSMGradC."""
+    if isinstance(node.op, sparse.CSMGrad) and node.outputs[0].dtype in (
+        "float32",
+        "float64",
+    ):
+        return [CSMGradC(node.op.format)(*node.inputs)]
     return False
 
 

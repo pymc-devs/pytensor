@@ -486,10 +486,10 @@ class CSM(Op):
     def pullback(self, inputs, outputs, gout):
         (x_data, x_indices, x_indptr, x_shape) = inputs
         (g_out,) = gout
-        g_data, g_indices, g_indptr, g_shape = csm_properties(g_out)
+        g_data, g_indices, g_indptr, _ = csm_properties(g_out)
         # unpack the data vector and wrap it as a 1d TensorType
-        g_data = csm_grad()(
-            x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr, g_shape
+        g_data = csm_grad(self.format)(
+            x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr
         )
         return [
             g_data,
@@ -527,48 +527,36 @@ class CSMGrad(Op):
     gradient data vector.
     """
 
-    __props__ = ()
+    __props__ = ("format",)
 
-    def __init__(self, kmap=None):
-        if kmap is not None:
-            raise Exception("Do not use kmap, it is removed")
-        # This class always allocate a new output.
-        # I keep this here to help GD understand what this kmap think is.
-        # if self.kmap is None:
-        #    self.view_map = {0: [1]}
+    def __init__(self, format):
+        if format not in ("csr", "csc"):
+            raise ValueError("format must be one of: 'csr', 'csc'", format)
+        self.format = format
 
     def make_node(
-        self, x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr, g_shape
+        self, x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr
     ):
         gout_data = g_data.type()
         return Apply(
             self,
             [
                 x_data,
-                x_indices,
-                x_indptr,
-                x_shape,
+                as_csm_vector(x_indices, "x_indices"),
+                as_csm_vector(x_indptr, "x_indptr"),
+                as_csm_vector(x_shape, "x_shape"),
                 g_data,
-                g_indices,
-                g_indptr,
-                g_shape,
+                as_csm_vector(g_indices, "g_indices"),
+                as_csm_vector(g_indptr, "g_indptr"),
             ],
             [gout_data],
         )
 
     def perform(self, node, inputs, outputs):
-        (
-            x_data,
-            x_indices,
-            x_indptr,
-            x_shape,
-            g_data,
-            g_indices,
-            g_indptr,
-            _g_shape,
-        ) = inputs
+        x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr = inputs
         (g_out,) = outputs
-        if len(x_indptr) - 1 == x_shape[0]:
+
+        if self.format == "csr":
             sp_dim = x_shape[1]
         else:
             sp_dim = x_shape[0]
