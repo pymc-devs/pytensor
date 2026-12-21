@@ -58,6 +58,7 @@ from pytensor.tensor.rewriting.math.basic import (
     signed_real_var,
     unit_offset,
 )
+from pytensor.tensor.special import LogSoftmax, Softmax
 from pytensor.tensor.subtensor import _is_provably_positive
 from pytensor.tensor.type import values_eq_approx_remove_inf
 from pytensor.tensor.variable import TensorConstant
@@ -534,6 +535,7 @@ def local_nan_safe_useless_switch(fgraph, node):
     switch(~isnan(x), log(x), nan) -> log(x)
     switch(x >= 0, log(x), nan) -> log(x)
     switch(x >= -1, log1p(x), nan) -> log1p(x)
+    switch(c, softmax(switch(c, x, nan)), nan) -> softmax(switch(c, x, nan))
     """
     condition, live_branch, nan = node.inputs
     if live_branch.type != node.out.type or live_branch.type.kind != "f":
@@ -553,6 +555,8 @@ def local_nan_safe_useless_switch(fgraph, node):
     while inner is not checked:
         match inner.owner_op_and_inputs:
             case Elemwise(ps.Switch()), guard, value, TensorConstant(is_nan=True):
+                if guard is condition:
+                    break
                 # Sinking may have moved the same guard past f. Compare the live branches.
                 if checked is None or checked.owner_op != switch:
                     return None
@@ -564,6 +568,9 @@ def local_nan_safe_useless_switch(fgraph, node):
                 ):
                     return None
                 inner = value
+            case Softmax() | LogSoftmax(), arg:
+                # A NaN propagates to the entire slice, including its original position.
+                inner = arg
             case Elemwise(ps.Log() | ps.Log1p()), arg if arg.type.kind == "f":
                 # Logarithms also return NaN below their domain.
                 cutoff = 0 if inner.owner_op == log else -1

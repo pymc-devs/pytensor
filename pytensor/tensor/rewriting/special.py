@@ -6,8 +6,8 @@ from pytensor.graph.rewriting.basic import (
     node_rewriter,
 )
 from pytensor.graph.rewriting.unify import OpPattern
-from pytensor.scalar.basic import Exp
-from pytensor.tensor.elemwise import DimShuffle, Elemwise
+from pytensor.tensor.basic import switch
+from pytensor.tensor.elemwise import DimShuffle
 from pytensor.tensor.math import Sum, add, exp, ge, isfinite, le, log, sub, true_div
 from pytensor.tensor.rewriting.basic import broadcast_like_elemwise, register_stabilize
 from pytensor.tensor.rewriting.math.basic import inclusive_scalar_bound
@@ -25,6 +25,7 @@ from pytensor.tensor.subtensor import (
 )
 from pytensor.tensor.type import values_eq_approx_remove_inf
 from pytensor.tensor.utils import normalize_reduce_axis
+from pytensor.tensor.variable import TensorConstant
 
 
 subtensor_ops = (
@@ -89,21 +90,58 @@ local_exp_log_softmax = PatternNodeRewriter(
 register_stabilize(local_exp_log_softmax)
 
 
-# x - logsumexp(x, axis, keepdims=True) -> LogSoftmax(x)
-# The shared "axis" makes the DimShuffle match only when it re-expands the reduced axes
-local_log_softmax_from_logsumexp = PatternNodeRewriter(
-    (
-        sub,
-        "x",
-        (
-            OpPattern(DimShuffle, is_expand_dims=True, augment="axis"),
-            (OpPattern(LogSumExp, axis="axis"), "x"),
-        ),
-    ),
-    (OpPattern(LogSoftmax, axis="axis"), "x"),
-    name="local_log_softmax_from_logsumexp",
-)
-register_stabilize(local_log_softmax_from_logsumexp)
+def nan_guarded_value(value):
+    """Return the live input only if the guard neither promotes nor expands it."""
+    if value.owner_op == switch:
+        _, live, fallback = value.owner.inputs
+        if (
+            live.dtype == value.dtype
+            and live.broadcastable == value.broadcastable
+            and isinstance(fallback, TensorConstant)
+            and fallback.is_nan
+        ):
+            return live
+    return None
+
+
+@register_stabilize
+@node_rewriter([LogSumExp])
+def local_log_softmax_from_logsumexp(fgraph, node):
+    """Recognize log-softmax even after a NaN guard moves past subtraction.
+
+    x - logsumexp(x) -> log_softmax(x)
+    x - logsumexp(switch(c, x, nan)) -> log_softmax(switch(c, x, nan))
+
+    The reduction must keep its dimensions and use the same axes as log-softmax.
+    """
+    # LogSoftmax would repeat the reduction if another client still needs it.
+    clients = fgraph.clients[node.out]
+    if len(clients) != 1:
+        return None
+    expand, _ = clients[0]
+    if not (
+        isinstance(expand.op, DimShuffle)
+        and expand.op.is_expand_dims
+        and expand.op.augment == node.op.axis
+    ):
+        return None
+
+    clients = fgraph.clients[expand.out]
+    if len(clients) != 1:
+        return None
+    client, index = clients[0]
+    if not (index == 1 and client.op == sub):
+        return None
+
+    x = client.inputs[0]
+    [scores] = node.inputs
+    # A single NaN in the reduction already invalidates the whole slice.
+    if not (x is scores or x is nan_guarded_value(scores)):
+        return None
+
+    result = log_softmax(scores, axis=node.op.axis)
+    copy_stack_trace(client.out, result)
+    return {client.out: result}
 
 
 @register_stabilize
@@ -142,35 +180,50 @@ def local_softmax_bounds(fgraph, node):
     return replacements or None
 
 
+def exp_argument(value):
+    """Recover the logits for Softmax or LogSumExp from exp(x) or switch(c, exp(x), nan)."""
+    if value.owner_op == exp:
+        return value.owner.inputs[0]
+    live = nan_guarded_value(value)
+    if live is not None and live.owner_op == exp:
+        condition, _, nan = value.owner.inputs
+        [x] = live.owner.inputs
+        return switch(condition, x.astype(live.dtype), nan)
+    return None
+
+
 @register_stabilize("symbolic_op_recognition", "fast_compile")
 @node_rewriter([true_div])
 def local_softmax_stabilize(fgraph, node):
-    """Detect exp(x) / sum(exp(x), keepdims=True) and replace with Softmax(x)."""
+    """exp(x) / sum(exp(x), keepdims=True) -> softmax(x).
+
+    The sum may include a NaN guard even after it has moved past the division.
+    """
     numerator, denominator = node.inputs
 
-    if not numerator.type.dtype.startswith("float"):
+    if not (numerator.type.kind == "f" and numerator.owner_op in (exp, switch)):
         return
 
-    match numerator.owner_op_and_inputs:
-        case Elemwise(Exp()), x:
-            pass
-        case _:
-            return None
-
-    # Denominator may be wrapped in a DimShuffle (from keepdims=True)
     match denominator.owner_op_and_inputs:
-        case DimShuffle(), sum_var:
-            pass
-        case _:
-            sum_var = denominator
-
-    match sum_var.owner_op_and_inputs:
-        case (Sum(axis=axis), exp_x) if exp_x is numerator:
+        case DimShuffle(is_expand_dims=True, augment=axes), sum_var:
             pass
         case _:
             return None
 
-    ret = Softmax(axis=normalize_reduce_axis(axis, x.type.ndim, normalize_none=True))(x)
+    if not isinstance(sum_var.owner_op, Sum):
+        return None
+    [exp_x] = sum_var.owner.inputs
+    if not (numerator is exp_x or numerator is nan_guarded_value(exp_x)):
+        return None
+    axis = normalize_reduce_axis(sum_var.owner_op.axis, exp_x.ndim, normalize_none=True)
+    if axes != axis or numerator.dtype != node.out.dtype:
+        return None
+
+    x = exp_argument(exp_x)
+    if x is None:
+        return None
+
+    ret = Softmax(axis=axis)(x)
     copy_stack_trace(node.outputs, ret)
     return [ret]
 
@@ -194,7 +247,13 @@ def local_log_add_exp(fgraph, node):
 @register_stabilize("symbolic_op_recognition", "fast_compile")
 @node_rewriter([log])
 def local_log_sum_exp(fgraph, node):
-    """``log(sum_i(exp(x_i))) -> logsumexp(x)``."""
+    """Recognize log-sum-exp before or after a NaN guard moves past exp.
+
+    log(sum(exp(x))) -> logsumexp(x)
+    log(sum(switch(c, exp(x), nan))) -> logsumexp(switch(c, x, nan))
+
+    Preserve the reduction axes and any DimShuffle applied to the sum.
+    """
     sum_node = node.inputs[0].owner
     # If the sum has keepdims=True, there might be a dimshuffle
     if sum_node and isinstance(sum_node.op, DimShuffle):
@@ -206,15 +265,11 @@ def local_log_sum_exp(fgraph, node):
     if not (sum_node and isinstance(sum_node.op, Sum)):
         return
 
-    exp_node, axis = sum_node.inputs[0].owner, sum_node.op.axis
-    if not (
-        exp_node
-        and isinstance(exp_node.op, Elemwise)
-        and isinstance(exp_node.op.scalar_op, Exp)
-    ):
+    x = exp_argument(sum_node.inputs[0])
+    if x is None:
         return
 
-    ret = logsumexp(exp_node.inputs[0], axis=axis)
+    ret = logsumexp(x, axis=sum_node.op.axis)
 
     # Restore the dimshuffle op, if any.
     if dimshuffle_op:
