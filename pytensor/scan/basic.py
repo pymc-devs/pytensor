@@ -8,7 +8,6 @@ import numpy as np
 import pytensor.tensor as pt
 from pytensor.compile.rebuild import construct_function_ins_and_outs
 from pytensor.compile.sharedvalue import SharedVariable, collect_new_shareds
-from pytensor.configdefaults import config
 from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.replace import clone_replace
 from pytensor.graph.traversal import explicit_graph_inputs
@@ -1068,9 +1067,6 @@ def scan(
     ##
     # Step 7. Create the Scan Op
     ##
-
-    if allow_gc is None:
-        allow_gc = config.scan__allow_gc
 
     info = ScanInfo(
         n_seqs=n_seqs,
