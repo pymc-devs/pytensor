@@ -1661,6 +1661,61 @@ def non_negative_comparison(fgraph, node):
     return None
 
 
+def inclusive_scalar_bound(condition):
+    """Match an inclusive real bound with either operand order."""
+    match condition.owner_op_and_inputs:
+        case Elemwise(ps.GE() | ps.LE() as scalar_op), left, right:
+            lower = isinstance(scalar_op, ps.GE)
+            for value, bound, is_lower in (
+                (left, right, lower),
+                (right, left, not lower),
+            ):
+                if (
+                    isinstance(bound, TensorConstant)
+                    and bound.type.kind != "c"
+                    and bound.unique_value is not None
+                    and value.type.kind == "f"
+                ):
+                    return value, bound.unique_value, is_lower
+    return None
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([ge, le])
+def local_unit_bound(fgraph, node):
+    """Compare before a unit offset rounds to the bound.
+
+    x - 1 >= -1 -> x >= 0
+    1 - x >= 1 -> x <= 0
+    """
+    bound = inclusive_scalar_bound(node.out)
+    if bound is None:
+        return None
+    value, threshold, lower = bound
+    if threshold not in (-1, 1):
+        return None
+
+    if value.owner_op == neg:
+        # Negate the bound and reverse the comparison, e.g. -x <= 1 -> x >= -1.
+        [x] = value.owner.inputs
+        threshold = -int(threshold)
+        lower = not lower
+    else:
+        # Cancel the offset and account for the sign, e.g. 1 - x >= 1 -> x <= 0.
+        match unit_offset(value):
+            case x, sign, offset if offset == threshold:
+                threshold = 0
+                if sign == -1:
+                    lower = not lower
+            case _:
+                return None
+
+    compare = ge if lower else le
+    result = compare(x, constant(threshold, dtype=x.dtype))
+    return [broadcast_like_elemwise(result, node, fgraph=fgraph, stack_trace=True)]
+
+
 @register_useless
 @register_specialize
 @register_stabilize
