@@ -155,7 +155,7 @@ def shape(x: np.ndarray | Number | Variable) -> TensorVariable:
 
     Returns
     -------
-    TensorVariable
+    sizes : TensorVariable
         An ``int64`` vector with one size per axis.
 
     Examples
@@ -556,10 +556,12 @@ def specify_shape(
 ):
     """Declare the sizes of a tensor's dimensions.
 
-    Evaluating the result checks the specified sizes and raises an
-    ``AssertionError`` if any size does not match. If an optimized graph only
-    reads the result's shape, it can use the specified sizes without running
-    the check.
+    Specified sizes are not checked against the input's sizes when the graph
+    is built. If the check runs at evaluation and a size does not match, the
+    Python, C, and Numba backends raise ``AssertionError``; JAX, MLX, and
+    PyTorch raise ``ValueError``. Rewrites can remove the check, for example
+    when only the result's shape is used or in some indexing and allocation
+    expressions.
 
     Parameters
     ----------
@@ -574,9 +576,10 @@ def specify_shape(
 
     Returns
     -------
-    TensorVariable
-        A tensor with the same values as ``x``, with the constant sizes in
-        its static shape.
+    y : TensorVariable
+        A tensor with the same values as ``x``. Its static shape preserves
+        sizes already known on ``x``, even if they conflict with the specified
+        sizes, and fills in unknown sizes from any specified constants.
 
     Examples
     --------
@@ -588,6 +591,9 @@ def specify_shape(
         y = pt.specify_shape(x, (..., 3))
         assert y.type.shape == (None, 3)
         assert y.shape.eval({x: [[1, 2, 3, 4]]}).tolist() == [1, 3]
+
+        x = pt.matrix("x", shape=(2, None))
+        assert pt.specify_shape(x, (3, None)).type.shape == (2, None)
     """
     x = as_tensor_variable(x)  # type: ignore[arg-type]
 
@@ -917,7 +923,7 @@ def reshape(
 
     Returns
     -------
-    TensorVariable
+    y : TensorVariable
         The reshaped tensor, with the same dtype as ``x``.
 
     Examples
@@ -964,7 +970,7 @@ def shape_padleft(t, n_ones=1):
 
     Returns
     -------
-    TensorVariable
+    padded : TensorVariable
         The tensor with leading broadcastable dimensions.
 
     See Also
@@ -999,7 +1005,7 @@ def shape_padright(t, n_ones=1):
 
     Returns
     -------
-    TensorVariable
+    padded : TensorVariable
         The tensor with trailing broadcastable dimensions.
 
     See Also
@@ -1035,7 +1041,7 @@ def shape_padaxis(t, axis):
 
     Returns
     -------
-    TensorVariable
+    padded : TensorVariable
         The tensor with one additional broadcastable dimension.
 
     See Also
@@ -1105,8 +1111,10 @@ register_shape_i_c_code(
 def specify_broadcastable(x, *axes):
     """Make the given axes broadcastable.
 
-    Each given axis must have length 1. Evaluating the result with any other
-    length raises an ``AssertionError``.
+    Each given axis must have length 1. If this check runs at evaluation and
+    a length does not match, the Python, C, and Numba backends raise
+    ``AssertionError``; JAX, MLX, and PyTorch raise ``ValueError``. As with
+    :func:`specify_shape`, rewrites can remove the check.
 
     Parameters
     ----------
@@ -1118,8 +1126,9 @@ def specify_broadcastable(x, *axes):
 
     Returns
     -------
-    TensorVariable
-        A tensor with unchanged values and static length 1 on the given axes.
+    y : TensorVariable
+        A tensor with unchanged values. Its static shape sets the length
+        to 1 on the given axes whose lengths are not already known.
 
     Examples
     --------
