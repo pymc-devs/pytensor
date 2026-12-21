@@ -512,6 +512,29 @@ def truncated_graph_inputs(
     return truncated_inputs
 
 
+def additional_graph_inputs(
+    outputs: Sequence[Variable], inputs: Sequence[Variable]
+) -> list[Variable]:
+    """Return additional expressions needed to compute `outputs` given `inputs`.
+
+    Filter :func:`truncated_graph_inputs` to exclude the supplied inputs,
+    constants and expressions that depend only on constants. For example,
+    given `x`, the additional input for `x * exp(w) + 2` is `exp(w)`.
+    """
+
+    def depends_only_on_constants(var: Variable) -> bool:
+        if var.owner is None:
+            return isinstance(var, Constant)
+        return all(isinstance(v, Constant) for v in graph_inputs([var]))
+
+    inputs_set = set(inputs)
+    return [
+        arg
+        for arg in truncated_graph_inputs(outputs, inputs)
+        if arg not in inputs_set and not depends_only_on_constants(arg)
+    ]
+
+
 def walk_toposort[T: Node](
     graphs: Iterable[T],
     deps: Callable[[T], Iterable[T] | None],
