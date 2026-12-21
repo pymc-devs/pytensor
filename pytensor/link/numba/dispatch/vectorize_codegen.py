@@ -20,6 +20,7 @@ from pytensor import config
 from pytensor.link.numba.dispatch._llvmlite_self_ref import (
     ensure_self_ref_metadata_support,
 )
+from pytensor.tensor.variable import TensorConstant
 
 
 ensure_self_ref_metadata_support()
@@ -27,6 +28,26 @@ ensure_self_ref_metadata_support()
 
 def encode_literals(literals: Sequence) -> str:
     return base64.encodebytes(pickle.dumps(literals)).decode()
+
+
+def static_output_shape(output, batch_ndim, core_shape, size=None):
+    """Only embed explicit shape vectors that are constant and agree with the output type."""
+
+    def constant_shape(vector, expected):
+        if isinstance(vector, TensorConstant):
+            values = tuple(vector.data.tolist())
+            if all(
+                dim is None or dim == value
+                for dim, value in zip(expected, values, strict=True)
+            ):
+                return values
+        return (None,) * len(expected)
+
+    shape = output.type.shape
+    batch = shape[:batch_ndim]
+    if size is not None:
+        batch = constant_shape(size, batch)
+    return batch + constant_shape(core_shape, shape[batch_ndim:])
 
 
 def _jit_options() -> dict[str, Any]:
@@ -151,7 +172,7 @@ def _compute_vectorized_types(
     output_dtypes,
     inplace_pattern,
     allow_core_scalar,
-    output_core_shape_types,
+    core_shapes,
 ):
     """Compute core input/output types and return type for vectorized intrinsics."""
     batch_ndim = len(input_bc_patterns[0])
@@ -179,18 +200,14 @@ def _compute_vectorized_types(
 
     core_out_types = [
         types.Array(numba.from_dtype(np.dtype(dtype)), len(output_core_shape), "C")
-        for dtype, output_core_shape in zip(
-            output_dtypes, output_core_shape_types, strict=True
-        )
+        for dtype, output_core_shape in zip(output_dtypes, core_shapes, strict=True)
     ]
 
     out_types = [
         types.Array(
             numba.from_dtype(np.dtype(dtype)), batch_ndim + len(output_core_shape), "C"
         )
-        for dtype, output_core_shape in zip(
-            output_dtypes, output_core_shape_types, strict=True
-        )
+        for dtype, output_core_shape in zip(output_dtypes, core_shapes, strict=True)
     ]
 
     for output_idx, inp_idx in inplace_pattern:
@@ -249,90 +266,47 @@ def compute_itershape(
     builder: ir.IRBuilder,
     in_shapes: list[list[ir.Instruction]],
     broadcast_pattern: tuple[tuple[bool, ...], ...],
-    size: list[ir.Instruction] | None,
+    size: list[ir.Value | None] | None,
 ):
+    """Infer unknown loop lengths from the inputs and validate all known lengths."""
     one = ctx.get_constant(types.intp, 1)
     batch_ndim = len(broadcast_pattern[0])
-    shape = [None] * batch_ndim
-    if size is not None:
-        shape = size
-        for i in range(batch_ndim):
-            for j, (bc, in_shape) in enumerate(
-                zip(broadcast_pattern, in_shapes, strict=True)
-            ):
-                length = in_shape[i]
-                if bc[i]:
-                    with builder.if_then(
-                        builder.icmp_unsigned("!=", length, one), likely=False
+    shape = [None] * batch_ndim if size is None else size
+    for i in range(batch_ndim):
+        for j, (bc, in_shape) in enumerate(
+            zip(broadcast_pattern, in_shapes, strict=True)
+        ):
+            length = in_shape[i]
+            if bc[i]:
+                with builder.if_then(
+                    builder.icmp_unsigned("!=", length, one), likely=False
+                ):
+                    msg = (
+                        f"Vectorized input {j} is expected to have shape 1 in axis {i}"
+                    )
+                    ctx.call_conv.return_user_exc(builder, ValueError, (msg,))
+            elif shape[i] is not None:
+                with builder.if_then(
+                    builder.icmp_unsigned("!=", length, shape[i]), likely=False
+                ):
+                    with builder.if_else(builder.icmp_unsigned("==", length, one)) as (
+                        then,
+                        otherwise,
                     ):
-                        msg = f"Vectorized input {j} is expected to have shape 1 in axis {i}"
-                        ctx.call_conv.return_user_exc(builder, ValueError, (msg,))
-                else:
-                    with builder.if_then(
-                        builder.icmp_unsigned("!=", length, shape[i]), likely=False
-                    ):
-                        with builder.if_else(
-                            builder.icmp_unsigned("==", length, one)
-                        ) as (
-                            then,
-                            otherwise,
-                        ):
-                            with then:
-                                msg = (
-                                    f"Incompatible vectorized shapes for input {j} and axis {i}. "
-                                    f"Input {j} has shape 1, but is not statically "
-                                    "known to have shape 1, and thus not broadcastable."
-                                )
-                                ctx.call_conv.return_user_exc(
-                                    builder, ValueError, (msg,)
-                                )
-                            with otherwise:
-                                msg = f"Vectorized input {j} has an incompatible shape in axis {i}."
-                                ctx.call_conv.return_user_exc(
-                                    builder, ValueError, (msg,)
-                                )
-    else:
-        # Size is implied by the broadcast pattern
-        for i in range(batch_ndim):
-            for j, (bc, in_shape) in enumerate(
-                zip(broadcast_pattern, in_shapes, strict=True)
-            ):
-                length = in_shape[i]
-                if bc[i]:
-                    with builder.if_then(
-                        builder.icmp_unsigned("!=", length, one), likely=False
-                    ):
-                        msg = f"Vectorized input {j} is expected to have shape 1 in axis {i}"
-                        ctx.call_conv.return_user_exc(builder, ValueError, (msg,))
-                elif shape[i] is not None:
-                    with builder.if_then(
-                        builder.icmp_unsigned("!=", length, shape[i]), likely=False
-                    ):
-                        with builder.if_else(
-                            builder.icmp_unsigned("==", length, one)
-                        ) as (
-                            then,
-                            otherwise,
-                        ):
-                            with then:
-                                msg = (
-                                    f"Incompatible vectorized shapes for input {j} and axis {i}. "
-                                    f"Input {j} has shape 1, but is not statically "
-                                    "known to have shape 1, and thus not broadcastable."
-                                )
-                                ctx.call_conv.return_user_exc(
-                                    builder, ValueError, (msg,)
-                                )
-                            with otherwise:
-                                msg = f"Vectorized input {j} has an incompatible shape in axis {i}."
-                                ctx.call_conv.return_user_exc(
-                                    builder, ValueError, (msg,)
-                                )
-                else:
-                    shape[i] = length
-        for i in range(batch_ndim):
-            if shape[i] is None:
-                shape[i] = one
+                        with then:
+                            msg = (
+                                f"Incompatible vectorized shapes for input {j} and axis {i}. "
+                                f"Input {j} has shape 1, but is not statically "
+                                "known to have shape 1, and thus not broadcastable."
+                            )
+                            ctx.call_conv.return_user_exc(builder, ValueError, (msg,))
+                        with otherwise:
+                            msg = f"Vectorized input {j} has an incompatible shape in axis {i}."
+                            ctx.call_conv.return_user_exc(builder, ValueError, (msg,))
+            else:
+                shape[i] = length
+        if shape[i] is None:
+            shape[i] = one
     return shape
 
 
@@ -1167,7 +1141,8 @@ def _vectorized(
     allow_core_scalar,
     constant_inputs_types,
     outer_input_types,
-    output_core_shape_types,
+    output_shapes,
+    core_shape_types,
     size_type,
     indexed_inputs,
     indexed_outputs,
@@ -1178,6 +1153,11 @@ def _vectorized(
 
     For indexed operations, outer inputs are ordered as
     ``[core_inputs..., idx_0, idx_1, ..., write_target_0, ...]``.
+
+    ``output_shapes`` gives the static batch and core dimensions before reductions
+    or indexed writes. Unknown batch dimensions come from an explicit random
+    draw size or from broadcasting the inputs. Unknown core dimensions come
+    from the corresponding output's core shape vector.
 
     ``indexed_inputs`` groups core input positions by which index they
     read through: e.g. ``((0, 2), (1,))`` means idx_0 reads inputs 0 and 2,
@@ -1206,7 +1186,8 @@ def _vectorized(
         allow_core_scalar,
         constant_inputs_types,
         outer_input_types,
-        output_core_shape_types,
+        output_shapes,
+        core_shape_types,
         size_type,
         indexed_inputs,
         indexed_outputs,
@@ -1216,6 +1197,10 @@ def _vectorized(
 
     input_bc_patterns = _decode_literal(input_bc_patterns, "input_bc_patterns")
     output_bc_patterns = _decode_literal(output_bc_patterns, "output_bc_patterns")
+    output_shapes = _decode_literal(output_shapes, "output_shapes")
+    batch_ndim = len(input_bc_patterns[0])
+    loop_shape = output_shapes[0][:batch_ndim]
+    core_shapes = tuple(shape[batch_ndim:] for shape in output_shapes)
     output_dtypes = _decode_literal(output_dtypes, "output_dtypes")
     inplace_pattern = _decode_literal(inplace_pattern, "inplace_pattern")
     reduce_entries = _decode_literal(reduce_outputs, "reduce_outputs")
@@ -1325,13 +1310,12 @@ def _vectorized(
         output_dtypes,
         inplace_pattern,
         allow_core_scalar,
-        output_core_shape_types,
+        core_shapes,
     )
 
     if out_idx_to_write_target:
         core_out_types = list(core_out_types)
         out_types = list(out_types)
-        batch_ndim = len(input_bc_patterns[0])
         for out_idx, target_idx in out_idx_to_write_target.items():
             target_type = write_target_types[target_idx]
             out_types[out_idx] = target_type
@@ -1385,7 +1369,6 @@ def _vectorized(
 
     sig = ret_type(*arg_types)
 
-    size_is_none = isinstance(size_type, NoneType)
     write_idx_set = frozenset(
         k for k, entry in enumerate(indexed_outputs) if entry is not None
     )
@@ -1400,7 +1383,8 @@ def _vectorized(
             _,
             constant_inputs,
             outer_inputs,
-            output_core_shapes,
+            _,
+            core_shape_vectors,
             size,
             _,
             _,
@@ -1410,11 +1394,37 @@ def _vectorized(
 
         constant_inputs = cgutils.unpack_tuple(builder, constant_inputs)
         all_outer = cgutils.unpack_tuple(builder, outer_inputs)
-        output_core_shapes = [
-            cgutils.unpack_tuple(builder, shape)
-            for shape in cgutils.unpack_tuple(builder, output_core_shapes)
-        ]
-        size = None if size_is_none else cgutils.unpack_tuple(builder, size)
+
+        def load_shape(static_shape, vector_type, vector):
+            shape = []
+            for i, length in enumerate(static_shape):
+                if length is not None:
+                    shape.append(ctx.get_constant(types.intp, length))
+                elif isinstance(vector_type, NoneType):
+                    shape.append(None)  # Infer from the inputs in compute_itershape.
+                else:
+                    getitem = ctx.get_function(
+                        operator.getitem, vector_type.dtype(vector_type, types.intp)
+                    )
+                    value = getitem(builder, [vector, ctx.get_constant(types.intp, i)])
+                    shape.append(
+                        ctx.cast(builder, value, vector_type.dtype, types.intp)
+                    )
+            return shape
+
+        size = load_shape(loop_shape, size_type, size)
+        if core_shape_types:
+            output_core_shapes = [
+                load_shape(shape, typ, vector)
+                for shape, typ, vector in zip(
+                    core_shapes,
+                    core_shape_types,
+                    cgutils.unpack_tuple(builder, core_shape_vectors),
+                    strict=True,
+                )
+            ]
+        else:
+            output_core_shapes = [[] for _ in core_shapes]
 
         # First n_core_inputs outer inputs are source arrays
         inputs = [
@@ -1456,7 +1466,6 @@ def _vectorized(
             # its indices: those are pinned by the index arrays' own iter_shape
             # entries below.  Mark each such loop dim broadcastable and copy the
             # source shape for the non-indexed dims.
-            batch_ndim = len(input_bc_patterns[p])
             max_axis = max(a for _, a in spec)
             new_shape = []
             new_bc = []
@@ -1481,8 +1490,6 @@ def _vectorized(
         # indices on a given loop dim are bc=True, none constrains the loop
         # size.  Force bc=False in that case so compute_itershape requires
         # the index length to match the loop.
-        batch_ndim = len(input_bc_patterns[0]) if input_bc_patterns else 0
-
         write_all_bc = [True] * batch_ndim
         for k in range(n_indices):
             if k not in write_idx_set:

@@ -811,19 +811,19 @@ def numba_funcify_Elemwise(op, node, **kwargs):
         **kwargs,
     )
 
-    nout = len(node.outputs)
     core_op_fn = scalar_op_fn
     core_handles_out = getattr(core_op_fn, "handles_out", False)
 
     input_bc_patterns = tuple(inp.type.broadcastable for inp in node.inputs)
     output_bc_patterns = tuple(out.type.broadcastable for out in node.outputs)
+    output_shapes = tuple(out.type.shape for out in node.outputs)
     output_dtypes = tuple(out.type.dtype for out in node.outputs)
     inplace_pattern = tuple(op.inplace_pattern.items())
-    core_output_shapes = tuple(() for _ in range(nout))
 
     # numba doesn't support nested literals right now...
     input_bc_patterns_enc = encode_literals(input_bc_patterns)
     output_bc_patterns_enc = encode_literals(output_bc_patterns)
+    output_shapes_enc = encode_literals(output_shapes)
     output_dtypes_enc = encode_literals(output_dtypes)
     inplace_pattern_enc = encode_literals(inplace_pattern)
 
@@ -859,7 +859,8 @@ def numba_funcify_Elemwise(op, node, **kwargs):
                 True,  # allow_core_scalar
                 (),  # constant_inputs
                 inputs,
-                core_output_shapes,
+                output_shapes_enc,
+                (),  # core_shapes
                 NO_SIZE,
                 NO_INDEXED_INPUTS,
                 NO_INDEXED_OUTPUTS,
@@ -879,6 +880,7 @@ def numba_funcify_Elemwise(op, node, **kwargs):
                 2,  # codegen cache version
                 tuple(op.inplace_pattern.items()),
                 input_bc_patterns,
+                output_shapes,
                 scalar_cache_key,
             )
         )
@@ -946,7 +948,8 @@ def _build_reduce_impl_src(nout, post_specs, scalar_positions, n_outer):
         "True,",
         f"{scalar_expr},",
         f"{array_expr},",
-        "core_output_shapes,",
+        "output_shapes_enc,",
+        "(),",
         "NO_SIZE,",
         "indexed_inputs_enc,",
         "indexed_outputs_enc,",
@@ -1116,6 +1119,8 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
         post_specs.append((kept_axes, out_dtype, cast_needed, scalar_output))
 
     output_bc_patterns = tuple(output_bc_patterns_list)
+    # The loop spans the original Elemwise output, before reductions or indexed writes.
+    output_shapes = tuple(out.type.shape for out in elemwise_node.outputs)
     output_dtypes = tuple(output_dtypes_list)
     inplace_pattern = tuple(elemwise_node.op.inplace_pattern.items())
     if scalar_positions:
@@ -1130,7 +1135,6 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
             else (tuple(array_pos_map[src] for src in entry[0]), *entry[1:])
             for entry in indexed_inputs
         )
-    core_output_shapes = tuple(() for _ in range(nout))
 
     idx_broadcastable = tuple(
         node.inputs[nin_elemwise + k].type.broadcastable for k in range(n_indices)
@@ -1138,6 +1142,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
 
     input_bc_patterns_enc = encode_literals(input_bc_patterns)
     output_bc_patterns_enc = encode_literals(output_bc_patterns)
+    output_shapes_enc = encode_literals(output_shapes)
     output_dtypes_enc = encode_literals(output_dtypes)
     inplace_pattern_enc = encode_literals(inplace_pattern)
     indexed_inputs_enc = encode_literals((indexed_inputs, idx_broadcastable))
@@ -1169,7 +1174,8 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
                     True,  # allow_core_scalar
                     (),  # constant_inputs
                     outer_inputs,
-                    core_output_shapes,
+                    output_shapes_enc,
+                    (),  # core_shapes
                     NO_SIZE,
                     indexed_inputs_enc,
                     indexed_outputs_enc,
@@ -1190,9 +1196,9 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
                 "core_op_fn": core_op_fn,
                 "input_bc_patterns_enc": input_bc_patterns_enc,
                 "output_bc_patterns_enc": output_bc_patterns_enc,
+                "output_shapes_enc": output_shapes_enc,
                 "output_dtypes_enc": output_dtypes_enc,
                 "inplace_pattern_enc": inplace_pattern_enc,
-                "core_output_shapes": core_output_shapes,
                 "indexed_inputs_enc": indexed_inputs_enc,
                 "indexed_outputs_enc": indexed_outputs_enc,
                 "reduce_outputs_enc": reduce_outputs_enc,
@@ -1223,6 +1229,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
                 inplace_pattern,
                 scalar_positions,
                 input_bc_patterns,
+                output_shapes,
                 indexed_inputs,
                 idx_broadcastable,
                 indexed_outputs,
