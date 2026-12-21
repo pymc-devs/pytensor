@@ -417,23 +417,23 @@ def loop(
             [init_flat_inner_with_shifts[idx] for idx in invariant_idxs],
         )
     )
-    # Get outputs aligned for Scan and unpack ShiftedArgs.update
+    # For steps like `return x, x`, Scan already stores x in the carry trace.
+    # Only request separate nit-sots for the remaining ys.
+    traced_idxs = mit_sot_idxs + sit_sot_idxs + implicit_sit_sot_idxs
+    traced_updates = [update_flat_inner[idx] for idx in traced_idxs]
+    reused_updates = set(ys_flat_inner).intersection(traced_updates)
+    nit_sots = [y for y in ys_flat_inner if y not in reused_updates]
+
     scan_inner_outputs: Sequence[Variable]
     scan_inner_outputs, _ = flatten_tree(
         (
-            [update_flat_inner[idx] for idx in mit_sot_idxs],
-            [update_flat_inner[idx] for idx in sit_sot_idxs],
-            [update_flat_inner[idx] for idx in implicit_sit_sot_idxs],
-            ys_flat_inner,
+            traced_updates,
+            nit_sots,
             [update_flat_inner[idx] for idx in untraced_sit_sot_idxs],
             break_cond_inner,
         ),
         subsume_none=True,
     )
-
-    # TODO: if any of the ys, is the same as the update values, we could return a slice of the trace
-    #  that discards the initial values and reduced the number of nit_sots
-    #  (useful even if there's already a Scan rewrite for this)
 
     constants = additional_graph_inputs(scan_inner_outputs, scan_inner_inputs)
     inner_constants = [c.type() for c in constants]
@@ -458,7 +458,7 @@ def loop(
         mit_sot_in_slices=tuple(carry.by for carry in mit_sot_inits),
         sit_sot_in_slices=((-1,),) * (len(sit_sot_idxs) + len(implicit_sit_sot_idxs)),
         n_untraced_sit_sot=len(untraced_sit_sot_idxs),
-        n_nit_sot=len(ys_flat_inner),
+        n_nit_sot=len(nit_sots),
         n_non_seqs=len(invariant_idxs) + len(inner_constants),
         as_while=break_cond_inner is not None,
     )
@@ -536,14 +536,16 @@ def loop(
     traces = scan_op.outer_mitsot_outs(scan_outputs) + scan_op.outer_sitsot_outs(
         scan_outputs
     )
-    for idx, trace in zip(
-        mit_sot_idxs + sit_sot_idxs + implicit_sit_sot_idxs, traces, strict=True
-    ):
+    reused_ys = {}
+    for idx, update, trace in zip(traced_idxs, traced_updates, traces, strict=True):
         init_i = init_flat[idx]
         if isinstance(init_i, ShiftedArg):
             final_flat[idx] = ShiftedArg(trace[init_i.by[0] :], init_i.by)
         else:
             final_flat[idx] = trace[-1]
+        if update in reused_updates:
+            history = -init_i.by[0] if isinstance(init_i, ShiftedArg) else 1
+            reused_ys[update] = trace[history:]
     for idx, value in zip(
         untraced_sit_sot_idxs,
         scan_op.outer_untraced_sit_sot_outs(scan_outputs),
@@ -551,7 +553,14 @@ def loop(
     ):
         final_flat[idx] = value
     final = unflatten_tree(final_flat, init_tree)
-    ys = unflatten_tree(scan_op.outer_nitsot_outs(scan_outputs), y_tree)
+
+    # Restore ys in leaf order. Repeated carry updates share the same slice
+    # and only the other leaves consume a nit-sot output.
+    stacked = iter(scan_op.outer_nitsot_outs(scan_outputs))
+    ys = unflatten_tree(
+        (reused_ys[y] if y in reused_ys else next(stacked) for y in ys_flat_inner),
+        y_tree,
+    )
 
     return final, ys
 

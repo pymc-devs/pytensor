@@ -103,6 +103,19 @@ def test_dictionary_and_list_loop():
     np.testing.assert_allclose(counts, [1, 2, 3])
 
 
+def test_loop_reuses_carry_trace():
+    def step(carry, _):
+        updated = carry + 1
+        return updated, updated
+
+    final, ys = loop(step, init=pt.scalar(), length=3)
+
+    # Both final and ys should slice the same recurrent Scan output.
+    trace = final.owner.inputs[0]
+    assert ys.owner.inputs[0] is trace
+    assert trace.owner_op.info.n_nit_sot == 0
+
+
 @pytest.mark.parametrize("mode", ["FAST_COMPILE", "FAST_RUN", "NUMBA"])
 @pytest.mark.parametrize("steps", [0, 1, 3])
 @pytest.mark.parametrize("explicit_full_gradient", [False, True])
