@@ -35,13 +35,11 @@ For the same reason, :obj:`local_exp_sigmoid` runs in canonicalize.
 ``exp(x) * q / p`` becomes ``p / p`` and then ``1`` before ``p`` can underflow.
 
 Stabilization can turn a sigmoid ratio inside a logarithm into an
-exponential. In specialize, :obj:`local_exp_log` can cancel the resulting
+exponential. In the same phase, :obj:`local_exp_log` can cancel the resulting
 ``log(exp(x))``, exposing an argument, a sigmoid, or a denominator to the
 enclosing rewrite. For example,
 ``log(sigmoid(t) / sigmoid(-t)) -> log(exp(t)) -> t`` can expose
 ``t = 1 + exp(x)`` inside a reciprocal.
-If those cancellations move into stabilize, these sigmoid rewrites can drop
-their specialize registrations.
 """
 
 import numpy as np
