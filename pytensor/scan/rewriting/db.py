@@ -10,6 +10,7 @@ from pytensor.compile import optdb
 from pytensor.compile.rewriting import rewrite_inner_graph
 from pytensor.graph.rewriting.basic import (
     EquilibriumGraphRewriter,
+    WalkingGraphRewriter,
     dfs_rewriter,
     get_active_mode,
     graph_rewriter,
@@ -51,6 +52,24 @@ class ScanEquilibriumGraphRewriter(EquilibriumGraphRewriter):
         super().apply(fgraph=fgraph, start_from=start_from)
 
 
+class ScanDFSRewriter(WalkingGraphRewriter):
+    """Skip standalone DFS passes when the graph contains no Scan."""
+
+    def __init__(self, node_rewriter):
+        super().__init__(
+            node_rewriter,
+            order="dfs",
+            ignore_newtrees=True,
+            failure_callback=self.warn_inplace,
+        )
+        self.__name__ = node_rewriter.__name__
+
+    def apply(self, fgraph, start_from=None):
+        if not any(isinstance(node.op, Scan) for node in fgraph.apply_nodes):
+            return
+        return super().apply(fgraph, start_from=start_from)
+
+
 # An equilibrium pass is used because later Scan rewrites in the sequence
 # can re-enable earlier ones. In practice the sequence rarely runs more
 # than once.
@@ -68,7 +87,7 @@ optdb.register("scan_eqopt2", scan_eqopt2, "fast_run", "scan", position=1.6)
 # Before scan_reduce_{nsteps,trace} so they don't process outputs that will be pruned
 optdb.register(
     "scan_remove_unused_top",
-    dfs_rewriter(scan_remove_unused, ignore_newtrees=True),
+    ScanDFSRewriter(scan_remove_unused),
     "fast_run",
     "scan",
     "scan_remove_unused",
@@ -76,14 +95,14 @@ optdb.register(
 )
 optdb.register(
     "scan_mit_mot_to_sit_sot",
-    dfs_rewriter(scan_mit_mot_to_sit_sot, ignore_newtrees=True),
+    ScanDFSRewriter(scan_mit_mot_to_sit_sot),
     "fast_run",
     "scan",
     position=1.608,
 )
 optdb.register(
     "scan_reduce_nsteps",
-    dfs_rewriter(scan_reduce_nsteps, ignore_newtrees=True),
+    ScanDFSRewriter(scan_reduce_nsteps),
     "fast_run",
     "scan",
     "scan_save_mem",
@@ -91,7 +110,7 @@ optdb.register(
 )
 optdb.register(
     "scan_reduce_trace_prealloc",
-    dfs_rewriter(scan_reduce_trace_prealloc, ignore_newtrees=True),
+    ScanDFSRewriter(scan_reduce_trace_prealloc),
     "fast_run",
     "scan",
     "scan_save_mem",  # backcompat
@@ -100,7 +119,7 @@ optdb.register(
 )
 optdb.register(
     "scan_reduce_trace_no_prealloc",
-    dfs_rewriter(scan_reduce_trace_no_prealloc, ignore_newtrees=True),
+    ScanDFSRewriter(scan_reduce_trace_no_prealloc),
     "numba",
     "llvm",
     "jax",
@@ -111,7 +130,7 @@ optdb.register(
 )
 optdb.register(
     "scan_sit_sot_to_untraced",
-    dfs_rewriter(scan_sit_sot_to_untraced, ignore_newtrees=True),
+    ScanDFSRewriter(scan_sit_sot_to_untraced),
     "fast_run",
     "scan",
     position=1.62,
@@ -202,7 +221,7 @@ scan_eqopt2.register(
 # by scan_mit_mot_to_sit_sot, after the last Scan cleanup pass.
 optdb.register(
     "scan_inline_invariant_inputs",
-    dfs_rewriter(scan_inline_invariant_inputs, ignore_newtrees=True),
+    ScanDFSRewriter(scan_inline_invariant_inputs),
     "fast_run",
     "scan",
     position=2.8,
@@ -210,7 +229,7 @@ optdb.register(
 
 optdb.register(
     "scan_constant_folding",
-    dfs_rewriter(scan_constant_folding, ignore_newtrees=True),
+    ScanDFSRewriter(scan_constant_folding),
     "fast_run",
     "fast_compile",
     "scan",
