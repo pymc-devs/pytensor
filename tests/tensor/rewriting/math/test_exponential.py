@@ -668,6 +668,19 @@ class TestExpLog:
         assert len(ops_graph) == 0
         np.testing.assert_array_equal(f(data), data)
 
+    def test_log_expm1_gradient(self):
+        x, g = pt.dvectors("x", "g")
+        y = log(expm1(x))
+        outputs = [pt.grad(y.sum(), x), pt.grad((g * y).sum(), x)]
+
+        result = RewriteTester([x, g], outputs, include=("canonicalize", "stabilize"))
+        result.assert_graph(np.array([-1.0]) / expm1(-x), -g / expm1(-x))
+
+        data = [1e-20, 1000.0, np.inf, np.nan]
+        weights = [2.0, -3.0, 0.0, 1.0]
+        expected = np.array([1e20, 1.0, 1.0, np.nan])
+        result.assert_allclose([data, weights], [expected, weights * expected])
+
     @pytest.mark.parametrize("exp_op", [exp, expm1])
     def test_exp_log(self, exp_log_mode, exp_op):
         # exp(log(x)) -> switch(x >= 0, x, nan)

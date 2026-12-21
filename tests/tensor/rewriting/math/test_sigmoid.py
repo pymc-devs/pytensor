@@ -56,7 +56,7 @@ def test_sigmoid_quotients():
     result = RewriteTester([x, c, d], outputs, include=SPECIALIZATION_PASSES)
     result.assert_graph(
         outputs[0],
-        -(exp_x / pt.expm1(x)),
+        pt.reciprocal(pt.expm1(-x)),
         pt.sigmoid(-x) * pt.exp(1 + x),
         p * 1.1,
         pt.reciprocal(pt.expm1(-x)),

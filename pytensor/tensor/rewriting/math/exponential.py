@@ -60,7 +60,10 @@ from pytensor.tensor.rewriting.math.basic import (
 )
 from pytensor.tensor.special import LogSoftmax, Softmax
 from pytensor.tensor.subtensor import _is_provably_positive
-from pytensor.tensor.type import values_eq_approx_remove_inf
+from pytensor.tensor.type import (
+    values_eq_approx_remove_inf,
+    values_eq_approx_remove_inf_nan,
+)
 from pytensor.tensor.variable import TensorConstant
 
 
@@ -329,6 +332,32 @@ def local_div_exp_to_mul_exp(fgraph, node):
         new_out = node.inputs[0] * new_out
     copy_stack_trace(node.out, new_out)
     return [new_out]
+
+
+@register_stabilize
+@node_rewriter([true_div])
+def local_exp_expm1_ratio(fgraph, node):
+    """Avoid inf / inf in the gradient of log(expm1(x)).
+
+    exp(x) / expm1(x) -> -1 / expm1(-x)
+    g * exp(x) / expm1(x) -> -g / expm1(-x)
+    """
+    _, denominator = node.inputs
+    if not (denominator.owner_op == expm1 and node.out.type.kind == "f"):
+        return None
+
+    [x] = denominator.owner.inputs
+    factors, _ = mul_div_factors(node)
+    for i, factor in enumerate(factors):
+        if factor.owner_op == exp and factor.owner.inputs[0] is x:
+            # Canonicalization folds the incoming gradient into the numerator.
+            dtype = node.out.dtype
+            rest = [cast(f, dtype) for j, f in enumerate(factors) if j != i]
+            scale = variadic_mul(*rest) if rest else constant(1, dtype=dtype)
+            result = -scale / expm1(-cast(x, dtype))
+            result.tag.values_eq_approx = values_eq_approx_remove_inf_nan
+            copy_stack_trace(node.out, result)
+            return [result]
 
 
 @register_stabilize
