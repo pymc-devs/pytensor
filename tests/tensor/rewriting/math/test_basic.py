@@ -1143,6 +1143,18 @@ def test_local_elemwise_sub_zeros():
     assert check_stack_trace(f, ops_to_check="all")
 
 
+def test_local_cancel_unit_offsets():
+    x = pt.dvector("x")
+    one = np.array([1.0])
+    offsets = [(one + x) - one, one + (x - one), one - (one - x)]
+
+    result = RewriteTester([x], offsets, include="stabilize")
+    result.assert_graph(x, x, x)
+
+    data = np.array([-40, -1e-20, 0, 1e-20])
+    result.assert_allclose([data], [data, data, data])
+
+
 def test_non_negative_comparison():
     x = pt.dvector("x", shape=(3,))
     non_positive = pt.constant(np.zeros(3, dtype="int8"))

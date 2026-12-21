@@ -522,6 +522,59 @@ register_canonicalize(local_arccosh_of_cosh)
 register_specialize(local_arccosh_of_cosh)
 
 
+def unit_offset(value):
+    """Match a floating or complex expression of the form sign * x + offset.
+
+    Return (x, sign, offset), where sign and offset are each +1 or -1.
+    For example, x - 1 gives (x, 1, -1) and 1 - x gives (x, -1, 1).
+    The caller handles any promotion or broadcasting introduced by the offset.
+    """
+    if value.type.kind not in "fc":
+        return None
+
+    sign = 1
+    if value.owner_op == neg:
+        [value] = value.owner.inputs
+        sign = -1
+
+    match value.owner_op_and_inputs:
+        case Elemwise(ps.Add() | ps.Sub() as scalar_op), left, right:
+            subtraction = isinstance(scalar_op, ps.Sub)
+            offset = right.unique_value if isinstance(right, TensorConstant) else None
+            if offset in (1, -1):
+                return left, sign, int(offset.real) * (-sign if subtraction else sign)
+            offset = left.unique_value if isinstance(left, TensorConstant) else None
+            if offset in (1, -1):
+                return right, -sign if subtraction else sign, int(offset.real) * sign
+    return None
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([add, sub])
+def local_cancel_unit_offsets(fgraph, node):
+    """Cancel nested offsets introduced by guarded inverses after canonicalization.
+
+    1 + (x - 1) -> x
+    1 - (1 + x) -> -x
+    """
+    outer = unit_offset(node.out)
+    if outer is None:
+        return None
+    value, outer_sign, outer_offset = outer
+
+    inner = unit_offset(value)
+    if inner is None:
+        return None
+    x, inner_sign, inner_offset = inner
+    if outer_sign * inner_offset + outer_offset != 0:
+        return None
+
+    x = cast(x, value.dtype)
+    result = x if outer_sign == inner_sign else -x
+    return [broadcast_like_elemwise(result, node, fgraph=fgraph, stack_trace=True)]
+
+
 @register_canonicalize
 @register_specialize
 @node_rewriter([sqrt, sqr])
