@@ -17,6 +17,7 @@ def _rebuild_scan_with_new_signature(
     drop_nit_sot: Collection[int] = frozenset(),
     drop_untraced_sit_sot: Collection[int] = frozenset(),
     drop_non_seqs: Collection[int] = frozenset(),
+    new_non_seqs: dict[Variable, Variable] | None = None,
     inner_substitutions: dict[Variable, Variable] | None = None,
 ) -> dict:
     """Build a replacement Scan node with a trimmed signature.
@@ -27,12 +28,15 @@ def _rebuild_scan_with_new_signature(
     graph before the rebuild -- use it to inline constants or rewire
     duplicate inner inputs.
 
+    ``new_non_seqs`` maps outer values to new inner inputs.
+
     Returns a ``replacements`` dict: kept outer outputs map to their
     counterparts on the new op, dropped outputs carry no mapping (they
     disappear along with the old node), and ``"remove"`` lists the old
     node.
     """
     info = op.info
+    new_non_seqs = new_non_seqs or {}
 
     keep_seqs = [k for k in range(info.n_seqs) if k not in drop_seqs]
     keep_mm = [k for k in range(info.n_mit_mot) if k not in drop_mit_mot]
@@ -53,7 +57,7 @@ def _rebuild_scan_with_new_signature(
         sit_sot_in_slices=tuple(info.sit_sot_in_slices[k] for k in keep_ss),
         n_nit_sot=len(keep_ns),
         n_untraced_sit_sot=len(keep_us),
-        n_non_seqs=len(keep_non_seqs),
+        n_non_seqs=len(keep_non_seqs) + len(new_non_seqs),
     )
 
     # Thaw the frozen inner graph; slices and substitutions map through the memo.
@@ -74,6 +78,7 @@ def _rebuild_scan_with_new_signature(
         + [inner_ss[k] for k in keep_ss]
         + [inner_us[k] for k in keep_us]
         + [inner_non_seqs[k] for k in keep_non_seqs]
+        + list(new_non_seqs.values())
     )
 
     if inner_substitutions:
@@ -116,6 +121,7 @@ def _rebuild_scan_with_new_signature(
         + [outer_us[k] for k in keep_us]
         + [outer_ns[k] for k in keep_ns]
         + [outer_non_seqs[k] for k in keep_non_seqs]
+        + list(new_non_seqs)
     )
 
     new_op = Scan(

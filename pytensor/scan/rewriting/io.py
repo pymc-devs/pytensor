@@ -3,8 +3,8 @@
 These run under the ``scan_input_and_output_cleanup*`` registrations and
 shrink the Scan signature without changing what it computes:
 
-* :func:`scan_inline_invariant_constants` — inline constant non-sequences
-  and iteration-invariant constant sequences, including ``Alloc`` expressions.
+* :func:`scan_inline_invariant_inputs` — inline constant inputs and
+  sequences that broadcast across time.
 * :func:`scan_merge_duplicate_inputs` — collapse outer seqs / non_seqs
   that are passed in more than once.
 * :func:`scan_remove_unused` — drop inner-/outer-side state slots,
@@ -23,18 +23,31 @@ from pytensor.tensor.variable import TensorConstant
 
 
 @node_rewriter([Scan])
-def scan_inline_invariant_constants(fgraph, node):
-    """Inline compile-time-constant, iteration-invariant Scan inputs.
+def scan_inline_invariant_inputs(fgraph, node):
+    """Inline constant Scan inputs and sequences that broadcast across time.
 
-    Inline non-sequences that are constants or Alloc expressions with constant
-    inputs. Uniform constant sequences and constant Allocs that broadcast across
-    time are replaced by one invariant step, without materializing the sequence.
-    The corresponding inner / outer input pairs are dropped.
+    Inline uniform constant sequences and non-sequences that are constants
+    or Allocs with constant inputs.
+
+    For sequences that broadcast across time, build the per-step Alloc
+    inside Scan. For example, alloc(v, T, n) -> alloc(v, n), passing
+    symbolic inputs as non-sequences and inlining constants.
+
+    This is optimistic. Inner rewrites can eliminate Alloc in a growing
+    number of cases. If it survives, we may allocate on every iteration.
     """
     op = node.op
     drop_seqs: set = set()
     drop_non_seqs: set = set()
     substitutions: dict = {}
+    new_non_seqs = {}
+
+    def inner_input(inp):
+        if isinstance(inp, Constant):
+            return inp
+        if inp not in new_non_seqs:
+            new_non_seqs[inp] = inp.type()
+        return new_non_seqs[inp]
 
     for k, (inner, outer) in enumerate(
         zip(op.inner_seqs(op.inner_inputs), op.outer_seqs(node.inputs), strict=True)
@@ -47,14 +60,13 @@ def scan_inline_invariant_constants(fgraph, node):
                 pass
         else:
             match outer.owner_op_and_inputs:
-                case (Alloc(), value, *shape) if all(
-                    isinstance(inp, Constant) for inp in outer.owner.inputs
-                ):
+                case (Alloc(), value, _, *step_shape):
+                    if value.ndim == outer.ndim and not value.type.broadcastable[0]:
+                        continue
+                    value = inner_input(value)
                     if value.ndim == outer.ndim:
-                        if not value.type.broadcastable[0]:
-                            continue
                         value = value.squeeze(axis=0)
-                    substitutions[inner] = alloc(value, *shape[1:])
+                    substitutions[inner] = alloc(value, *map(inner_input, step_shape))
                     drop_seqs.add(k)
 
     for k, (inner, outer) in enumerate(
@@ -80,6 +92,7 @@ def scan_inline_invariant_constants(fgraph, node):
         node,
         drop_seqs=drop_seqs,
         drop_non_seqs=drop_non_seqs,
+        new_non_seqs=new_non_seqs,
         inner_substitutions=substitutions,
     )
 

@@ -21,7 +21,7 @@ from pytensor.scan.rewriting.constant_folding import scan_constant_folding
 from pytensor.scan.rewriting.inner_graph import rewrite_scan_inner_graph
 from pytensor.scan.rewriting.inplace import ScanInplaceOptimizer
 from pytensor.scan.rewriting.io import (
-    scan_inline_invariant_constants,
+    scan_inline_invariant_inputs,
     scan_merge_duplicate_inputs,
     scan_remove_unused,
 )
@@ -132,11 +132,11 @@ scan_seqopt1.register(
     "scan_input_and_output_cleanup0",
     dfs_rewriter(
         scan_remove_unused,
-        scan_inline_invariant_constants,
+        scan_inline_invariant_inputs,
         scan_merge_duplicate_inputs,
     ),
     "scan_remove_unused",
-    "scan_inline_invariant_constants",
+    "scan_inline_invariant_inputs",
     "scan_merge_duplicate_inputs",
     "fast_run",
     "scan",
@@ -198,6 +198,16 @@ scan_eqopt2.register(
 )
 
 
+# Specialization can expose an invariant Alloc in a sequence introduced
+# by scan_mit_mot_to_sit_sot, after the last Scan cleanup pass.
+optdb.register(
+    "scan_inline_invariant_inputs",
+    dfs_rewriter(scan_inline_invariant_inputs, ignore_newtrees=True),
+    "fast_run",
+    "scan",
+    position=2.8,
+)
+
 optdb.register(
     "scan_constant_folding",
     dfs_rewriter(scan_constant_folding, ignore_newtrees=True),
@@ -214,11 +224,11 @@ scan_eqopt2.register(
     "scan_input_and_output_cleanup1",
     dfs_rewriter(
         scan_remove_unused,
-        scan_inline_invariant_constants,
+        scan_inline_invariant_inputs,
         scan_merge_duplicate_inputs,
     ),
     "scan_remove_unused",
-    "scan_inline_invariant_constants",
+    "scan_inline_invariant_inputs",
     "scan_merge_duplicate_inputs",
     "fast_run",
     "scan",
@@ -235,11 +245,11 @@ scan_eqopt2.register(
     "scan_input_and_output_cleanup2",
     dfs_rewriter(
         scan_remove_unused,
-        scan_inline_invariant_constants,
+        scan_inline_invariant_inputs,
         scan_merge_duplicate_inputs,
     ),
     "scan_remove_unused",
-    "scan_inline_invariant_constants",
+    "scan_inline_invariant_inputs",
     "scan_merge_duplicate_inputs",
     "fast_run",
     "scan",
@@ -257,11 +267,11 @@ scan_eqopt2.register(
     "scan_input_and_output_cleanup3",
     dfs_rewriter(
         scan_remove_unused,
-        scan_inline_invariant_constants,
+        scan_inline_invariant_inputs,
         scan_merge_duplicate_inputs,
     ),
     "scan_remove_unused",
-    "scan_inline_invariant_constants",
+    "scan_inline_invariant_inputs",
     "scan_merge_duplicate_inputs",
     "fast_run",
     "scan",

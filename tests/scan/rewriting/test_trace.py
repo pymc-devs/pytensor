@@ -107,6 +107,42 @@ def test_mit_mot_to_sit_sot(shape):
     result.assert_eval(entries, value)
 
 
+@pytest.mark.parametrize("shape", [(), (None,)])
+def test_mit_mot_zero_suffix(shape):
+    """A loss on the final state needs no sequence of zeros in the backward Scan."""
+    initial = pt.tensor("initial", shape=shape)
+    seed = pt.tensor("seed", shape=shape)
+    n_steps = pt.lscalar("n_steps")
+    history = scan(
+        lambda prev: pt.tanh(prev),
+        outputs_info=initial,
+        n_steps=n_steps,
+        return_updates=False,
+    )
+    gradient = grad((history[-1] * seed).sum(), initial)
+
+    result = utt.RewriteTester(
+        [initial, seed, n_steps],
+        [gradient],
+        include=(
+            "ShapeOpt",
+            "canonicalize",
+            "scan_mit_mot_to_sit_sot",
+            "specialize",
+            "scan_inline_invariant_inputs",
+        ),
+    )
+    # The backward Scan only reads the forward states as a sequence.
+    scans = [n for n in result.rewr_fg.toposort() if isinstance(n.op, Scan)]
+    backward = scans[-1]
+    assert backward.op.info.n_mit_mot == 0
+    assert backward.op.info.n_seqs == 1
+    # Pass only the symbolic length, so inner rewrites can remove the zero addition.
+    assert all(inp.ndim == 0 for inp in backward.op.outer_non_seqs(backward.inputs))
+    value = np.full((3,) if shape else (), 0.5, dtype=initial.dtype)
+    result.assert_eval(value, value, 4)
+
+
 def test_mit_mot_truncated_gradient_unchanged():
     buffer = pt.dvector("buffer", shape=(5,))
     current, future = pt.dscalar(), pt.dscalar()

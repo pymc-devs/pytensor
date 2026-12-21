@@ -13,7 +13,7 @@ from tests.assumptions.conftest import make_fgraph
 def test_constant_identity_matrix_is_diagonal():
     """A literal Constant identity matrix is recognized as DIAGONAL via the
     Constant-data inference path. Reaches this case after constant-folding
-    or ``scan_inline_invariant_constants`` collapses an ``Eye`` into a bare
+    or ``scan_inline_invariant_inputs`` collapses an ``Eye`` into a bare
     ``Constant``."""
     c = pt.constant(np.eye(5))
     _, af = make_fgraph(c)
