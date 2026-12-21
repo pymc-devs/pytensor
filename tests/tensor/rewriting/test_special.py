@@ -93,6 +93,19 @@ class TestLogSoftmaxRewrites:
         )
         result.assert_graph(x - lse, lse)
 
+    def test_log_softmax_nan_guard(self):
+        x = pt.dmatrix("x")
+        valid = pt.matrix("valid", dtype="bool")
+        scores = pt.switch(valid, x, np.array([[np.nan]]))
+        out = scores - log(exp(scores).sum(axis=1, keepdims=True))
+
+        result = RewriteTester([x, valid], [out], include=("canonicalize", "stabilize"))
+        result.assert_graph(log_softmax(scores, axis=1))
+
+        data = np.full((2, 2), 1e16)
+        mask = np.array([[True, True], [True, False]])
+        result.assert_allclose([data, mask], [[[-np.log(2)] * 2, [np.nan] * 2]])
+
     @pytest.mark.parametrize("axis", [None, 0, -1])
     @pytest.mark.parametrize("idx0", [0, slice(1, None), slice(None)])
     @pytest.mark.parametrize("idx1", [None, [0, 1, 1, -1]])
@@ -181,6 +194,26 @@ def test_softmax_bounds_broadcast():
 
     result.assert_eval(np.array([[0, -np.inf]], dtype=x.dtype))
     result.assert_eval(np.empty((1, 0), dtype=x.dtype))
+
+
+def test_nan_guarded_exponentials():
+    x = pt.dmatrix("x")
+    valid = pt.matrix("valid", dtype="bool")
+    weights = pt.switch(valid, exp(x), np.nan)
+    total = weights.sum(axis=1, keepdims=True)
+    outputs = [log(total), weights / total, pt.switch(valid, exp(x) / total, np.nan)]
+
+    result = RewriteTester([x, valid], outputs, include=("canonicalize", "stabilize"))
+    scores = pt.switch(valid, x, np.array([[np.nan]]))
+    probs = softmax(scores, axis=1)
+    result.assert_graph(logsumexp(scores, axis=1, keepdims=True), probs, probs)
+
+    data = np.array([[1000, 1000], [1, 2]], dtype=x.dtype)
+    mask = np.array([[True, True], [True, False]])
+    expected = [[0.5, 0.5], [np.nan, np.nan]]
+    result.assert_allclose(
+        [data, mask], [[[1000 + np.log(2)], [np.nan]], expected, expected]
+    )
 
 
 def test_softmax_graph():
