@@ -10,10 +10,13 @@ from scipy.special import softmax as scipy_softmax
 from scipy.special import xlog1py as scipy_xlog1py
 from scipy.special import xlogy as scipy_xlogy
 
-from pytensor import grad
+from pytensor import grad, scan
 from pytensor.compile.maker import function
+from pytensor.compile.mode import Mode
 from pytensor.configdefaults import config
+from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.replace import vectorize_graph
+from pytensor.scan.op import Scan
 from pytensor.tensor.basic import as_tensor_variable
 from pytensor.tensor.special import (
     LogSoftmax,
@@ -330,6 +333,49 @@ def test_logsumexp_logaddexp_stable_grad(mode):
         f = function([x, w], grad(out * w, x), mode=mode)
         for inp in (np.array([1000.0, 1001.0]), np.array([-800.0, -805.0])):
             np.testing.assert_allclose(f(inp, 2.0), 2.0 * scipy_softmax(inp))
+
+
+def test_logsumexp_gradient_reuses_softmax_in_scan():
+    initial = vector("initial")
+    transition = matrix("transition")
+
+    def step(previous, transition):
+        scores = previous[:, None] + transition
+        # Scan doesn't automatically save derived quantities for the backward
+        # pass yet. Returning the softmax lets the pullback reuse it.
+        return logsumexp(scores, axis=0), softmax(scores, axis=0)
+
+    states, _ = scan(
+        step,
+        outputs_info=[initial, None],
+        non_sequences=[transition],
+        n_steps=3,
+        return_updates=False,
+    )
+    logp = logsumexp(states[-1])
+    gradient = grad(logp, initial)
+
+    fgraph = FunctionGraph([initial, transition], [logp, gradient])
+    Mode(linker="py", optimizer="o3").optimizer.rewrite(fgraph)
+    _, backward = [n.op for n in fgraph.toposort() if isinstance(n.op, Scan)]
+
+    # Only the final state contributes directly to logp.
+    softmax_weights, grad_next = backward.inner_inputs[:2]
+    grad_previous = (grad_next[None, :] * softmax_weights).sum(axis=1)
+    utt.assert_equal_computations(backward.inner_outputs, [grad_previous])
+
+
+def test_logsumexp_grad_inf():
+    """The softmax pullback gives NaNs when the maximum is infinite.
+
+    We accept this tradeoff for a simpler pullback. Differentiating through
+    the maximum used to give finite gradients in FAST_COMPILE.
+    """
+    x = matrix("x")
+    f = function([x], grad(logsumexp(x, axis=1).sum(), x))
+
+    with np.errstate(invalid="ignore"):
+        assert np.isnan(f([[np.inf, 0], [-np.inf, -np.inf]])).all()
 
 
 @pytest.mark.parametrize("mode", ["NUMBA", "CVM"])
