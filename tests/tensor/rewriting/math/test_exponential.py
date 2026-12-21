@@ -22,6 +22,7 @@ from pytensor.tensor.math import (
     log1mexp,
     log1p,
     log1pexp,
+    sigmoid,
     softplus,
     sqr,
     sqrt,
@@ -545,6 +546,26 @@ class TestSoftplusRewrites:
             expected,
             decimal=6,
         )
+
+    @pytest.mark.parametrize("dtype, tail", [("float32", 100), ("float64", 720)])
+    def test_exp_neg_softplus_stabilizes(self, dtype, tail):
+        x = pt.vector("x", dtype=dtype)
+        positive = softplus(x)
+        outputs = [exp(-positive), expm1(-positive)]
+
+        # SciPy's expit in the Python linker rounds these subnormal tails to zero.
+        result = RewriteTester([x], outputs, include="stabilize", linker="numba")
+        result.assert_graph(sigmoid(-x), -sigmoid(x), strict_dtype=True)
+        result.assert_eval(
+            np.array([-np.inf, -tail, -40, 0, 40, tail, np.inf, np.nan], dtype=dtype)
+        )
+
+    def test_log1mexp_neg_softplus(self):
+        x = pt.dvector("x")
+        result = RewriteTester([x], [log1mexp(-softplus(x))], include="stabilize")
+        result.assert_graph(-softplus(-x))
+        # softplus(-1000) underflows to zero before taking the log complement.
+        result.assert_allclose([[-1000.0]], [[-1000.0]])
 
     def test_log1pexp_log(self, exp_log_mode):
         # log1pexp(log(x)) -> log1p(x)
