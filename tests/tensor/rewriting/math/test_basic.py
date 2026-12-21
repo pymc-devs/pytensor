@@ -1155,6 +1155,19 @@ def test_local_cancel_unit_offsets():
     result.assert_allclose([data], [data, data, data])
 
 
+def test_unit_bound():
+    x = pt.dvector("x")
+    one = np.array([1], dtype="uint8")
+    outputs = [x - 1 >= -1, pt.ge(one, 1 + x), 1 - x >= 1, -x <= one]
+
+    result = RewriteTester([x], outputs, include="stabilize")
+    zero = np.array([0.0])
+    result.assert_graph(x >= zero, x <= zero, x <= zero, x >= np.array([-1.0]))
+
+    data = np.array([-np.inf, -1e-20, 0, 1e-20, np.inf, np.nan])
+    result.assert_allclose([data], [data >= 0, data <= 0, data <= 0, data >= -1])
+
+
 def test_non_negative_comparison():
     x = pt.dvector("x", shape=(3,))
     non_positive = pt.constant(np.zeros(3, dtype="int8"))
