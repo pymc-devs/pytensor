@@ -452,6 +452,46 @@ class TestUnitOffsets:
         f = function([z], log(1 + (z)), mode=m)
         assert [node.op for node in f.maker.fgraph.toposort()] == [log1p]
 
+    def test_promoted_unit_offsets(self):
+        x = pt.fvector("x", shape=(1,))
+        ones = np.ones(3, dtype="float64")
+        outputs = [ones - exp(x), ones + expm1(x), log1p(x - ones)]
+        result = RewriteTester([x], outputs, include="stabilize")
+        result.assert_graph(
+            pt.alloc((-expm1(x)).astype("float64"), 3),
+            pt.alloc(exp(x).astype("float64"), 3),
+            pt.alloc(log(x.astype("float64")), 3),
+            strict_dtype=True,
+        )
+
+    def test_expm1_unit_offset(self):
+        x = pt.dvector("x")
+        one = np.array([1.0])
+        nearby = np.nextafter(one, 2.0)
+        y = expm1(x)
+        outputs = [one + y, -one - y, nearby + y, y]
+        result = RewriteTester([x], outputs, include="stabilize")
+        result.assert_graph(exp(x), -exp(x), nearby + y, y, strict_dtype=True)
+        data = np.array([-40, -1e-20, 0, 1e-20])
+        result.assert_allclose(
+            [data],
+            [np.exp(data), -np.exp(data), np.expm1(data) + nearby, np.expm1(data)],
+        )
+
+    def test_log1p_unit_offset(self):
+        x = pt.dvector("x")
+        one = np.array([1.0])
+        outputs = [log1p(x - one), log1p(-(one + x))]
+        result = RewriteTester([x], outputs, include="stabilize")
+        result.assert_graph(log(x), log(-x))
+        result.assert_allclose(
+            [[-40, -1e-20, 0, 1e-20]],
+            [
+                [np.nan, np.nan, -np.inf, np.log(1e-20)],
+                [np.log(40), np.log(1e-20), -np.inf, np.nan],
+            ],
+        )
+
 
 class TestSoftplusRewrites:
     def test_log1pexp_to_softplus(self):
@@ -625,33 +665,26 @@ class TestExpLog:
         np.testing.assert_almost_equal(f(data_valid), expected)
         assert np.all(np.isnan(f(data_invalid)))
 
-    @pytest.mark.parametrize("exp_op", [exp, expm1])
-    def test_exp_log1mexp(self, exp_log_mode, exp_op):
-        # exp(log1mexp(x)) -> switch(x <= 0, 1 - exp(x), nan)
-        # expm1(log1mexp(x)) -> switch(x <= 0, - exp(x), nan)
-        data_valid = -np.random.random((4, 3)).astype("float32")
-        data_valid[0, 0] = 0  # edge case
+    def test_exp_log1mexp(self):
+        x = fvector("x")
+        outputs = [exp(log1mexp(x)), expm1(log1mexp(x))]
+
+        result = RewriteTester([x], outputs, include="specialize")
+        valid = x <= np.array([0.0], dtype=np.float32)
+        nan = np.array([np.nan], dtype=np.float32)
+        result.assert_graph(
+            pt.switch(valid, -expm1(x), nan),
+            pt.switch(valid, -exp(x), nan),
+            strict_dtype=True,
+        )
+
+        data_valid = np.array([-0.5, -1e-18, 0.0], dtype=np.float32)
         data_invalid = data_valid + 1
-
-        x = fmatrix()
-        f = function([x], exp_op(log1mexp(x)), mode=exp_log_mode)
-        graph = f.maker.fgraph.toposort()
-        ops_graph = [
-            node
-            for node in graph
-            if isinstance(node.op, Elemwise)
-            and isinstance(
-                node.op.scalar_op, ps.Log | ps.Log1p | ps.Log1mexp | ps.Expm1
-            )
-        ]
-        assert len(ops_graph) == 0
-
-        if exp_op == exp:
-            expected = 1 - np.exp(data_valid)
-        else:
-            expected = -np.exp(data_valid)
-        np.testing.assert_almost_equal(f(data_valid), expected)
-        assert np.all(np.isnan(f(data_invalid)))
+        expected = [-np.expm1(data_valid), -np.exp(data_valid)]
+        np.testing.assert_allclose(result.rewr_fn(data_valid), expected, rtol=1e-06)
+        np.testing.assert_allclose(
+            result.rewr_fn(data_invalid), np.full((2, 3), np.nan)
+        )
 
     def test_log1mexp_log(self, exp_log_mode):
         # log1mexp(log(x)) -> log1p(-x)
