@@ -552,6 +552,20 @@ def local_nan_safe_useless_switch(fgraph, node):
     inner = live_branch
     while inner is not checked:
         match inner.owner_op_and_inputs:
+            case Elemwise(ps.Switch()), guard, value, TensorConstant(
+                is_single_nan=True
+            ):
+                # Sinking may have moved the same guard past f. Compare the live branches.
+                if checked is None or checked.owner_op != switch:
+                    return None
+                other_guard, checked, fallback = checked.owner.inputs
+                if not (
+                    guard is other_guard
+                    and isinstance(fallback, TensorConstant)
+                    and fallback.is_single_nan
+                ):
+                    return None
+                inner = value
             case Elemwise(ps.Log() | ps.Log1p()), arg if arg.type.kind == "f":
                 # Logarithms also return NaN below their domain.
                 cutoff = 0 if inner.owner_op == log else -1
