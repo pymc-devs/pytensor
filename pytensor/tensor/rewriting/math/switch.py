@@ -6,13 +6,31 @@ from pytensor.graph.rewriting.basic import (
     node_rewriter,
 )
 from pytensor.graph.traversal import toposort
-from pytensor.tensor.basic import Alloc, switch
+from pytensor.tensor.basic import Alloc, constant, switch
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
-from pytensor.tensor.math import Sum, add, int_div, mul, neg, sub, true_div
+from pytensor.tensor.extra_ops import broadcast_arrays
+from pytensor.tensor.math import (
+    Sum,
+    add,
+    and_,
+    exp,
+    ge,
+    int_div,
+    invert,
+    le,
+    mul,
+    neg,
+    sub,
+    true_div,
+)
 from pytensor.tensor.rewriting.basic import (
+    broadcast_like_elemwise,
+    constant_folding,
     register_canonicalize,
     register_specialize,
+    register_stabilize,
 )
+from pytensor.tensor.rewriting.math.basic import inclusive_scalar_bound
 from pytensor.tensor.type import values_eq_approx_remove_nan
 from pytensor.tensor.variable import TensorConstant
 
@@ -27,6 +45,207 @@ def switch_with_zero(node):
             zero = zero.owner.inputs[0]
         if isinstance(zero, TensorConstant) and zero.unique_value == 0:
             return active_idx
+    return None
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([ge, le])
+def local_nan_switch_bound(fgraph, node):
+    """Compare the live branch of a NaN guard with a scalar bound.
+
+    switch(c, x, nan) >= t -> c & (x >= t)
+    switch(c, x, nan) <= t -> c & (x <= t)
+    switch(x >= t, x, nan) >= t -> x >= t
+    """
+    left, right = node.inputs
+    if left.owner_op != switch and right.owner_op != switch:
+        return None
+
+    bound = inclusive_scalar_bound(node.out)
+    if bound is None:
+        return None
+    x, threshold, lower = bound
+    mask, y, nan = x.owner.inputs
+    if y.dtype != x.dtype:
+        return None
+    if not (isinstance(nan, TensorConstant) and nan.is_nan):
+        return None
+
+    # NaN fails either comparison. Reuse a repeated bound to avoid mask & mask.
+    if inclusive_scalar_bound(mask) == (y, threshold, lower):
+        result = mask
+    elif mask.dtype == "bool":
+        compare = ge if lower else le
+        result = mask & compare(y, right if x is left else left)
+    else:
+        return None
+    return [broadcast_like_elemwise(result, node, fgraph=fgraph, stack_trace=True)]
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([switch])
+def local_redundant_inner_switch(fgraph, node):
+    """Drop an inner switch when the outer condition implies its condition.
+
+    switch(c, switch(c, x, y), z) -> switch(c, x, z)
+    switch(c & valid, switch(c, x, y), z) -> switch(c & valid, x, z)
+
+    The inner fallback can be any value, including NaN.
+    """
+    outer, inner, other = node.inputs
+    if inner.owner_op != switch:
+        return None
+    condition, live, _ = inner.owner.inputs
+    if live.dtype != inner.dtype:
+        return None
+    if not (
+        outer is condition
+        or (outer.owner_op == and_ and condition in outer.owner.inputs)
+    ):
+        return None
+    result = switch(outer, live, other)
+    return [broadcast_like_elemwise(result, node, fgraph=fgraph, stack_trace=True)]
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([Sum])
+def local_sum_nan_switch(fgraph, node):
+    """Expose a sum of exponentials for LogSumExp and Softmax.
+
+    sum(switch(c, exp(x), nan)) -> switch(all(c), sum(exp(x)), nan)
+
+    Broadcast c and exp(x) to the switch shape and reduce both over the same axes.
+    """
+    [value] = node.inputs
+    if value.owner_op != switch or node.out.type.kind != "f":
+        return None
+    condition, live, nan = value.owner.inputs
+    if not (
+        live.owner_op == exp
+        and isinstance(nan, TensorConstant)
+        and nan.is_nan
+        and live.dtype == value.dtype
+    ):
+        return None
+    if condition.type.broadcastable != live.type.broadcastable:
+        condition, live = broadcast_arrays(condition, live)
+    total = node.op(live)
+    valid = condition.all(axis=node.op.axis)
+    result = switch(valid, total, constant(nan, dtype=total.dtype, ndim=total.ndim))
+    copy_stack_trace(node.out, [valid, total, result])
+    return [result]
+
+
+def _fold_switch_fallback(fgraph, client, index, fallback):
+    """Fold the consumer on one constant or both constants of a single switch."""
+    inputs = list(client.inputs)
+    if not all(
+        isinstance(x, TensorConstant) and x.data.size == 1
+        for i, x in enumerate(inputs)
+        if i != index
+    ):
+        return None
+
+    constants = (
+        (fallback,)
+        if isinstance(fallback, TensorConstant)
+        else fallback.owner.inputs[1:]
+    )
+    folded = []
+    for value in constants:
+        # Apply the inner and outer switch promotions in their original order.
+        value = constant(value, dtype=fallback.dtype)
+        inputs[index] = constant(value, dtype=client.inputs[index].dtype)
+        replacement = constant_folding.transform(fgraph, client.op.make_node(*inputs))
+        if not replacement:
+            return None
+        folded.extend(replacement)
+
+    if len(folded) == 1:
+        return folded[0]
+    return switch(fallback.owner.inputs[0], *folded)
+
+
+@register_stabilize
+@register_specialize
+@node_rewriter([switch])
+def local_constant_switch_sink(fgraph, node):
+    """Move a switch past an elementwise operation if the fallback folds.
+
+    log1mexp(switch(c, log1mexp(x), -inf)) -> switch(c, log1mexp(log1mexp(x)), 0)
+    log(switch(c, sigmoid(x), nan)) -> switch(c, log(sigmoid(x)), nan)
+    exp(switch(c, switch(d, 0, -inf), log(x))) -> switch(c, switch(d, 1, 0), exp(log(x)))
+    """
+    if node.out.type.kind != "f":
+        return None
+
+    condition, left, right = node.inputs
+    for live, fallback in ((left, right), (right, left)):
+        if isinstance(fallback, TensorConstant) and fallback.data.size == 1:
+            break
+        if fallback.owner_op == switch and all(
+            isinstance(k, TensorConstant) and k.data.size == 1
+            for k in fallback.owner.inputs[1:]
+        ):
+            break
+    else:
+        return None
+
+    if live.dtype != node.out.dtype:
+        return None
+
+    # An infinity guard can select between two constants opposite a support switch.
+    is_nan = isinstance(fallback, TensorConstant) and fallback.is_nan
+    if not is_nan and (
+        not isinstance(live.owner_op, Elemwise)
+        or (live.owner_op == switch and fallback.owner_op != switch)
+    ):
+        return None
+
+    for client, index in fgraph.clients[node.out]:
+        op = client.op
+        # Two switches with constant conditions could keep swapping places.
+        if not (
+            isinstance(op, Elemwise)
+            and op != switch
+            and len(client.outputs) == 1
+            and client.out.type.kind == "f"
+        ):
+            continue
+
+        # These operations propagate NaN even when the other operands vary.
+        if is_nan and op in (add, sub, mul, true_div):
+            folded = fallback
+        else:
+            # Expose the next cancellation without waiting for the constant folding pass.
+            folded = _fold_switch_fallback(fgraph, client, index, fallback)
+            if folded is None:
+                continue
+
+        inputs = list(client.inputs)
+        inputs[index] = live
+        value = op(*inputs)
+        if fallback is right:
+            result = switch(condition, value, folded)
+        elif (
+            isinstance(folded, TensorConstant)
+            and folded.is_nan
+            and condition.dtype == "bool"
+        ):
+            # Keep a newly exposed NaN guard on the false branch.
+            if condition.owner_op == invert:
+                [mask] = condition.owner.inputs
+            else:
+                mask = ~condition
+                copy_stack_trace(condition, mask)
+            result = switch(mask, value, folded)
+        else:
+            result = switch(condition, folded, value)
+        copy_stack_trace(client.out, [value, result])
+        return {client.out: result}
     return None
 
 

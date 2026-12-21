@@ -550,6 +550,20 @@ def local_nan_safe_useless_switch(fgraph, node):
             return None
 
         inner = live_branch
+        # Sinking can turn f(switch(c, x, nan)) into switch(c, f(x), nan).
+        # Both switches return NaN when c is false, so check only the live branches.
+        if x.owner_op == switch and inner.owner_op == switch:
+            cond, arg, fallback = x.owner.inputs
+            inner_cond, value, inner_fallback = inner.owner.inputs
+            if (
+                cond is inner_cond
+                and isinstance(fallback, TensorConstant)
+                and fallback.is_nan
+                and isinstance(inner_fallback, TensorConstant)
+                and inner_fallback.is_nan
+            ):
+                x, inner = arg, value
+
         # Only f(NaN) = NaN is needed, even if f can produce other NaNs.
         while inner is not x:
             match inner.owner_op_and_inputs:

@@ -26,6 +26,108 @@ from pytensor.tensor.type import (
 from tests.unittest_tools import RewriteTester
 
 
+def test_nan_switch_sink():
+    c = pt.vector("c", dtype="bool")
+    x = pt.dvector("x")
+    nan = np.array([np.nan])
+    prob = switch(c, pt.sigmoid(x), nan)
+    outputs = [
+        log(prob),
+        pt.log1p(-prob),
+        1 - prob,
+        prob * x,
+        log(switch(c, pt.special.softmax(x), nan)),
+    ]
+
+    result = RewriteTester([c, x], outputs, include=("canonicalize", "stabilize"))
+    result.assert_graph(
+        switch(c, -pt.softplus(-x), nan),
+        switch(c, -pt.softplus(x), nan),
+        switch(c, pt.sigmoid(-x), nan),
+        switch(c, pt.sigmoid(x) * x, nan),
+        switch(c, pt.special.log_softmax(x), nan),
+    )
+
+    result.assert_allclose(
+        [[True, True, False], [-1000.0, 1000.0, 0.0]],
+        [
+            [-1000, 0, np.nan],
+            [0, -1000, np.nan],
+            [1, 0, np.nan],
+            [0, 1000, np.nan],
+            [-2000, 0, np.nan],
+        ],
+    )
+
+
+def test_constant_switch_sink_infinity_guard():
+    x = pt.dvector("x")
+    valid = pt.vector("valid", dtype="bool")
+    limit = switch(x > 0, 0.0, -np.inf)
+    guarded = switch(valid, -x, np.nan)
+    out = exp(switch(pt.isinf(x), limit, guarded))
+
+    result = RewriteTester([x, valid], [out], include=("canonicalize", "stabilize"))
+    folded = switch(x > np.array([0.0]), np.array([1.0]), np.array([0.0]))
+    live = switch(valid, exp(-x), np.array([np.nan]))
+    result.assert_graph(switch(pt.isinf(x), folded, live))
+
+    result.assert_eval([-np.inf, -1.0, 1.0, np.inf], [False, True, False, True])
+
+
+def test_nan_switch_bound():
+    mask = pt.vector("mask", dtype="bool")
+    x = pt.dvector("x")
+    guarded = switch(mask, x, np.nan)
+    bound = pt.le(0, guarded)
+    outputs = [bound, switch(bound, guarded, -1)]
+
+    result = RewriteTester([mask, x], outputs, include="stabilize")
+    valid = mask & (x >= np.array([0.0]))
+    result.assert_graph(valid, switch(valid, x, np.array([-1.0])))
+
+    result.assert_eval([False, True, True, True], [1.0, -2.0, 3.0, np.nan])
+
+
+def test_repeated_nan_guard():
+    x = pt.dscalar("x")
+    valid = x <= 1
+    guarded = switch(valid, x, np.nan)
+    guarded_log = switch(valid, log(x), np.nan)
+    repeated = pt.ge(1, guarded)
+    outputs = [
+        repeated,
+        switch(repeated, guarded, np.nan),
+        switch(~pt.isnan(guarded), guarded_log, np.nan),
+    ]
+
+    result = RewriteTester([x], outputs, include="stabilize")
+    result.assert_graph(valid, guarded, guarded_log)
+
+    for value in (1.0, 2.0, np.nan):
+        result.assert_eval(value)
+
+
+def test_nan_switch_sum():
+    c = pt.matrix("c", dtype="bool")
+    x = pt.dmatrix("x")
+    nan = np.array([[np.nan]])
+    masked = switch(c, exp(x), nan)
+    plain_sum = switch(c, x, nan).sum(axis=1)
+    outputs = [log(masked.sum(axis=1)), plain_sum]
+
+    result = RewriteTester([c, x], outputs, include=("canonicalize", "stabilize"))
+    result.assert_graph(
+        switch(c.all(axis=1), pt.logsumexp(x, axis=1), np.array([np.nan])),
+        plain_sum,
+    )
+
+    result.assert_allclose(
+        [[[True, True], [True, False]], [[1000.0, 999.0], [1.0, 2.0]]],
+        [[np.logaddexp(1000, 999), np.nan], [1999.0, np.nan]],
+    )
+
+
 class TestGuardSwitchNaNs:
     def test_sum_guard_through_mul_and_div(self):
         """A single guard must cover both the scaling and the division."""
