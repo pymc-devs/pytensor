@@ -170,7 +170,6 @@ def _fold_switch_fallback(fgraph, client, index, fallback):
 
 
 @register_stabilize
-@register_specialize
 @node_rewriter([switch])
 def local_constant_switch_sink(fgraph, node):
     """Move a switch past an elementwise operation if the fallback folds.
@@ -178,6 +177,9 @@ def local_constant_switch_sink(fgraph, node):
     log1mexp(switch(c, log1mexp(x), -inf)) -> switch(c, log1mexp(log1mexp(x)), 0)
     log(switch(c, sigmoid(x), nan)) -> switch(c, log(sigmoid(x)), nan)
     exp(switch(c, switch(d, 0, -inf), log(x))) -> switch(c, switch(d, 1, 0), exp(log(x)))
+
+    Stop before specialization, which can inline LogSumExp before its gradient.
+    Moving a guard in just the forward pass prevents sharing their sum of exponentials.
     """
     if node.out.type.kind != "f":
         return None

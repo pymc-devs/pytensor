@@ -16,7 +16,7 @@ from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import check_stack_trace
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery
 from pytensor.tensor.elemwise import DimShuffle
-from pytensor.tensor.math import Max, exp, log
+from pytensor.tensor.math import Max, Sum, exp, log
 from pytensor.tensor.math import sum as pt_sum
 from pytensor.tensor.rewriting.special import (
     local_exp_log_softmax,
@@ -201,22 +201,32 @@ def test_softmax_graph():
     utt.verify_grad(f, [rng.random((3, 4))])
 
 
-def test_logsumexp_gradient_reuses_exponential():
+@pytest.mark.parametrize("guarded", [False, True])
+def test_logsumexp_gradient_reuses_exponential(guarded):
     x = matrix("x", shape=(2, 3))
-    value = logsumexp(x, axis=1)
+    valid = pt.scalar("valid", dtype="bool")
+    inputs = [x, valid] if guarded else [x]
+    scores = pt.switch(valid, x, np.nan) if guarded else x
+    value = logsumexp(scores, axis=1)
     grad = pytensor.grad(value.sum(), x)
     out = [value, grad]
 
-    # Keep tensor expressions unfused and non-inplace for structural assertions.
+    # Reduction fusion can hide a second exponential inside the forward sum.
     result = RewriteTester(
-        [x],
+        inputs,
         out,
         include="o3",
-        exclude=["composite_elemwise_fusion"],
+        exclude=["composite_elemwise_fusion", "local_careduce_fusion"],
     )
     nodes = result.rewr_fg.apply_nodes
     assert not any(isinstance(node.op, OpFromGraph) for node in nodes)
     assert sum(node.op == exp for node in nodes) == 1
+    sums_of_exp = [
+        node
+        for node in nodes
+        if isinstance(node.op, Sum) and node.inputs[0].owner_op == exp
+    ]
+    assert len(sums_of_exp) == 1
 
 
 def test_shared_exponential():
@@ -233,7 +243,7 @@ def test_shared_exponential():
         [x, coeff],
         out,
         include="o3",
-        exclude=["composite_elemwise_fusion"],
+        exclude=["composite_elemwise_fusion", "local_careduce_fusion"],
     )
     nodes = result.rewr_fg.apply_nodes
     assert not any(isinstance(node.op, OpFromGraph) for node in nodes)
