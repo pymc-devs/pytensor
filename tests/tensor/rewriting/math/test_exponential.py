@@ -472,6 +472,7 @@ class TestUnitOffsets:
         x = pt.fvector("x", shape=(1,))
         ones = np.ones(3, dtype="float64")
         outputs = [ones - exp(x), ones + expm1(x), log1p(x - ones)]
+
         result = RewriteTester([x], outputs, include="stabilize")
         result.assert_graph(
             pt.alloc((-expm1(x)).astype("float64"), 3),
@@ -817,3 +818,40 @@ class TestNanGuards:
             result.assert_eval(
                 np.array([np.nan, -np.inf, -1000.0, -1.0, -0.5, 0, 1.0, np.inf])
             )
+
+
+class TestExpLogSwitch:
+    def test_log1p_exp_through_switch(self):
+        x = pt.dvector("x")
+        c = pt.vector("c", dtype="bool")
+        selected = switch(c, x, np.array([-np.inf]))
+        outputs = [
+            log1p(exp(selected)),
+            log1p(switch(c, exp(x), 0.0)),
+            log1p(switch(c, -exp(-x), 0.0)),
+        ]
+
+        result = RewriteTester([x, c], outputs, include=("canonicalize", "stabilize"))
+        result.assert_graph(
+            softplus(selected),
+            switch(c, softplus(x), np.array([0.0])),
+            switch(c, log1mexp(-x), np.array([0.0])),
+            strict_dtype=True,
+        )
+
+        result.assert_allclose(
+            [[1000.0, np.nan], [True, False]],
+            [[1000.0, 0.0], [1000.0, 0.0], [0.0, 0.0]],
+        )
+
+    def test_guarded_inverse_through_switch(self):
+        c = pt.vector("c", dtype="bool")
+        x = pt.dvector("x")
+        outputs = [exp(switch(c, log(x), -np.inf)), exp(switch(c, -np.inf, log(x)))]
+
+        result = RewriteTester([c, x], outputs, include=("stabilize", "specialize"))
+        zero = np.array([0.0])
+        guarded = switch(x >= zero, x, np.array([np.nan]))
+        result.assert_graph(switch(c, guarded, zero), switch(c, zero, guarded))
+
+        result.assert_eval([True, False, True], [0.0, 0.5, 2.0])
