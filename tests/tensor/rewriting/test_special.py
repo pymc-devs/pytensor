@@ -6,6 +6,7 @@ import scipy.special
 
 import pytensor
 import pytensor.scalar as ps
+import pytensor.tensor as pt
 from pytensor import shared
 from pytensor.compile import optdb
 from pytensor.compile.builders import OpFromGraph
@@ -152,6 +153,36 @@ class TestLogSoftmaxRewrites:
         assert check_stack_trace(f, ops_to_check="all")
 
 
+@pytest.mark.parametrize("axis", [None, 0, -1, (0, 1)])
+def test_softmax_bounds(axis):
+    x = matrix("x", shape=(5, 2))
+    p = softmax(x, axis=axis)
+    outputs = [p >= 0, pt.le(0, p), p <= 1, pt.ge(1, p)]
+
+    result = RewriteTester([x], outputs, include=("canonicalize", "stabilize"))
+    valid = pt.isfinite(x.max(axis=axis, keepdims=True, initial=-np.inf))
+    expected = pt.alloc(valid, 5, 2)
+    result.assert_graph(*[expected] * 4)
+
+    data = np.array(
+        [[0, -1000], [-np.inf, 0], [-np.inf, -np.inf], [np.inf, 0], [0, np.nan]],
+        dtype=x.dtype,
+    )
+    with np.errstate(invalid="ignore"):
+        result.assert_eval(data)
+
+
+def test_softmax_bounds_broadcast():
+    x = matrix("x", shape=(1, None))
+    p = softmax(x, axis=-1)
+    outputs = [p <= np.ones((3, 1)), p > 0, p < 1, p >= 0.5]
+
+    result = RewriteTester([x], outputs, include=("canonicalize", "stabilize"))
+
+    result.assert_eval(np.array([[0, -np.inf]], dtype=x.dtype))
+    result.assert_eval(np.empty((1, 0), dtype=x.dtype))
+
+
 def test_softmax_graph():
     """Make sure that sotfmax expressions are turned into
     a softmax Op.
@@ -197,7 +228,7 @@ def test_shared_exponential():
     grad_p = pytensor.grad((p * coeff).sum(), x)
     grad_log_p = pytensor.grad((log_p * coeff).sum(), x)
     grad_value = pytensor.grad(value.sum(), x)
-    out = [p, log_p, value, grad_p, grad_log_p, grad_value]
+    out = [p, log_p, value, grad_p, grad_log_p, grad_value, p >= 0, p <= 1]
     result = RewriteTester(
         [x, coeff],
         out,
@@ -207,6 +238,7 @@ def test_shared_exponential():
     nodes = result.rewr_fg.apply_nodes
     assert not any(isinstance(node.op, OpFromGraph) for node in nodes)
     assert sum(node.op == exp for node in nodes) == 1
+    assert sum(isinstance(node.op, Max) for node in nodes) == 1
 
 
 @pytest.mark.parametrize("mode", ["FAST_COMPILE", "FAST_RUN"])

@@ -9,6 +9,8 @@ Let p = sigmoid(x) and q = sigmoid(-x)
 | local_sigmoid_from_reciprocal | reciprocal(1 + exp(x)) → q | Stabilize, specialize |
 | local_1msigmoid | 1 - p → q | Canonicalize, stabilize, specialize |
 | local_1msigmoid_add | 1 + (-p) → q | Canonicalize, stabilize, specialize |
+| local_sigmoid_bounds | p <= 1 → ~isnan(x) | Stabilize |
+| local_sigmoid_bounds | p > 0 → x > -inf and p < 1 → x < inf | Stabilize |
 | local_sigmoid_logit | sigmoid(logit(x)) → x | Canonicalize, stabilize |
 | local_log_sigmoid_to_softplus | log(p) → -softplus(-x) | Stabilize, specialize |
 | local_log1p_neg_sigmoid_to_softplus | log1p(-p) → -softplus(x) | Stabilize, specialize |
@@ -42,12 +44,20 @@ If those cancellations move into stabilize, these sigmoid rewrites can drop
 their specialize registrations.
 """
 
+import numpy as np
+
 from pytensor.graph.rewriting.basic import PatternNodeRewriter, node_rewriter
+from pytensor.tensor.basic import constant
 from pytensor.tensor.math import (
     add,
     exp,
+    ge,
+    gt,
+    isnan,
+    le,
     log,
     log1p,
+    lt,
     mul,
     neg,
     reciprocal,
@@ -185,6 +195,47 @@ local_1msigmoid_add = PatternNodeRewriter(
 register_canonicalize(local_1msigmoid_add)
 register_stabilize(local_1msigmoid_add)
 register_specialize(local_1msigmoid_add)
+
+
+@register_stabilize
+@node_rewriter([sigmoid])
+def local_sigmoid_bounds(fgraph, node):
+    """Compare the logit directly before sigmoid rounds to zero or one.
+
+    sigmoid(x) <= 1 -> ~isnan(x)
+    sigmoid(x) > 0 -> x > -inf
+    sigmoid(x) < 1 -> x < inf
+
+    ``non_negative_comparison`` handles sigmoid(x) >= 0, sigmoid(x) < 0 and
+    comparisons with negative constants.
+    """
+    [x] = node.inputs
+    if x.type.kind == "c":
+        return None
+
+    replacements = {}
+    for client, index in fgraph.clients[node.out]:
+        if client.op not in (le, ge, lt, gt):
+            continue
+        bound = client.inputs[1 - index]
+        if not (isinstance(bound, TensorConstant) and bound.type.kind != "c"):
+            continue
+        comparison = client.op, index
+        if comparison in ((le, 0), (ge, 1)) and bound.unique_value == 1:
+            result = ~isnan(x)
+        elif x.type.kind != "f":
+            continue
+        elif comparison in ((gt, 0), (lt, 1)) and bound.unique_value == 0:
+            result = gt(x, constant(-np.inf, dtype=x.dtype))
+        elif comparison in ((lt, 0), (gt, 1)) and bound.unique_value == 1:
+            result = lt(x, constant(np.inf, dtype=x.dtype))
+        else:
+            continue
+        replacements[client.out] = broadcast_like_elemwise(
+            result, client, fgraph=fgraph, stack_trace=True
+        )
+    return replacements or None
+
 
 # sigmoid(logit(x)) -> x
 local_sigmoid_logit = PatternNodeRewriter(

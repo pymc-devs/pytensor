@@ -45,6 +45,21 @@ from tests.tensor.rewriting.math import _elemwise_int_dtype
 from tests.unittest_tools import RewriteTester, assert_equal_computations
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_exp_bounds(dtype):
+    x = pt.vector("x", dtype=dtype)
+    y = exp(x)
+    zero = np.zeros(1, dtype=dtype)
+    outputs = [y > zero, pt.lt(zero, y), pt.le(1, y), -y >= -1]
+
+    result = RewriteTester([x], outputs, include="stabilize")
+    positive = x > np.array([-np.inf], dtype=dtype)
+    result.assert_graph(positive, positive, x >= zero, x <= zero, strict_dtype=True)
+
+    data = np.array([-np.inf, -1000, -1e-20, 0, 1e-20, np.inf, np.nan], dtype=dtype)
+    result.assert_allclose([data], [data > -np.inf] * 2 + [data >= 0, data <= 0])
+
+
 def test_log_sqrt():
     x = pt.tensor("x", shape=(None, None))
     result = RewriteTester(
