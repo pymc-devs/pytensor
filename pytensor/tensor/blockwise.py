@@ -320,7 +320,9 @@ class Blockwise(COp):
     def make_node(self, *inputs):
         inputs = [as_tensor_variable(i) for i in inputs]
 
-        core_node = self._create_dummy_core_node(inputs)
+        core_node = self._create_dummy_core_node(
+            inputs, propagate_unbatched_core_inputs=True
+        )
 
         batch_ndims = max(
             inp.type.ndim - len(sig)

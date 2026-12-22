@@ -81,3 +81,18 @@ def test_grad_chained_vectorized_convolve1d(mode, x_shape):
         fn(x_test, alpha_test)[0],
         function([x, alpha_batch], grads, mode="FAST_COMPILE")(x_test, alpha_test)[0],
     )
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+@pytest.mark.parametrize("mode", ["valid", "full"])
+def test_batched_convolve1d_forward_and_grad_numba(mode, static_shapes):
+    x = dmatrix("x", shape=(8, 64) if static_shapes else (None, None))
+    w = dmatrix("w", shape=(8, 12) if static_shapes else (None, None))
+    out = convolve1d(x, w, mode=mode)
+    loss = (out**2).sum()
+    gx, gw = grad(loss, wrt=[x, w])
+
+    rng = np.random.default_rng((42, static_shapes, mode == "full"))
+    x_val = rng.normal(size=(8, 64))
+    w_val = rng.normal(size=(8, 12))
+    compare_numba_and_py([x, w], [out, gx, gw], [x_val, w_val], eval_obj_mode=False)

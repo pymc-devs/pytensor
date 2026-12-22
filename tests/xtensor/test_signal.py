@@ -27,7 +27,8 @@ def test_convolve_1d(mode):
 
     out = convolve1d(in1, in2, mode=mode, dims=("time", "kernel"))
     assert out.type.dims == ("batch_a", "batch_b", "batch_c", "time")
-    assert out.type.shape == (2, 3, 5, None)
+    expected_time_len = {"full": 27, "valid": 7, "same": 11}[mode]
+    assert out.type.shape == (2, 3, 5, expected_time_len)
 
     fn = xr_function([in1, in2], out)
     in1_test = xr_arange_like(in1)
