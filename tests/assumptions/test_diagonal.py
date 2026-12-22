@@ -296,6 +296,7 @@ class TestElemwiseAssumptions:
         "transform",
         [
             pytest.param(lambda d: -d, id="neg"),
+            pytest.param(lambda d: d.astype("bool"), id="cast"),
             pytest.param(lambda d: abs(d), id="abs"),
             pytest.param(lambda d: d**2, id="pow2"),
         ],

@@ -12,7 +12,7 @@ from pytensor.graph.traversal import toposort
 from pytensor.tensor.basic import Alloc, switch
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.extra_ops import broadcast_arrays
-from pytensor.tensor.math import Sum, add, int_div, mul, neg, sub, true_div
+from pytensor.tensor.math import Sum, add, int_div, mul, sub, true_div
 from pytensor.tensor.rewriting.basic import (
     register_canonicalize,
     register_specialize,
@@ -115,7 +115,7 @@ def guard_switch_nans(fgraph):
     - ``sum(s) / y  -> switch(any(c), sum(s) / y, 0)``
     - ``switch(b, s, 0) / y -> switch(c & b, x / y, 0)``
 
-    Negation and casts preserve all masks. Addition and
+    Unary ops that map zero to zero preserve all masks. Addition and
     subtraction ignore known zeros and keep only the switches shared by
     the remaining terms.
     When several switches guard the same result, combine their Boolean
@@ -229,10 +229,17 @@ def guard_switch_nans(fgraph):
             cond, branch, _ = active[0]
             active = ((op(cond), branch, None),)
 
-        elif op == neg or (
-            isinstance(op, Elemwise) and isinstance(op.scalar_op, ps.Cast)
+        elif (
+            isinstance(op, Elemwise)
+            and isinstance(op.scalar_op, ps.UnaryScalarOp)
+            and op.scalar_op.preserves_zero
         ):
-            active = masks.get(node.inputs[0])
+            # f(switch(c, x, 0)) -> switch(c, f(x), 0) when f(0) = 0.
+            x = node.inputs[0]
+            # We can't cast the switch's complex zero to a real dtype.
+            if x.type.kind == "c" and out.type.kind != "c":
+                continue
+            active = masks.get(x)
 
         elif op == add or op == sub:
             # x + y or x - y -> masks(x) ∩ masks(y), ignoring known zeros.

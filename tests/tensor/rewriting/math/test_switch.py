@@ -27,6 +27,20 @@ from tests.unittest_tools import RewriteTester
 
 
 class TestGuardSwitchNaNs:
+    def test_unary_mask(self):
+        """The mask can move through abs(0) = 0 but must stop before exp(0) = 1."""
+        mask = pt.vector("mask", dtype="bool")
+        x, y = dvector("x"), dvector("y")
+        masked = switch(mask, x, 0)
+        unchanged = exp(masked) / y
+        result = RewriteTester(
+            [mask, x, y], [abs(masked) / y, unchanged], include="guard_switch_nans"
+        )
+        result.assert_graph(switch(mask, abs(x) / y, 0), unchanged)
+        result.assert_allclose(
+            ([True, False], [-2, 3], [2, 0]), [[1, 0], [np.exp(-2) / 2, np.inf]]
+        )
+
     def test_sum_guard_through_mul_and_div(self):
         """A single guard must cover both the scaling and the division."""
         mask = pt.matrix("mask", dtype="bool")
