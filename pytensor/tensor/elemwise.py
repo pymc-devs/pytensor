@@ -17,7 +17,7 @@ from pytensor.graph.utils import MethodNotDefined
 from pytensor.link.c.basic import failure_code
 from pytensor.link.c.op import COp, OpenMPOp
 from pytensor.misc.frozendict import frozendict
-from pytensor.printing import Printer, pprint
+from pytensor.printing import Printer, latex_pprint, pprint
 from pytensor.scalar import get_scalar_type
 from pytensor.scalar.basic import Add, Cast, Mul, upcast
 from pytensor.scalar.basic import identity as scalar_identity
@@ -352,27 +352,27 @@ class DimShuffle(COp):
 
 
 class DimShufflePrinter(Printer):
-    def __p(self, new_order, pstate, r):
-        if new_order != () and new_order[0] == "x":
-            return f"{self.__p(new_order[1:], pstate, r)}"
-        #            return "[%s]" % self.__p(new_order[1:], pstate, r)
-        if list(new_order) == list(range(r.type.ndim)):
-            return pstate.pprinter.process(r)
-        if list(new_order) == list(reversed(range(r.type.ndim))):
-            return f"{pstate.pprinter.process(r)}.T"
-        return f"DimShuffle{{{', '.join(str(o) for o in new_order)}}}({pstate.pprinter.process(r)})"
+    def __init__(self, *, latex=False):
+        self.latex = latex
 
     def process(self, r, pstate):
-        if r.owner is None:
-            raise TypeError("Can only print DimShuffle.")
-        elif isinstance(r.owner.op, DimShuffle):
-            ord = r.owner.op.new_order
-            return self.__p(ord, pstate, r.owner.inputs[0])
-        else:
-            raise TypeError("Can only print DimShuffle.")
+        op, x = r.owner_op_and_inputs
+        arg = pstate.pprinter.process(x, pstate)
+        if op.is_left_expand_dims or op.new_order == tuple(range(x.ndim)):
+            return arg
+        if op.new_order == tuple(reversed(range(x.ndim))):
+            return rf"{{{arg}}}^{{T}}" if self.latex else f"{arg}.T"
+        if op.is_left_expanded_matrix_transpose:
+            return rf"{{{arg}}}^{{\mathrm{{mT}}}}" if self.latex else f"{arg}.mT"
+
+        order = ", ".join(map(str, op.new_order))
+        if self.latex:
+            return rf"\operatorname{{DimShuffle}}_{{{order}}}({arg})"
+        return f"DimShuffle{{{order}}}({arg})"
 
 
 pprint.assign(DimShuffle, DimShufflePrinter())
+latex_pprint.assign(DimShuffle, DimShufflePrinter(latex=True))
 
 
 class Elemwise(OpenMPOp):

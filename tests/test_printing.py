@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import pytensor
+import pytensor.tensor as pt
 from pytensor import config
 from pytensor.assumptions import assume
 from pytensor.compile.builders import OpFromGraph
@@ -25,6 +26,7 @@ from pytensor.printing import (
     PatternPrinter,
     PPrinter,
     Print,
+    PrinterState,
     _try_pydot_import,
     build_graph_model,
     char_from_number,
@@ -32,6 +34,7 @@ from pytensor.printing import (
     default_printer,
     get_node_by_id,
     iter_graph_nodes,
+    latex_pprint,
     min_informative_str,
     pp,
     pydotprint,
@@ -442,6 +445,93 @@ def test_pprint():
     x = dvector()
     y = x[1]
     assert pp(y) == "<Vector(float64, shape=(?,))>[1]"
+
+
+def test_pprint_named_leaves():
+    x = dvector("x")
+    a = x + 1
+    b = x * 2
+    a.name = b.name = "term"
+    result = a - b
+    result.name = "result"
+
+    state = PrinterState(pprinter=pp)
+    assert pp(result, state) == "((x + 1.0) - (x * 2.0))"
+    assert pp(result, state, named_leaves=True) == "(term - term)"
+    assert pp(result, named_leaves={"term"}) == "(term - term)"
+    assert pp(result, named_leaves=iter([a])) == "(term - (x * 2.0))"
+    assert pp(result, state) == "((x + 1.0) - (x * 2.0))"
+
+
+def test_pprint_named_leaves_op_dispatch():
+    x = dmatrix("x")
+    t = x.T
+    t.name = "t"
+    assert pp(t, named_leaves=True) == "x.T"
+    assert pp(t.T, named_leaves=True) == "t.T"
+    assert pp.process_graph([x], [t + x]) == "t = x.T\nreturn (t + x)"
+
+
+def test_pprint_named_leaves_nested():
+    a, b, x = pt.scalars("a", "b", "x")
+    mu = a + b * x
+    mu.name = "mu"
+    eta = pt.exp(mu)
+    assert pp(eta) == "Exp((a + (b * x)))"
+    assert pp(eta, named_leaves="mu") == "Exp(mu)"
+    assert latex_pprint(eta, named_leaves={mu}) == r"\exp(\mu)"
+    assert latex_pprint(eta) == r"\exp((a + (b \cdot x)))"
+    assert pp(pt.stack([mu, x]), named_leaves=True) == "[mu, x]"
+    k = pt.constant(2.0, name="k")
+    assert pp(k + k, named_leaves=True) == "(k + k)"
+    assert latex_pprint(k + k, named_leaves=True) == "(k + k)"
+
+
+def test_latex_pprint():
+    x, y = pt.scalars("x", "y")
+    assert latex_pprint(pt.sqrt(x**y) / pt.log(y)) == r"\frac{\sqrt{{x}^{y}}}{\log(y)}"
+    assert latex_pprint(-pt.sin(x) + pt.tanh(y)) == r"((-\sin(x)) + \tanh(y))"
+    assert (
+        latex_pprint(pt.softplus(pt.scalar("x_1%")))
+        == r"\operatorname{Softplus}(\text{x\_1\%})"
+    )
+
+
+def test_latex_pprint_reductions_and_indexing():
+    m = dmatrix("M")
+    idx = pt.ivector("i") + 1
+    idx.name = "idx"
+    assert latex_pprint(m.sum()) == r"\sum\left(M\right)"
+    assert latex_pprint(m.sum(axis=1)) == r"\sum_{1}\left(M\right)"
+    assert latex_pprint(m[1:3, 0]) == r"{M}_{[1:3,\,0]}"
+    assert latex_pprint(m[idx], named_leaves=True) == r"{M}_{[\text{idx}]}"
+    assert pp(m[idx], named_leaves=True) == "M[idx]"
+
+
+def test_pprint_matrix_products():
+    m = dmatrix("M")
+    for product in (m.T @ m, pt.dot(m.T, m)):
+        assert pp(product) == "(M.T @ M)"
+        assert latex_pprint(product) == r"({M}^{T} \times M)"
+    assert latex_pprint(m * m) == r"(M \cdot M)"
+
+
+def test_pprint_dimshuffle():
+    w = pt.tensor3("W")
+    assert pp(w.mT) == "W.mT"
+    assert pp(w.T) == "W.T"
+    assert latex_pprint(w.mT) == r"{W}^{\mathrm{mT}}"
+    assert latex_pprint(w.T) == r"{W}^{T}"
+    assert (
+        latex_pprint(w.dimshuffle(2, "x", 0, 1))
+        == r"\operatorname{DimShuffle}_{2, x, 0, 1}(W)"
+    )
+
+    x = dvector("x")
+    assert pp(x[:, None] * x) == "(DimShuffle{0, x}(x) * x)"
+    assert (
+        latex_pprint(x[:, None] * x) == r"(\operatorname{DimShuffle}_{0, x}(x) \cdot x)"
+    )
 
 
 def test_debugprint_inner_graph():

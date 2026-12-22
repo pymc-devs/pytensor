@@ -1962,7 +1962,7 @@ class MakeVectorPrinter(Printer):
             raise TypeError("Can only print make_vector.")
         elif isinstance(r.owner.op, MakeVector):
             with set_precedence(pstate):
-                s = [pstate.pprinter.process(inp) for inp in r.owner.inputs]
+                s = [pstate.pprinter.process(inp, pstate) for inp in r.owner.inputs]
             return f"[{', '.join(s)}]"
         else:
             raise TypeError("Can only print make_vector.")

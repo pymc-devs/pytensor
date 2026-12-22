@@ -43,7 +43,7 @@ then `a` will print before `b`.
 Printing graphs
 ---------------
 
-PyTensor provides two functions (:func:`pytensor.pp` and
+PyTensor provides two functions (:func:`pytensor.printing.pp` and
 :func:`pytensor.printing.debugprint`) to print a graph to the terminal before or after
 compilation.  These two functions print expression graphs in different ways:
 :func:`pp` is more compact and math-like, :func:`debugprint` is more verbose.
@@ -79,6 +79,36 @@ iteration number or other kinds of information in the name.
     To make graphs legible, :func:`pp` hides some Ops that are actually in the graph.  For example,
     automatic DimShuffles are not shown.
 
+
+By default, :func:`pp` expands named intermediate expressions. To refer to
+them by name, pass ``named_leaves=True``. The outermost expression is always
+expanded so you can print each definition separately.
+
+>>> from pytensor.printing import latex_pprint
+>>> a, b, x = pt.scalars("a", "b", "x")
+>>> mu = a + b * x
+>>> mu.name = "mu"
+>>> eta = pt.exp(mu)
+>>> pp(eta)
+'Exp((a + (b * x)))'
+>>> pp(eta, named_leaves=True)
+'Exp(mu)'
+>>> pp(mu, named_leaves=True)
+'(a + (b * x))'
+
+You can also pass a collection of names or variables. Use variables when
+two intermediates have the same name and only one should be expanded.
+
+>>> pp(eta, named_leaves={mu})
+'Exp(mu)'
+
+For notebooks or documents, :func:`latex_pprint` returns a LaTeX expression
+without math delimiters. It accepts the same selection of named variables.
+
+>>> print(latex_pprint(eta, named_leaves=True))
+\exp(\mu)
+>>> print(latex_pprint(mu))
+(a + (b \cdot x))
 
 2) The second function to print a graph is :func:`pytensor.printing.debugprint`
 
@@ -187,10 +217,16 @@ Reference
 
 .. autofunction:: pytensor.printing.debugprint
 
-.. function:: pytensor.pp(*args)
+.. function:: pp(expr, *, named_leaves=False)
+              pprint(expr, *, named_leaves=False)
 
-   Just a shortcut to :func:`pytensor.printing.pp`
+   Format an expression as text. Pass True to show named inputs by name,
+   or an iterable of names and variables to select specific inputs.
+   Matrix products use the @ operator.
 
-.. autofunction:: pytensor.printing.pp(*args)
+.. function:: latex_pprint(expr, *, named_leaves=False)
+
+   Format an expression as LaTeX. Common mathematical operations use
+   standard notation. Other operations appear as function calls.
 
 .. autofunction:: pytensor.printing.pydotprint
