@@ -334,7 +334,7 @@ def test_AdvancedIncSubtensor1(x, y, indices):
         ),
         (
             np.arange(3 * 4 * 5).reshape((3, 4, 5)),
-            rng.poisson(size=(2, 5)),
+            np.arange(20).reshape(2, 10)[:, ::2],  # Strided rows
             ([1, 2], [2, 3]),  # 2 vector indices
             False,
             False,
@@ -401,7 +401,7 @@ def test_AdvancedIncSubtensor1(x, y, indices):
         ),
         (
             np.arange(3 * 4 * 5).reshape((3, 4, 5)),
-            rng.poisson(size=(2, 5)),
+            np.arange(12).reshape(2, 6)[:, :5],  # Unit stride with gaps between rows
             ([1, 1], [2, 2]),  # Repeated indices
             True,
             True,
