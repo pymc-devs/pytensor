@@ -1937,10 +1937,13 @@ leaf_printer = LeafPrinter()
 
 
 class ConstantPrinter(Printer):
+    def __init__(self, formatter=str):
+        self.formatter = formatter
+
     def process(self, output, pstate):
         if output in pstate.memo:
             return pstate.memo[output]
-        r = str(output.data)
+        r = self.formatter(output.data)
         pstate.memo[output] = r
         return r
 
@@ -1962,6 +1965,8 @@ class DefaultPrinter(Printer):
         with set_precedence(pstate):
             args = ", ".join(pprinter.process(input, pstate) for input in node.inputs)
             r = f"{self.format_op(node.op)}({args})"
+            if len(node.outputs) > 1:
+                r += f"[{output.index}]"
 
         pstate.memo[output] = r
         return r
@@ -2141,6 +2146,24 @@ class LatexLeafPrinter(Printer):
         return rf"\text{{{name.translate(_latex_escapes)}}}"
 
 
+def _latex_constant(data):
+    if isinstance(data, np.ndarray):
+        if data.ndim:
+            # TeX ignores whitespace between elements in math mode.
+            array = np.array2string(
+                data, separator=", ", formatter={"all": _latex_constant}
+            )
+            return " ".join(array.split())
+        data = data[()]
+
+    text = str(data)
+    if isinstance(data, float | np.floating) and "e" in text:
+        mantissa, exponent = text.split("e")
+        power = rf"10^{{{int(exponent)}}}"
+        return power if mantissa == "1" else rf"{mantissa} \times {power}"
+    return text
+
+
 class LatexDefaultPrinter(DefaultPrinter):
     def format_op(self, op):
         return rf"\operatorname{{{str(op).translate(_latex_escapes)}}}"
@@ -2148,7 +2171,9 @@ class LatexDefaultPrinter(DefaultPrinter):
 
 latex_pprint: PPrinter = PPrinter(leaf_printer=LatexLeafPrinter())
 latex_pprint.assign(lambda pstate, r: True, LatexDefaultPrinter())
-latex_pprint.assign(lambda pstate, r: isinstance(r, Constant), constant_printer)
+latex_pprint.assign(
+    lambda pstate, r: isinstance(r, Constant), ConstantPrinter(_latex_constant)
+)
 
 
 # colors not used: orange, amber#FFBF00, purple, pink,

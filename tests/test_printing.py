@@ -497,6 +497,23 @@ def test_latex_pprint():
     )
 
 
+def test_latex_pprint_constants():
+    assert latex_pprint(pt.constant([1, 23])) == "[1, 23]"
+    assert latex_pprint(pt.constant([12, 3])) == "[12, 3]"
+    assert latex_pprint(pt.constant([[1, 2], [3, 4]])) == "[[1, 2], [3, 4]]"
+    assert latex_pprint(pt.constant(1e-6)) == r"10^{-6}"
+    assert (
+        latex_pprint(pt.constant([-2.5e-7, 1e20])) == r"[-2.5 \times 10^{-7}, 10^{20}]"
+    )
+
+
+@pytest.mark.parametrize("printer", [pp, latex_pprint])
+def test_pprint_multiple_outputs(printer):
+    values, vectors = pt.linalg.eigh(dmatrix("M"))
+    assert printer(values).endswith("(M)[0]")
+    assert printer(vectors).endswith("(M)[1]")
+
+
 def test_latex_pprint_reductions_and_indexing():
     m = dmatrix("M")
     idx = pt.ivector("i") + 1
