@@ -441,7 +441,7 @@ def numba_funcify_RandomVariable(op: RandomVariableWithCoreShape, node, **kwargs
         case core_rv_fn:
             core_cache_key = "__None__"
 
-    core_shape, _, size, *_ = node.inputs
+    _core_shape, _rng, size, *_ = node.inputs
     if isinstance(size.type, NoneTypeT):
         size = None
     dist_params = rv_op.dist_params(rv_node)
@@ -460,7 +460,7 @@ def numba_funcify_RandomVariable(op: RandomVariableWithCoreShape, node, **kwargs
         (rv_node.outputs[1].type.broadcastable[:batch_ndim],)
     )
     output_shapes = encode_literals(
-        (static_output_shape(node.outputs[1], batch_ndim, core_shape, size),)
+        (static_output_shape(node.outputs[1], batch_ndim, size),)
     )
     output_dtypes = encode_literals((rv_node.default_output().type.dtype,))
     inplace_pattern = encode_literals(())

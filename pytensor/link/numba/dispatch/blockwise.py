@@ -49,10 +49,7 @@ def numba_funcify_Blockwise(op: BlockwiseWithCoreShape, node, **kwargs):
         tuple(out.type.broadcastable[:batch_ndim] for out in node.outputs)
     )
     output_shapes = encode_literals(
-        tuple(
-            static_output_shape(out, batch_ndim, core_shape)
-            for out, core_shape in zip(node.outputs, node.inputs[nin:], strict=True)
-        )
+        tuple(static_output_shape(out, batch_ndim) for out in node.outputs)
     )
     output_dtypes = encode_literals(tuple(out.type.dtype for out in node.outputs))
     inplace_pattern = encode_literals(())

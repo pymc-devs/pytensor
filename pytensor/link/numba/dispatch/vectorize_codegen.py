@@ -30,24 +30,25 @@ def encode_literals(literals: Sequence) -> str:
     return base64.encodebytes(pickle.dumps(literals)).decode()
 
 
-def static_output_shape(output, batch_ndim, core_shape, size=None):
-    """Only embed explicit shape vectors that are constant and agree with the output type."""
-
-    def constant_shape(vector, expected):
-        if isinstance(vector, TensorConstant):
-            values = tuple(vector.data.tolist())
-            if all(
-                dim is None or dim == value
-                for dim, value in zip(expected, values, strict=True)
-            ):
-                return values
-        return (None,) * len(expected)
+def static_output_shape(output, batch_ndim, size=None):
+    """Return the output shape for code generation, with ``None`` for runtime lengths."""
+    # For nonempty core shapes, keep both batch and core lengths dynamic.
+    # Specializing these loops showed little speedup and reduced cache reuse.
+    if output.ndim != batch_ndim:
+        return (None,) * output.ndim
 
     shape = output.type.shape
-    batch = shape[:batch_ndim]
-    if size is not None:
-        batch = constant_shape(size, batch)
-    return batch + constant_shape(core_shape, shape[batch_ndim:])
+    if size is None:
+        return shape
+    # An explicit draw size takes precedence over the inferred shape.
+    if isinstance(size, TensorConstant):
+        values = tuple(size.data.tolist())
+        if all(
+            dim is None or dim == value
+            for dim, value in zip(shape, values, strict=True)
+        ):
+            return values
+    return (None,) * output.ndim
 
 
 def _jit_options() -> dict[str, Any]:
