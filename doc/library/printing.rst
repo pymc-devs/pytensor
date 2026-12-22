@@ -110,6 +110,28 @@ without math delimiters. It accepts the same selection of named variables.
 >>> print(latex_pprint(mu))
 (a + (b \cdot x))
 
+Use ``latex_pprint.process_graph(inputs, outputs)`` to display the named
+intermediates and their definitions together. The result is an aligned
+block that can be placed inside display math.
+
+>>> eta.name = "eta"
+>>> print(latex_pprint.process_graph([a, b, x], eta))
+\begin{aligned}
+\mu &= (a + (b \cdot x)) \\
+\eta &= \exp(\mu)
+\end{aligned}
+
+Both printers display matrix-vector products without the temporary column
+axis. Other axis changes, such as forming an outer product, remain visible.
+
+>>> X, beta = pt.matrix("X"), pt.vector("beta")
+>>> print(latex_pprint(X @ beta))
+(X\,\beta)
+
+The printers show the operations present in the graph. For example,
+a convolution in ``"same"`` mode appears as a valid convolution of a
+padded input.
+
 2) The second function to print a graph is :func:`pytensor.printing.debugprint`
 
 >>> pytensor.printing.debugprint(f.maker.fgraph.outputs[0])  # doctest: +NORMALIZE_WHITESPACE

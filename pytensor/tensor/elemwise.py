@@ -357,6 +357,18 @@ class DimShufflePrinter(Printer):
 
     def process(self, r, pstate):
         op, x = r.owner_op_and_inputs
+        if op.is_squeeze and op.drop == (x.ndim - 1,):
+            from pytensor.tensor._printing import matvec_inputs
+
+            if operands := matvec_inputs(x, pstate):
+                matrix, vector = operands
+                a = pstate.pprinter.process(matrix, pstate)
+                b = pstate.pprinter.process(vector, pstate)
+                if vector.ndim == 1:
+                    return rf"({a}\,{b})" if self.latex else f"({a} @ {b})"
+                name = r"\operatorname{matvec}" if self.latex else "matvec"
+                return f"{name}({a}, {b})"
+
         arg = pstate.pprinter.process(x, pstate)
         if op.is_left_expand_dims or op.new_order == tuple(range(x.ndim)):
             return arg

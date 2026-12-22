@@ -2647,9 +2647,6 @@ class Join(COp):
         return [tuple(out_shape)]
 
 
-pprint.assign(Join, printing.FunctionPrinter(["join"]))
-
-
 @_get_vector_length.register(Join)
 def _get_vector_length_Join(op, var):
     arrays = var.owner.inputs

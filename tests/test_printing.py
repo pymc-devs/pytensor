@@ -551,6 +551,110 @@ def test_pprint_dimshuffle():
     )
 
 
+def test_pprint_negative_base():
+    x = pt.vector("x")
+    assert pp((-2.0) ** x) == "((-2.0) ** x)"
+    assert latex_pprint((-2.0) ** x) == r"{(-2.0)}^{x}"
+    assert latex_pprint(pt.sqr(pt.constant(-2.0))) == r"{(-2.0)}^{2}"
+
+
+def test_pprint_matvec():
+    X = dmatrix("X")
+    beta = dvector("beta")
+    for product in (X @ beta, X.dot(beta), pt.tensor3("X") @ beta):
+        assert pp(product) == r"(X @ \beta)"
+        assert latex_pprint(product) == r"(X\,\beta)"
+
+    # Don't skip a named column, or turn a matrix product into a vector.
+    column = beta[:, None]
+    column.name = "b"
+    product = X @ column
+    assert pp(product, named_leaves=True) == "(X @ b)"
+    assert pp(product.squeeze(-1), named_leaves=True) == "DimShuffle{0}((X @ b))"
+    assert pp(pt.matvec(pt.tensor3("X"), dmatrix("B"))) == "matvec(X, B)"
+
+
+def test_pprint_piecewise():
+    x, y = pt.scalars("x", "y")
+    expr = pt.switch(x <= y, pt.sqr(x), pt.sigmoid(y))
+    assert pp(expr) == "((x ** 2) if (x <= y) else Sigmoid(y))"
+    assert latex_pprint(expr) == (
+        r"\begin{cases}{x}^{2} & \text{if } (x \le y) \\ \sigma(y) & \text{otherwise}\end{cases}"
+    )
+    assert latex_pprint(pt.gammaln(x)) == r"\log\Gamma(x)"
+
+
+def test_pprint_linalg():
+    A, b = dmatrix("A"), dvector("b")
+    assert pp(pt.linalg.solve(A, b)) == "solve(A, b)"
+    assert latex_pprint(pt.linalg.solve(A, b)) == r"\operatorname{solve}(A, b)"
+    assert (
+        pp(pt.linalg.solve_triangular(A, b, lower=True))
+        == "solve_triangular(A, b, lower=True)"
+    )
+    assert pp(pt.linalg.cholesky(A, lower=False)) == "chol_upper(A)"
+    assert r"\text{lower=False, unit\_diagonal=True}" in latex_pprint(
+        pt.linalg.solve_triangular(A, b, unit_diagonal=True)
+    )
+    assert (
+        latex_pprint(pt.linalg.cholesky(pt.tensor3("K"))) == r"\operatorname{chol}(K)"
+    )
+
+
+def test_pprint_axes():
+    x = dmatrix("X")
+    assert (
+        latex_pprint(pt.special.softmax(x, axis=-1))
+        == r"\operatorname{softmax}_{1}\left(X\right)"
+    )
+    assert (
+        latex_pprint(pt.logsumexp(x, axis=0))
+        == r"\operatorname{logsumexp}_{0}\left(X\right)"
+    )
+    assert pp(x.cumsum(axis=1)) == "cumsum(X, axis=1)"
+    assert pp(x.cumprod(axis=0)) == "cumprod(X, axis=0)"
+    assert (
+        latex_pprint(pt.concatenate([x, x], axis=1))
+        == r"\operatorname{join}_{1}\left(X, X\right)"
+    )
+    assert latex_pprint(pt.stack(pt.scalars("x", "y"))) == "[x, y]"
+
+    # A reduction over the core axis 0 is not a reduction over X's axis 0.
+    batched_sum = Blockwise(pt.math.Sum(axis=0), signature="(n)->()")(x)
+    assert "Blockwise" in latex_pprint(batched_sum)
+
+
+def test_pprint_convolution():
+    x, k = pt.vectors("x", "k")
+    assert latex_pprint(pt.signal.convolve1d(x, k)) == r"(x \ast_{\mathrm{full}} k)"
+    assert (
+        pp(pt.signal.convolve1d(x, k, mode="valid")) == "convolve(x, k, mode='valid')"
+    )
+    padded = pp(pt.signal.convolve1d(x, k, mode="same"))
+    assert "join(" in padded and "mode='valid'" in padded
+    a, b = pt.matrices("A", "B")
+    assert (
+        latex_pprint(pt.signal.convolve2d(a, b, mode="valid"))
+        == r"(A \ast_{\mathrm{valid}} B)"
+    )
+
+
+def test_latex_pprint_graph():
+    x = pt.scalar("x")
+    mu = pt.sqr(x)
+    mu.name = "mu"
+    eta = pt.exp(mu) + mu
+    eta.name = "eta_1"
+    equations = latex_pprint.process_graph([x], eta)
+    assert latex_pprint.process_graph([x], [eta, mu]) == equations
+    assert equations == (
+        "\\begin{aligned}\n"
+        "\\mu &= {x}^{2} \\\\\n"
+        "\\text{eta\\_1} &= (\\exp(\\mu) + \\mu)\n"
+        "\\end{aligned}"
+    )
+
+
 def test_debugprint_inner_graph():
     r1, r2 = MyVariable("1"), MyVariable("2")
     o1 = MyOp("op1")(r1, r2)

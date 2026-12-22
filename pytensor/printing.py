@@ -1736,6 +1736,12 @@ class Print(Op):
 class PrinterState(Scratchpad):
     named_leaves: bool | frozenset[str | Variable] = False
 
+    def is_named_leaf(self, var):
+        leaves = self.named_leaves
+        if var.name is None or leaves is False:
+            return False
+        return leaves is True or var in leaves or var.name in leaves
+
     def __init__(self, props=None, **more_props):
         if props is None:
             props = {}
@@ -2010,9 +2016,8 @@ class PPrinter(Printer):
             )
         elif pstate is None or isinstance(pstate, dict):
             pstate = PrinterState(pstate, pprinter=self)
-        elif r.name is not None and (leaves := pstate.named_leaves):
-            if leaves is True or r in leaves or r.name in leaves:
-                return self.leaf_printer.process(r, pstate)
+        elif pstate.is_named_leaf(r):
+            return self.leaf_printer.process(r, pstate)
         if getattr(r, "owner", None) is not None:
             if r.owner.op in self.printers_dict:
                 return self.printers_dict[r.owner.op].process(r, pstate)
@@ -2041,14 +2046,21 @@ class PPrinter(Printer):
             inputs = [inputs]
         if not isinstance(outputs, list | tuple):
             outputs = [outputs]
-        if display_inputs:
-            strings = [(0, "inputs: " + ", ".join(str(x) for x in [*inputs, *updates]))]
+        inputs = [*inputs, *updates]
+        nodes = toposort([*outputs, *updates.values()], inputs)
+        return self._format_graph(
+            nodes, outputs, updates, inputs if display_inputs else None
+        )
+
+    def _format_graph(self, nodes, outputs, updates, inputs):
+        if inputs is not None:
+            strings = [(0, "inputs: " + ", ".join(str(x) for x in inputs))]
         else:
             strings = []
         print_expr = partial(self.process, named_leaves=True)
         inv_updates = {b: a for (a, b) in updates.items()}
         i = 1
-        for node in toposort([*outputs, *updates.values()], [*inputs, *updates]):
+        for node in nodes:
             for output in node.outputs:
                 if output in inv_updates:
                     name = str(inv_updates[output])
@@ -2169,7 +2181,33 @@ class LatexDefaultPrinter(DefaultPrinter):
         return rf"\operatorname{{{str(op).translate(_latex_escapes)}}}"
 
 
-latex_pprint: PPrinter = PPrinter(leaf_printer=LatexLeafPrinter())
+class LatexPPrinter(PPrinter):
+    def _format_graph(self, nodes, outputs, updates, inputs):
+        expr = partial(self.process, named_leaves=True)
+        state = PrinterState(pprinter=self)
+
+        def name(var):
+            return self.leaf_printer.process(var, state)
+
+        lines = []
+        if inputs is not None:
+            lines.append(r"\text{inputs} &: " + ", ".join(map(name, inputs)))
+        defined = set()
+        for node in nodes:
+            for var in node.outputs:
+                if var.name is not None:
+                    lines.append(f"{name(var)} &= {expr(var)}")
+                    defined.add(var)
+        lines.extend(
+            rf"{name(v)} &\leftarrow {expr(value)}" for v, value in updates.items()
+        )
+        for i, var in enumerate(outputs):
+            if var not in defined:
+                lines.append(rf"\mathrm{{out}}_{{{i}}} &= {expr(var)}")
+        return "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}"
+
+
+latex_pprint: PPrinter = LatexPPrinter(leaf_printer=LatexLeafPrinter())
 latex_pprint.assign(lambda pstate, r: True, LatexDefaultPrinter())
 latex_pprint.assign(
     lambda pstate, r: isinstance(r, Constant), ConstantPrinter(_latex_constant)

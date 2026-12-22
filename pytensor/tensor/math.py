@@ -16,7 +16,7 @@ from pytensor.graph.op import Op
 from pytensor.graph.replace import _vectorize_node
 from pytensor.link.c.op import COp
 from pytensor.link.c.params_type import ParamsType
-from pytensor.printing import latex_pprint, pprint
+from pytensor.printing import pprint
 from pytensor.raise_op import Assert
 from pytensor.scalar.basic import BinaryScalarOp
 from pytensor.tensor import TensorLike
@@ -3107,22 +3107,6 @@ pprint.assign(sub, printing.OperatorPrinter("-", -2, "left"))
 pprint.assign(neg, printing.OperatorPrinter("-", 0, "either"))
 pprint.assign(true_div, printing.OperatorPrinter("/", -1, "left"))
 pprint.assign(int_div, printing.OperatorPrinter("//", -1, "left"))
-pprint.assign(pow, printing.OperatorPrinter("**", 1, "right"))
-
-latex_pprint.assign(add, printing.OperatorPrinter("+", -2, "either"))
-latex_pprint.assign(mul, printing.OperatorPrinter(r"\cdot", -1, "either"))
-latex_pprint.assign(sub, printing.OperatorPrinter("-", -2, "left"))
-latex_pprint.assign(neg, printing.OperatorPrinter("-", 0, "either"))
-latex_pprint.assign(true_div, printing.PatternPrinter(r"\frac{%(0)s}{%(1)s}"))
-latex_pprint.assign(
-    int_div, printing.PatternPrinter(r"\left\lfloor\frac{%(0)s}{%(1)s}\right\rfloor")
-)
-latex_pprint.assign(pow, printing.PatternPrinter(r"{%(0)s}^{%(1)s}"))
-latex_pprint.assign(mod, printing.OperatorPrinter(r"\bmod", -1, "left"))
-latex_pprint.assign(abs, printing.PatternPrinter(r"\left|%(0)s\right|"))
-latex_pprint.assign(sqrt, printing.PatternPrinter(r"\sqrt{%(0)s}"))
-for _op in (exp, log, sin, cos, tan, sinh, cosh, tanh, arcsin, arccos, arctan):
-    latex_pprint.assign(_op, printing.FunctionPrinter(["\\" + str(_op).lower()]))
 
 
 class Dot(Op):
@@ -3222,8 +3206,6 @@ class Dot(Op):
 
 
 _dot = Dot()
-pprint.assign(_dot, printing.OperatorPrinter("@", -1, "left"))
-latex_pprint.assign(_dot, printing.OperatorPrinter(r"\times", -1, "left"))
 
 
 def dot(l, r):
@@ -3927,23 +3909,6 @@ class ProdWithoutZeros(FixedOpCAReduce):
         return type(self)(axis=axis, dtype=dtype, acc_dtype=acc_dtype)
 
 
-class LatexReductionPrinter(printing.Printer):
-    def __init__(self, symbol):
-        self.symbol = symbol
-
-    def process(self, output, pstate):
-        op, x = output.owner_op_and_inputs
-        axes = "" if op.axis is None else "_{" + ", ".join(map(str, op.axis)) + "}"
-        arg = pstate.pprinter.process(x, pstate)
-        return rf"{self.symbol}{axes}\left({arg}\right)"
-
-
-latex_pprint.assign(Sum, LatexReductionPrinter(r"\sum"))
-latex_pprint.assign(Prod, LatexReductionPrinter(r"\prod"))
-latex_pprint.assign(Max, LatexReductionPrinter(r"\max"))
-latex_pprint.assign(Min, LatexReductionPrinter(r"\min"))
-
-
 def any(x, axis=None, keepdims=False):
     out = Any(axis)(x)
 
@@ -3992,8 +3957,6 @@ def power(x, y):
 
 
 _matmul = Blockwise(_dot, name="Matmul")
-pprint.assign(_matmul, printing.OperatorPrinter("@", -1, "left"))
-latex_pprint.assign(_matmul, printing.OperatorPrinter(r"\times", -1, "left"))
 
 
 def matmul(x1: "ArrayLike", x2: "ArrayLike", dtype: Optional["DTypeLike"] = None):
