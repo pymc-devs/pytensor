@@ -1,5 +1,6 @@
 import copy
 import logging
+import math
 import time
 from io import StringIO
 
@@ -2174,11 +2175,13 @@ class TestLocalErfc:
         f = function([x], erfc(-1.0 * x) + (-1), mode=self.mode)
         assert [n.op for n in f.maker.fgraph.toposort()] == [erf]
 
-    def test_unsigned_integer_negation(self):
-        x = scalar("x", dtype="uint8")
-        outputs = [1 + erf(x), -1 + erfc(-x)]
+    def test_integer_negation(self):
+        x = scalar("x", dtype="int8")
+        u = scalar("u", dtype="uint8")
+        outputs = [1 + erf(x), pt.log1p(erf(x)), 1 + erf(u), -1 + erfc(-u)]
+
         result = RewriteTester(
-            [x], outputs, include=("canonicalize", "stabilize", "specialize")
+            [x, u], outputs, include=("canonicalize", "stabilize", "specialize")
         )
         result.assert_graph(*outputs)
 
@@ -2190,6 +2193,32 @@ class TestLocalErfc:
                 [x], outputs, include=("canonicalize", "stabilize", "specialize")
             )
         result.assert_graph(*outputs)
+
+    def test_log_erf_complements(self):
+        x, y, z = pt.dscalars("x", "y", "z")
+        outputs = [
+            log(1 - erf(x)),
+            log(1 + erf(y)),
+            log(1 - erfc(z)),
+            pt.log1p(-erf(x)),
+            pt.log1p(erf(y)),
+            pt.log1p(-erfc(z)),
+        ]
+
+        # Check the common form before log(erfc(x)) expands its tail approximation.
+        result = RewriteTester(
+            [x, y, z],
+            outputs,
+            include=("canonicalize", "stabilize"),
+            exclude=("local_log_erfc",),
+        )
+        expected = [log(erfc(x)), log(erfc(-y)), log(erf(z))]
+        result.assert_graph(*expected, *expected)
+
+        # erf(6) and erfc(1e-20) both round to one.
+        tail = np.log(math.erfc(6))
+        near_zero = np.log(math.erf(1e-20))
+        result.assert_allclose([6.0, -6.0, 1e-20], [tail, tail, near_zero] * 2)
 
     def test_local_log_erfc(self):
         val = [-30, -27, -26, -11, -10, -3, -2, -1, 0, 1, 2, 3, 10, 11, 26, 27, 28, 30]

@@ -75,6 +75,7 @@ from pytensor.tensor.math import (
     kve,
     le,
     log,
+    log1p,
     lt,
     mul,
     neg,
@@ -140,6 +141,10 @@ def scalarconsts_rest(inputs, elemwise=True, only_process_constants=False):
         except NotScalarConstantError:
             nonconsts.append(i)
     return consts, origconsts, nonconsts
+
+
+def float_var(x: str):
+    return dict(pattern=x, constraint=lambda var: var.type.kind == "f")
 
 
 def signed_real_var(x: str):
@@ -2953,9 +2958,9 @@ def local_greedy_distributor(fgraph, node):
 get_clients_at_depth1 = partial(get_clients_at_depth, depth=1)
 get_clients_at_depth2 = partial(get_clients_at_depth, depth=2)
 
-# 1+erf(x)=>erfc(-x)
+# 1 + erf(x) -> erfc(-x)
 local_one_plus_erf = PatternNodeRewriter(
-    (add, 1, (erf, signed_real_var("x"))),
+    (add, 1, (erf, float_var("x"))),
     (erfc, (neg, "x")),
     allow_multiple_clients=True,
     name="local_one_plus_erf",
@@ -3021,6 +3026,46 @@ register_stabilize(local_erf_neg_minus_one)
 register_specialize(local_erf_neg_minus_one)
 
 
+# Match the arithmetic rewrites above when local_log1p runs first.
+# Prefer finite tails even though log1p is more accurate near zero.
+
+# log1p(erf(x)) -> log(erfc(-x))
+local_log1p_erf = PatternNodeRewriter(
+    (log1p, (erf, float_var("x"))),
+    (log, (erfc, (neg, "x"))),
+    allow_multiple_clients=True,
+    values_eq_approx=values_eq_approx_remove_inf,
+    name="local_log1p_erf",
+    tracks=[erf],
+    get_nodes=get_clients_at_depth1,
+)
+register_stabilize(local_log1p_erf)
+
+# log1p(-erf(x)) -> log(erfc(x))
+local_log1p_neg_erf = PatternNodeRewriter(
+    (log1p, (neg, (erf, real_var("x")))),
+    (log, (erfc, "x")),
+    allow_multiple_clients=True,
+    values_eq_approx=values_eq_approx_remove_inf,
+    name="local_log1p_neg_erf",
+    tracks=[erf],
+    get_nodes=get_clients_at_depth2,
+)
+register_stabilize(local_log1p_neg_erf)
+
+# log1p(-erfc(x)) -> log(erf(x))
+local_log1p_neg_erfc = PatternNodeRewriter(
+    (log1p, (neg, (erfc, "x"))),
+    (log, (erf, "x")),
+    allow_multiple_clients=True,
+    values_eq_approx=values_eq_approx_remove_inf,
+    name="local_log1p_neg_erfc",
+    tracks=[erfc],
+    get_nodes=get_clients_at_depth2,
+)
+register_stabilize(local_log1p_neg_erfc)
+
+
 @register_stabilize
 @register_specialize
 @node_rewriter([log])
@@ -3049,11 +3094,11 @@ def local_log_erfc(fgraph, node):
 
     node.tag.local_log_erfc_applied = True
 
-    x = node.inputs[0].owner.inputs[0]
+    x = cast(node.inputs[0].owner.inputs[0], node.out.dtype)
     stab_value = (
         -(x**2)
         - log(x)
-        - 0.5 * log(np.pi)
+        - constant(0.5 * np.log(np.pi), dtype=node.out.dtype)
         + log(1 - 1 / (2 * x**2) + 3 / (4 * x**4) - 15 / (8 * x**6))
     )
 
