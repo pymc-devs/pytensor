@@ -17,7 +17,7 @@ from pytensor.graph.utils import MethodNotDefined
 from pytensor.link.c.basic import failure_code
 from pytensor.link.c.op import COp, OpenMPOp
 from pytensor.misc.frozendict import frozendict
-from pytensor.printing import Printer, latex_pprint, pprint
+from pytensor.printing import LatexDefaultPrinter, Printer, latex_pprint, pprint
 from pytensor.scalar import get_scalar_type
 from pytensor.scalar.basic import Add, Cast, Mul, upcast
 from pytensor.scalar.basic import identity as scalar_identity
@@ -354,6 +354,7 @@ class DimShuffle(COp):
 class DimShufflePrinter(Printer):
     def __init__(self, *, latex=False):
         self.latex = latex
+        self.format_op = LatexDefaultPrinter().format_op if latex else str
 
     def process(self, r, pstate):
         op, x = r.owner_op_and_inputs
@@ -377,10 +378,7 @@ class DimShufflePrinter(Printer):
         if op.is_left_expanded_matrix_transpose:
             return rf"{{{arg}}}^{{\mathrm{{mT}}}}" if self.latex else f"{arg}.mT"
 
-        order = ", ".join(map(str, op.new_order))
-        if self.latex:
-            return rf"\operatorname{{DimShuffle}}_{{{order}}}({arg})"
-        return f"DimShuffle{{{order}}}({arg})"
+        return f"{self.format_op(op)}({arg})"
 
 
 pprint.assign(DimShuffle, DimShufflePrinter())

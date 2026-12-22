@@ -539,15 +539,17 @@ def test_pprint_dimshuffle():
     assert pp(w.T) == "W.T"
     assert latex_pprint(w.mT) == r"{W}^{\mathrm{mT}}"
     assert latex_pprint(w.T) == r"{W}^{T}"
+    assert pp(w.dimshuffle(2, 0, 1)) == "Transpose{axes=(2, 0, 1)}(W)"
     assert (
         latex_pprint(w.dimshuffle(2, "x", 0, 1))
-        == r"\operatorname{DimShuffle}_{2, x, 0, 1}(W)"
+        == r"\operatorname{DimShuffle\{order=[2,x,0,1]\}}(W)"
     )
 
     x = dvector("x")
-    assert pp(x[:, None] * x) == "(DimShuffle{0, x}(x) * x)"
+    assert pp(x[:, None] * x) == "(ExpandDims{axis=1}(x) * x)"
     assert (
-        latex_pprint(x[:, None] * x) == r"(\operatorname{DimShuffle}_{0, x}(x) \cdot x)"
+        latex_pprint(x[:, None] * x)
+        == r"(\operatorname{ExpandDims\{axis=1\}}(x) \cdot x)"
     )
 
 
@@ -570,7 +572,12 @@ def test_pprint_matvec():
     column.name = "b"
     product = X @ column
     assert pp(product, named_leaves=True) == "(X @ b)"
-    assert pp(product.squeeze(-1), named_leaves=True) == "DimShuffle{0}((X @ b))"
+    squeezed = product.squeeze(-1)
+    assert pp(squeezed, named_leaves=True) == "Squeeze{axis=1}((X @ b))"
+    assert (
+        latex_pprint(squeezed, named_leaves=True)
+        == r"\operatorname{Squeeze\{axis=1\}}((X \times b))"
+    )
     assert pp(pt.matvec(pt.tensor3("X"), dmatrix("B"))) == "matvec(X, B)"
 
 
