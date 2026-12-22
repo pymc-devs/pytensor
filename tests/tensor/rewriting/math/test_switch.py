@@ -49,6 +49,8 @@ class TestGuardSwitchNaNs:
         unchanged = [
             left,
             scale / left,
+            # A switch with a literal zero would promote this result to int.
+            (left / scale).astype("bool"),
             pt.switch(mask, x, 1).sum() * scale,
             pt.switch(mask.any(axis=0), left.astype("float32") / scale, 0),
         ]
@@ -100,6 +102,40 @@ class TestGuardSwitchNaNs:
         result.assert_eval(
             [True, True, False], [True, False, False], [1, 2, 3], [4, 5, 6]
         )
+
+    def test_nested_guards(self):
+        """Only the quotient uses both guards. The sum shares just a."""
+        a, b = (pt.vector(name, dtype="bool") for name in ("a", "b"))
+        x, y = dvector("x"), dvector("y")
+        masked = switch(a, x, 0)
+        quotient = switch(b, masked, 0) / y
+        result = RewriteTester(
+            [a, b, x, y], [quotient, masked + quotient], include="guard_switch_nans"
+        )
+        result.assert_graph(
+            switch(a & b, x / y, 0),
+            switch(a, x + switch(b, x / y, 0), 0),
+        )
+        result.assert_allclose(
+            ([True, True, False], [True, False, True], [2, 3, 4], [2, 0, 0]),
+            [[1, 0, 0], [3, 3, 0]],
+        )
+
+    def test_repeated_guard(self):
+        """A repeated condition needs one switch, but both zero shapes matter."""
+        mask = pt.vector("mask", dtype="bool")
+        x, y = dvector("x"), dvector("y")
+        m, n = pt.iscalars("m", "n")
+        left, right = pt.zeros(m, dtype=x.dtype), pt.zeros(n, dtype=x.dtype)
+        masked = switch(mask, switch(mask, x, left), right)
+        result = RewriteTester(
+            [mask, x, y, m, n], [masked / y], include="guard_switch_nans"
+        )
+        result.assert_graph(switch(mask, x / y, pt.broadcast_arrays(left, right)[0]))
+        result.assert_eval([True, False], [2, 3], [1, 2], 2, 2)
+        for lengths in [(2, 3), (3, 2)]:
+            with pytest.raises(ValueError, match="broadcast"):
+                result.rewr_fn([True, False], [2, 3], [1, 2], *lengths)
 
     def test_masked_condition(self):
         """A downstream switch must use the rewritten condition."""
@@ -175,6 +211,34 @@ class TestSwitchGradients:
         dx, dy = fn([[True, False]], [0, 1], [1, 0])
         np.testing.assert_array_equal(dx, [np.inf, 0])
         np.testing.assert_array_equal(dy, [0, np.inf])
+
+    @pytest.mark.parametrize("linear_fallback", [False, True], ids=["zero", "linear"])
+    def test_nested_masks(self, linear_fallback):
+        """At x=1 only the fallback contributes to the gradient."""
+        x = dvector("x")
+        z = pt.special.logit(x)
+        fallback = x if linear_fallback else 0
+        loss = switch(x > 0, switch(x < 1, z - z**2, fallback), 0).sum()
+        grad = function([x], pytensor.grad(loss, x))
+        expected = [0, 4, 1 if linear_fallback else 0]
+        np.testing.assert_array_equal(grad([0, 0.5, 1]), expected)
+
+    def test_nested_complementary_masks(self):
+        """Both branches use z, so autodiff adds their contributions to dL/dz.
+
+        The left branch contributes -1 at x = 0.25 and the right contributes
+        +1 at x = 0.75. At either endpoint the sum is zero. Differentiating
+        the logit divides that sum by x * (1 - x), so both endpoint checks
+        must guard the division to avoid 0/0.
+        """
+        x = dvector("x")
+        z = pt.special.logit(x)
+        below_half = x < 0.5
+        left = switch(below_half, -z, 0)
+        right = switch(~below_half, z, 0)
+        loss = switch(x <= 0, 0, switch(x >= 1, 0, left + right)).sum()
+        grad = function([x], pytensor.grad(loss, x))
+        np.testing.assert_allclose(grad([0, 0.25, 0.75, 1]), [0, -16 / 3, 16 / 3, 0])
 
     def test_shared_intermediate(self):
         """An unused infinite censoring bound must contribute zero to the gradient."""
