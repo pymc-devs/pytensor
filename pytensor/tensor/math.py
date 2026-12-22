@@ -3107,7 +3107,6 @@ pprint.assign(sub, printing.OperatorPrinter("-", -2, "left"))
 pprint.assign(neg, printing.OperatorPrinter("-", 0, "either"))
 pprint.assign(true_div, printing.OperatorPrinter("/", -1, "left"))
 pprint.assign(int_div, printing.OperatorPrinter("//", -1, "left"))
-pprint.assign(pow, printing.OperatorPrinter("**", 1, "right"))
 
 
 class Dot(Op):
@@ -3207,9 +3206,6 @@ class Dot(Op):
 
 
 _dot = Dot()
-pprint.assign(
-    _dot, printing.OperatorPrinter(printing.special["middle_dot"], -1, "left")
-)
 
 
 def dot(l, r):

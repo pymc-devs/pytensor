@@ -15,7 +15,7 @@ from pytensor.gradient import DisconnectedType, disconnected_type
 from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.graph.replace import _vectorize_node
 from pytensor.link.c.op import COp
-from pytensor.printing import Printer, pprint, set_precedence
+from pytensor.printing import Printer, latex_pprint, pprint, set_precedence
 from pytensor.scalar.basic import (
     Cast,
     ScalarConstant,
@@ -1461,14 +1461,14 @@ class SubtensorPrinter(Printer):
                 return ""
             elif isinstance(comp, int):
                 with set_precedence(pstate):
-                    return pstate.pprinter.process(inputs.pop(0))
+                    return pstate.pprinter.process(inputs.pop(0), pstate)
             else:
                 return str(comp)
 
         for entry in idxs:
             if isinstance(entry, int):
                 with set_precedence(pstate):
-                    sidxs.append(pstate.pprinter.process(inputs.pop(0)))
+                    sidxs.append(pstate.pprinter.process(inputs.pop(0), pstate))
             elif isinstance(entry, slice):
                 msg1 = process_slice_component(entry.start)
                 msg2 = process_slice_component(entry.stop)
@@ -1482,10 +1482,19 @@ class SubtensorPrinter(Printer):
         with set_precedence(pstate, 1000):
             sub = pstate.pprinter.process(input, pstate)
 
-        return f"{sub}[{', '.join(sidxs)}]"
+        return self.format_indices(sub, sidxs)
+
+    def format_indices(self, sub, indices):
+        return f"{sub}[{', '.join(indices)}]"
+
+
+class LatexSubtensorPrinter(SubtensorPrinter):
+    def format_indices(self, sub, indices):
+        return rf"{{{sub}}}_{{[{r',\,'.join(indices)}]}}"
 
 
 pprint.assign(Subtensor, SubtensorPrinter())
+latex_pprint.assign(Subtensor, LatexSubtensorPrinter())
 
 
 class IncSubtensor(BaseSubtensor, COp):
@@ -2294,6 +2303,7 @@ class AdvancedSubtensorPrinter(SubtensorPrinter):
 
 
 pprint.assign(AdvancedSubtensor, AdvancedSubtensorPrinter())
+latex_pprint.assign(AdvancedSubtensor, LatexSubtensorPrinter())
 
 
 def advanced_subtensor(x, *index_variables):

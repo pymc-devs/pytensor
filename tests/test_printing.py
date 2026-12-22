@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import pytensor
+import pytensor.tensor as pt
 from pytensor import config
 from pytensor.assumptions import assume
 from pytensor.compile.builders import OpFromGraph
@@ -25,6 +26,7 @@ from pytensor.printing import (
     PatternPrinter,
     PPrinter,
     Print,
+    PrinterState,
     _try_pydot_import,
     build_graph_model,
     char_from_number,
@@ -32,6 +34,7 @@ from pytensor.printing import (
     default_printer,
     get_node_by_id,
     iter_graph_nodes,
+    latex_pprint,
     min_informative_str,
     pp,
     pydotprint,
@@ -442,6 +445,221 @@ def test_pprint():
     x = dvector()
     y = x[1]
     assert pp(y) == "<Vector(float64, shape=(?,))>[1]"
+
+
+def test_pprint_named_leaves():
+    x = dvector("x")
+    a = x + 1
+    b = x * 2
+    a.name = b.name = "term"
+    result = a - b
+    result.name = "result"
+
+    state = PrinterState(pprinter=pp)
+    assert pp(result, state) == "((x + 1.0) - (x * 2.0))"
+    assert pp(result, state, named_leaves=True) == "(term - term)"
+    assert pp(result, named_leaves={"term"}) == "(term - term)"
+    assert pp(result, named_leaves=iter([a])) == "(term - (x * 2.0))"
+    assert pp(result, state) == "((x + 1.0) - (x * 2.0))"
+
+
+def test_pprint_named_leaves_op_dispatch():
+    x = dmatrix("x")
+    t = x.T
+    t.name = "t"
+    assert pp(t, named_leaves=True) == "x.T"
+    assert pp(t.T, named_leaves=True) == "t.T"
+    assert pp.process_graph([x], [t + x]) == "t = x.T\nreturn (t + x)"
+
+
+def test_pprint_named_leaves_nested():
+    a, b, x = pt.scalars("a", "b", "x")
+    mu = a + b * x
+    mu.name = "mu"
+    eta = pt.exp(mu)
+    assert pp(eta) == "Exp((a + (b * x)))"
+    assert pp(eta, named_leaves="mu") == "Exp(mu)"
+    assert latex_pprint(eta, named_leaves={mu}) == r"\exp(\mu)"
+    assert latex_pprint(eta) == r"\exp((a + (b \cdot x)))"
+    assert pp(pt.stack([mu, x]), named_leaves=True) == "[mu, x]"
+    k = pt.constant(2.0, name="k")
+    assert pp(k + k, named_leaves=True) == "(k + k)"
+    assert latex_pprint(k + k, named_leaves=True) == "(k + k)"
+
+
+def test_latex_pprint():
+    x, y = pt.scalars("x", "y")
+    assert latex_pprint(pt.sqrt(x**y) / pt.log(y)) == r"\frac{\sqrt{{x}^{y}}}{\log(y)}"
+    assert latex_pprint(-pt.sin(x) + pt.tanh(y)) == r"((-\sin(x)) + \tanh(y))"
+    assert (
+        latex_pprint(pt.softplus(pt.scalar("x_1%")))
+        == r"\operatorname{Softplus}(\text{x\_1\%})"
+    )
+
+
+def test_latex_pprint_constants():
+    assert latex_pprint(pt.constant([1, 23])) == "[1, 23]"
+    assert latex_pprint(pt.constant([12, 3])) == "[12, 3]"
+    assert latex_pprint(pt.constant([[1, 2], [3, 4]])) == "[[1, 2], [3, 4]]"
+    assert latex_pprint(pt.constant(1e-6)) == r"10^{-6}"
+    assert (
+        latex_pprint(pt.constant([-2.5e-7, 1e20])) == r"[-2.5 \times 10^{-7}, 10^{20}]"
+    )
+
+
+@pytest.mark.parametrize("printer", [pp, latex_pprint])
+def test_pprint_multiple_outputs(printer):
+    values, vectors = pt.linalg.eigh(dmatrix("M"))
+    assert printer(values).endswith("(M)[0]")
+    assert printer(vectors).endswith("(M)[1]")
+
+
+def test_latex_pprint_reductions_and_indexing():
+    m = dmatrix("M")
+    idx = pt.ivector("i") + 1
+    idx.name = "idx"
+    assert latex_pprint(m.sum()) == r"\sum\left(M\right)"
+    assert latex_pprint(m.sum(axis=1)) == r"\sum_{1}\left(M\right)"
+    assert latex_pprint(m[1:3, 0]) == r"{M}_{[1:3,\,0]}"
+    assert latex_pprint(m[idx], named_leaves=True) == r"{M}_{[\text{idx}]}"
+    assert pp(m[idx], named_leaves=True) == "M[idx]"
+
+
+def test_pprint_matrix_products():
+    m = dmatrix("M")
+    for product in (m.T @ m, pt.dot(m.T, m)):
+        assert pp(product) == "(M.T @ M)"
+        assert latex_pprint(product) == r"({M}^{T} \times M)"
+    assert latex_pprint(m * m) == r"(M \cdot M)"
+
+
+def test_pprint_dimshuffle():
+    w = pt.tensor3("W")
+    assert pp(w.mT) == "W.mT"
+    assert pp(w.T) == "W.T"
+    assert latex_pprint(w.mT) == r"{W}^{\mathrm{mT}}"
+    assert latex_pprint(w.T) == r"{W}^{T}"
+    assert pp(w.dimshuffle(2, 0, 1)) == "Transpose{axes=(2, 0, 1)}(W)"
+    assert (
+        latex_pprint(w.dimshuffle(2, "x", 0, 1))
+        == r"\operatorname{DimShuffle\{order=[2,x,0,1]\}}(W)"
+    )
+
+    x = dvector("x")
+    assert pp(x[:, None] * x) == "(ExpandDims{axis=1}(x) * x)"
+    assert (
+        latex_pprint(x[:, None] * x)
+        == r"(\operatorname{ExpandDims\{axis=1\}}(x) \cdot x)"
+    )
+
+
+def test_pprint_negative_base():
+    x = pt.vector("x")
+    assert pp((-2.0) ** x) == "((-2.0) ** x)"
+    assert latex_pprint((-2.0) ** x) == r"{(-2.0)}^{x}"
+    assert latex_pprint(pt.sqr(pt.constant(-2.0))) == r"{(-2.0)}^{2}"
+
+
+def test_pprint_matvec():
+    X = dmatrix("X")
+    beta = dvector("beta")
+    for product in (X @ beta, X.dot(beta), pt.tensor3("X") @ beta):
+        assert pp(product) == r"(X @ \beta)"
+        assert latex_pprint(product) == r"(X\,\beta)"
+
+    # Don't skip a named column, or turn a matrix product into a vector.
+    column = beta[:, None]
+    column.name = "b"
+    product = X @ column
+    assert pp(product, named_leaves=True) == "(X @ b)"
+    squeezed = product.squeeze(-1)
+    assert pp(squeezed, named_leaves=True) == "Squeeze{axis=1}((X @ b))"
+    assert (
+        latex_pprint(squeezed, named_leaves=True)
+        == r"\operatorname{Squeeze\{axis=1\}}((X \times b))"
+    )
+    assert pp(pt.matvec(pt.tensor3("X"), dmatrix("B"))) == "matvec(X, B)"
+
+
+def test_pprint_piecewise():
+    x, y = pt.scalars("x", "y")
+    expr = pt.switch(x <= y, pt.sqr(x), pt.sigmoid(y))
+    assert pp(expr) == "((x ** 2) if (x <= y) else Sigmoid(y))"
+    assert latex_pprint(expr) == (
+        r"\begin{cases}{x}^{2} & \text{if } (x \le y) \\ \sigma(y) & \text{otherwise}\end{cases}"
+    )
+    assert latex_pprint(pt.gammaln(x)) == r"\log\Gamma(x)"
+
+
+def test_pprint_linalg():
+    A, b = dmatrix("A"), dvector("b")
+    assert pp(pt.linalg.solve(A, b)) == "solve(A, b)"
+    assert latex_pprint(pt.linalg.solve(A, b)) == r"\operatorname{solve}(A, b)"
+    assert (
+        pp(pt.linalg.solve_triangular(A, b, lower=True))
+        == "solve_triangular(A, b, lower=True)"
+    )
+    assert pp(pt.linalg.cholesky(A, lower=False)) == "chol_upper(A)"
+    assert r"\text{lower=False, unit\_diagonal=True}" in latex_pprint(
+        pt.linalg.solve_triangular(A, b, unit_diagonal=True)
+    )
+    assert (
+        latex_pprint(pt.linalg.cholesky(pt.tensor3("K"))) == r"\operatorname{chol}(K)"
+    )
+
+
+def test_pprint_axes():
+    x = dmatrix("X")
+    assert (
+        latex_pprint(pt.special.softmax(x, axis=-1))
+        == r"\operatorname{softmax}_{1}\left(X\right)"
+    )
+    assert (
+        latex_pprint(pt.logsumexp(x, axis=0))
+        == r"\operatorname{logsumexp}_{0}\left(X\right)"
+    )
+    assert pp(x.cumsum(axis=1)) == "cumsum(X, axis=1)"
+    assert pp(x.cumprod(axis=0)) == "cumprod(X, axis=0)"
+    assert (
+        latex_pprint(pt.concatenate([x, x], axis=1))
+        == r"\operatorname{join}_{1}\left(X, X\right)"
+    )
+    assert latex_pprint(pt.stack(pt.scalars("x", "y"))) == "[x, y]"
+
+    # A reduction over the core axis 0 is not a reduction over X's axis 0.
+    batched_sum = Blockwise(pt.math.Sum(axis=0), signature="(n)->()")(x)
+    assert "Blockwise" in latex_pprint(batched_sum)
+
+
+def test_pprint_convolution():
+    x, k = pt.vectors("x", "k")
+    assert latex_pprint(pt.signal.convolve1d(x, k)) == r"(x \ast_{\mathrm{full}} k)"
+    assert (
+        pp(pt.signal.convolve1d(x, k, mode="valid")) == "convolve(x, k, mode='valid')"
+    )
+    padded = pp(pt.signal.convolve1d(x, k, mode="same"))
+    assert "join(" in padded and "mode='valid'" in padded
+    a, b = pt.matrices("A", "B")
+    assert (
+        latex_pprint(pt.signal.convolve2d(a, b, mode="valid"))
+        == r"(A \ast_{\mathrm{valid}} B)"
+    )
+
+
+def test_latex_pprint_graph():
+    x = pt.scalar("x")
+    mu = pt.sqr(x)
+    mu.name = "mu"
+    eta = pt.exp(mu) + mu
+    eta.name = "eta_1"
+    equations = latex_pprint.process_graph([x], eta)
+    assert latex_pprint.process_graph([x], [eta, mu]) == equations
+    assert equations == (
+        "\\begin{aligned}\n"
+        "\\mu &= {x}^{2} \\\\\n"
+        "\\text{eta\\_1} &= (\\exp(\\mu) + \\mu)\n"
+        "\\end{aligned}"
+    )
 
 
 def test_debugprint_inner_graph():

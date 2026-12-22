@@ -3,11 +3,11 @@
 import logging
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
-from functools import reduce, singledispatch
+from functools import partial, reduce, singledispatch
 from io import StringIO
 from pathlib import Path
 from typing import Any, Literal, TextIO
@@ -1734,6 +1734,14 @@ class Print(Op):
 
 
 class PrinterState(Scratchpad):
+    named_leaves: bool | frozenset[str | Variable] = False
+
+    def is_named_leaf(self, var):
+        leaves = self.named_leaves
+        if var.name is None or leaves is False:
+            return False
+        return leaves is True or var in leaves or var.name in leaves
+
     def __init__(self, props=None, **more_props):
         if props is None:
             props = {}
@@ -1925,10 +1933,8 @@ class LeafPrinter(Printer):
     def process(self, output, pstate):
         if output in pstate.memo:
             return pstate.memo[output]
-        if output.name in greek:
-            r = greek[output.name]
-        else:
-            r = str(output)
+        name = output.name
+        r = greek.get(name, name) if name is not None else str(output)
         pstate.memo[output] = r
         return r
 
@@ -1937,10 +1943,13 @@ leaf_printer = LeafPrinter()
 
 
 class ConstantPrinter(Printer):
+    def __init__(self, formatter=str):
+        self.formatter = formatter
+
     def process(self, output, pstate):
         if output in pstate.memo:
             return pstate.memo[output]
-        r = str(output.data)
+        r = self.formatter(output.data)
         pstate.memo[output] = r
         return r
 
@@ -1949,16 +1958,21 @@ constant_printer = ConstantPrinter()
 
 
 class DefaultPrinter(Printer):
+    def format_op(self, op):
+        return str(op)
+
     def process(self, output, pstate):
         if output in pstate.memo:
             return pstate.memo[output]
         pprinter = pstate.pprinter
         node = output.owner
         if node is None:
-            return leaf_printer.process(output, pstate)
+            return pprinter.leaf_printer.process(output, pstate)
         with set_precedence(pstate):
             args = ", ".join(pprinter.process(input, pstate) for input in node.inputs)
-            r = f"{node.op}({args})"
+            r = f"{self.format_op(node.op)}({args})"
+            if len(node.outputs) > 1:
+                r += f"[{output.index}]"
 
         pstate.memo[output] = r
         return r
@@ -1968,7 +1982,8 @@ default_printer = DefaultPrinter()
 
 
 class PPrinter(Printer):
-    def __init__(self):
+    def __init__(self, leaf_printer: Printer = leaf_printer):
+        self.leaf_printer = leaf_printer
         self.printers: list[tuple[Op | type | Callable, Printer]] = []
         self.printers_dict: dict[Op | type | Callable, Printer] = {}
 
@@ -1978,11 +1993,31 @@ class PPrinter(Printer):
         else:
             self.printers.insert(0, (condition, printer))
 
-    def process(self, r: Variable, pstate: PrinterState | None = None) -> str:
-        if pstate is None:
-            pstate = PrinterState(pprinter=self)
-        elif isinstance(pstate, dict):
-            pstate = PrinterState(pprinter=self, **pstate)
+    def process(
+        self,
+        r: Variable,
+        pstate: PrinterState | dict | None = None,
+        *,
+        named_leaves: bool | Iterable[str | Variable] = False,
+    ) -> str:
+        """Print an expression, optionally stopping at named inputs.
+
+        Pass True to stop at all named variables, or an iterable of names
+        and variables to select which ones to stop at. Always expand the root.
+        """
+        if named_leaves is not False:
+            # Keep the selection and memo local to this expression. Only
+            # recursive calls check the selection, before any Op dispatch.
+            pstate = PrinterState(pstate, pprinter=self)
+            if isinstance(named_leaves, str):
+                named_leaves = (named_leaves,)
+            pstate.named_leaves = (
+                True if named_leaves is True else frozenset(named_leaves)
+            )
+        elif pstate is None or isinstance(pstate, dict):
+            pstate = PrinterState(pstate, pprinter=self)
+        elif pstate.is_named_leaf(r):
+            return self.leaf_printer.process(r, pstate)
         if getattr(r, "owner", None) is not None:
             if r.owner.op in self.printers_dict:
                 return self.printers_dict[r.owner.op].process(r, pstate)
@@ -2011,21 +2046,25 @@ class PPrinter(Printer):
             inputs = [inputs]
         if not isinstance(outputs, list | tuple):
             outputs = [outputs]
-        current = None
-        if display_inputs:
-            strings = [(0, "inputs: " + ", ".join(str(x) for x in [*inputs, *updates]))]
+        inputs = [*inputs, *updates]
+        nodes = toposort([*outputs, *updates.values()], inputs)
+        return self._format_graph(
+            nodes, outputs, updates, inputs if display_inputs else None
+        )
+
+    def _format_graph(self, nodes, outputs, updates, inputs):
+        if inputs is not None:
+            strings = [(0, "inputs: " + ", ".join(str(x) for x in inputs))]
         else:
             strings = []
-        pprinter = self.clone_assign(
-            lambda pstate, r: r.name is not None and r is not current, leaf_printer
-        )
+        print_expr = partial(self.process, named_leaves=True)
         inv_updates = {b: a for (a, b) in updates.items()}
         i = 1
-        for node in toposort([*outputs, *updates.values()], [*inputs, *updates]):
+        for node in nodes:
             for output in node.outputs:
                 if output in inv_updates:
                     name = str(inv_updates[output])
-                    strings.append((i + 1000, f"{name} <- {pprinter.process(output)}"))
+                    strings.append((i + 1000, f"{name} <- {print_expr(output)}"))
                     i += 1
                 if output.name is not None or output in outputs:
                     if output.name is None:
@@ -2035,25 +2074,26 @@ class PPrinter(Printer):
                     # backport
                     # name = 'out[%i]' % outputs.index(output) if output.name
                     #  is None else output.name
-                    current = output
                     try:
                         idx = 2000 + outputs.index(output)
                     except ValueError:
                         idx = i
                     if len(outputs) == 1 and outputs[0] is output:
-                        strings.append((idx, f"return {pprinter.process(output)}"))
+                        strings.append((idx, f"return {print_expr(output)}"))
                     else:
-                        strings.append((idx, f"{name} = {pprinter.process(output)}"))
+                        strings.append((idx, f"{name} = {print_expr(output)}"))
                     i += 1
         strings.sort()
         return "\n".join(s[1] for s in strings)
 
-    def __call__(self, *args):
-        if len(args) == 1:
-            return self.process(*args)
-        elif len(args) == 2 and isinstance(args[1], PrinterState | dict):
-            return self.process(*args)
+    def __call__(self, *args, named_leaves=False):
+        if len(args) == 1 or (
+            len(args) == 2 and isinstance(args[1], PrinterState | dict)
+        ):
+            return self.process(*args, named_leaves=named_leaves)
         elif len(args) > 2:
+            if named_leaves is not False:
+                raise TypeError("named_leaves applies to a single expression")
             return self.process_graph(*args)
         else:
             raise TypeError("Not enough arguments to call.")
@@ -2092,6 +2132,87 @@ pp = pprint
 """
 Print to the terminal a math-like expression.
 """
+
+_latex_escapes = str.maketrans(
+    {
+        **{c: "\\" + c for c in "&%$#_{}"},
+        "\\": r"\textbackslash{}",
+        "^": r"\textasciicircum{}",
+        "~": r"\textasciitilde{}",
+    }
+)
+
+
+class LatexLeafPrinter(Printer):
+    _greek = frozenset(
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi "
+        "pi rho sigma tau upsilon phi chi psi omega".split()
+    )
+
+    def process(self, output, pstate):
+        name = output.name if output.name is not None else str(output)
+        if name in self._greek:
+            return "\\" + name
+        if len(name) == 1 and name.isalpha():
+            return name
+        return rf"\text{{{name.translate(_latex_escapes)}}}"
+
+
+def _latex_constant(data):
+    if isinstance(data, np.ndarray):
+        if data.ndim:
+            # TeX ignores whitespace between elements in math mode.
+            array = np.array2string(
+                data, separator=", ", formatter={"all": _latex_constant}
+            )
+            return " ".join(array.split())
+        data = data[()]
+
+    text = str(data)
+    if isinstance(data, float | np.floating) and "e" in text:
+        mantissa, exponent = text.split("e")
+        power = rf"10^{{{int(exponent)}}}"
+        return power if mantissa == "1" else rf"{mantissa} \times {power}"
+    return text
+
+
+class LatexDefaultPrinter(DefaultPrinter):
+    def format_op(self, op):
+        return rf"\operatorname{{{str(op).translate(_latex_escapes)}}}"
+
+
+class LatexPPrinter(PPrinter):
+    def _format_graph(self, nodes, outputs, updates, inputs):
+        expr = partial(self.process, named_leaves=True)
+        state = PrinterState(pprinter=self)
+
+        def name(var):
+            return self.leaf_printer.process(var, state)
+
+        lines = []
+        if inputs is not None:
+            lines.append(r"\text{inputs} &: " + ", ".join(map(name, inputs)))
+        defined = set()
+        for node in nodes:
+            for var in node.outputs:
+                if var.name is not None:
+                    lines.append(f"{name(var)} &= {expr(var)}")
+                    defined.add(var)
+        lines.extend(
+            rf"{name(v)} &\leftarrow {expr(value)}" for v, value in updates.items()
+        )
+        for i, var in enumerate(outputs):
+            if var not in defined:
+                lines.append(rf"\mathrm{{out}}_{{{i}}} &= {expr(var)}")
+        return "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}"
+
+
+latex_pprint: PPrinter = LatexPPrinter(leaf_printer=LatexLeafPrinter())
+latex_pprint.assign(lambda pstate, r: True, LatexDefaultPrinter())
+latex_pprint.assign(
+    lambda pstate, r: isinstance(r, Constant), ConstantPrinter(_latex_constant)
+)
+
 
 # colors not used: orange, amber#FFBF00, purple, pink,
 # used by default: green, blue, grey, red
