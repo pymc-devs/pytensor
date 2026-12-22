@@ -131,7 +131,7 @@ def scalar_input(index: int, dtype: np.dtype):
 
 def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
     """Intrinsic: a numba view of the memory of args[index], the output of the given
-    shape: the memory the caller provides (its data isn't null), else allocated
+    shape: the memory the caller provides (`PT_PROVIDED` in its flags), else allocated
     through ctx->rt->alloc, packed in axis `order` (outermost first; default C), which
     fills the PtArray (data, owner, flags, shape, strides)."""
     nbdt = numba.from_dtype(dtype)
@@ -161,7 +161,8 @@ def allocated_output(index: int, ndim: int, dtype: np.dtype, order=None):
 
             shp = b.inttoptr(b.load(slot("shape", _i64)), _i64p)
             strd = b.inttoptr(b.load(slot("strides", _i64)), _i64p)
-            provided = b.load(slot("data", _i8p))
+            flags = b.load(slot("flags", ir.IntType(32)))
+            provided = b.and_(flags, ir.Constant(ir.IntType(32), runtime.PT_PROVIDED))
             with b.if_then(cgutils.is_null(b, provided)):
                 n = ir.Constant(_i64, itemsize)
                 for length in lengths:

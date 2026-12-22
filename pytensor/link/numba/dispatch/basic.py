@@ -13,18 +13,16 @@ from pytensor import config
 from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.graph.fg import AbstractFunctionGraph
 from pytensor.graph.type import Type
-from pytensor.link.numba.cache import (
-    compile_numba_function_src,
-    hash_from_pickle_dump,
-)
+from pytensor.link.numba.cache import compile_numba_function_src
 from pytensor.link.utils import (
+    cache_key_for_constant,
+    default_hash_key_from_props,
     fgraph_to_python,
 )
 from pytensor.scalar.basic import ScalarType
 from pytensor.sparse import SparseTensorType
 from pytensor.tensor.random.type import RandomGeneratorType
 from pytensor.tensor.type import DenseTensorType
-from pytensor.tensor.utils import hash_from_ndarray
 from pytensor.typed_list import TypedListType
 
 
@@ -331,36 +329,6 @@ def register_funcify_default_op_cache_key(op_type):
     return decorator
 
 
-def default_hash_key_from_props(op, **extra_fields):
-    props_dict = op._props_dict()
-    if not props_dict:
-        # Simple op, just use the type string as key
-        hash = sha256(
-            f"({type(op)}, {tuple(extra_fields.items())})".encode()
-        ).hexdigest()
-    else:
-        simple_types = (str, bool, int, type(None), float)
-        container_types = (tuple, frozenset)
-        if all(
-            isinstance(v, simple_types)
-            or (
-                isinstance(v, container_types)
-                and all(isinstance(i, simple_types) for i in v)
-            )
-            for v in props_dict.values()
-        ):
-            # Simple props, can use string representation of props as key
-            hash = sha256(
-                f"({type(op)}, {tuple(props_dict.items())}, {tuple(extra_fields.items())})".encode()
-            ).hexdigest()
-        else:
-            # Complex props, use pickle to serialize them
-            hash = hash_from_pickle_dump(
-                (str(type(op)), tuple(props_dict.items()), tuple(extra_fields.items())),
-            )
-    return hash
-
-
 @singledispatch
 def numba_funcify_and_cache_key(op, node=None, **kwargs) -> tuple[Callable, str | None]:
     """Funcify an Op and return a unique cache key that can be used by numba caching.
@@ -486,22 +454,6 @@ def numba_funcify_ensure_cache(op, node=None, **kwargs) -> tuple[Callable, str |
             cache_key=f"{cache_key}_fastmath{int(config.numba__fastmath)}",
         )
         return numba_njit(cached_func, cache=True), cache_key
-
-
-def cache_key_for_constant(data):
-    """Create a cache key for a constant value."""
-    if isinstance(data, np.number):
-        return sha256(data.dtype.str.encode() + data.tobytes()).hexdigest()
-    elif isinstance(data, np.ndarray):
-        return hash_from_ndarray(data)
-    elif data is None:
-        return "None"
-    elif isinstance(data, int | float | bool):
-        # These should all really be np.number, but we keep this branch just in case
-        return str(data)
-    else:
-        # Fallback for arbitrary types
-        return hash_from_pickle_dump(data)
 
 
 @register_funcify_and_cache_key(AbstractFunctionGraph)

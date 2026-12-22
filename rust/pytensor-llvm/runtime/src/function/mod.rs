@@ -15,41 +15,27 @@
 
 pub mod capi;
 
-use crate::abi::{KernelFn, OwnedBuf, PT_OWNED, PtArray, c_strides, checked_nbytes, overlaps};
+use crate::abi::{
+    KernelFn, OwnedBuf, PT_OWNED, PT_PROVIDED, PtArray, c_strides, checked_nbytes, overlaps,
+};
 use crate::array::{OwnedArray, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
+use crate::runtime::error::{PtErrorSite, SITE_ALLOC, SITE_ARGUMENT, SITE_INTERNAL};
 use crate::runtime::parallel::CallerWaits;
-use crate::runtime::{ERR_RUNTIME, ERR_VALUE, PtCtx, runtime};
+use crate::runtime::{PtCtx, runtime};
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
 pub type R<T> = Result<T, String>;
 
-/// A failed call: the error code (`ERR_VALUE` etc.: the exception Python raises) and
-/// the message. From a `String`: invalid arguments (`ERR_VALUE`).
+/// A failed call. What failed is the error of the session's context,
+/// `session.ctx.error`, its path outermost first.
 #[derive(Debug)]
-pub struct CallError {
-    pub code: i32,
-    pub message: String,
-}
-
-impl From<String> for CallError {
-    fn from(message: String) -> Self {
-        CallError {
-            code: ERR_VALUE,
-            message,
-        }
-    }
-}
-
-impl From<&str> for CallError {
-    fn from(message: &str) -> Self {
-        message.to_string().into()
-    }
-}
+pub struct CallFailed;
 
 /// The type of an argument: dtype and static lengths (None where only known at run
 /// time).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArgType {
     pub dtype: DType,
     pub shape: Vec<Option<u64>>,
@@ -94,6 +80,36 @@ impl ArgType {
     }
 }
 
+/// What a compiled function takes and returns, and how it runs: everything the runtime
+/// needs besides the kernel to make a `Function` of it. The extension saves it from
+/// what the compiled program knows (`save`), and every function is made from those
+/// bytes (`load`, `Function::new`): in Python, and in a program exported to run
+/// without Python (`capi::ptl_function_new`), which holds them as a constant.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FunctionSignature {
+    pub inputs: Vec<ArgType>,
+    /// per input: does the generated code assume C-contiguous memory?
+    pub contiguous_inputs: Vec<bool>,
+    pub outputs: Vec<ArgType>,
+    /// per output: does the kernel write it into memory the caller provides (static
+    /// shapes only), else return a buffer?
+    pub provided: Vec<bool>,
+    /// may the kernel run work on the runtime's thread pool?
+    pub uses_pool: bool,
+}
+
+impl FunctionSignature {
+    /// The signature as bytes (postcard), for `load`.
+    pub fn save(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).expect("a function signature always serializes")
+    }
+
+    /// The signature `save` made the bytes `bytes` of.
+    pub fn load(bytes: &[u8]) -> R<FunctionSignature> {
+        postcard::from_bytes(bytes).map_err(|e| format!("invalid function signature: {e}"))
+    }
+}
+
 /// Where the caller wants an output.
 pub enum Destination<'c> {
     /// in a new buffer
@@ -112,13 +128,13 @@ pub struct Function {
     pub outputs: Vec<ArgType>,
     /// per output: the kernel writes it into provided memory (else returns a buffer)
     provided: Vec<bool>,
-    /// per provided output: its static shape, then its C-contiguous strides (the
-    /// header the kernel gets; empty for returned outputs)
-    provided_headers: Vec<Vec<i64>>,
+    /// per provided output: its static shape, then its C-contiguous strides (what the
+    /// kernel gets as its shape and strides; empty for returned outputs)
+    provided_shapes_and_strides: Vec<Vec<i64>>,
     /// per provided output: its size in bytes
     provided_bytes: Vec<usize>,
     /// how many i64s the shapes and strides of the returned outputs take
-    returned_header_size: usize,
+    returned_shapes_and_strides_len: usize,
     /// may the kernel run work on the runtime's thread pool (`runs_on_pool`)?
     uses_pool: bool,
     /// check after every successful call that the kernel released all memory it took
@@ -142,33 +158,31 @@ impl Function {
     /// # Safety
     /// `address` is a function with the kernel ABI and `config` the config it expects,
     /// both valid as long as the function is used, from any thread. It computes
-    /// outputs of the types `outputs` from inputs of the types `inputs`, writing the
-    /// `provided` ones into the C-contiguous memory it gets and returning a buffer
-    /// reference for the others (the kernel contract). `uses_pool`: may it run work
-    /// on the runtime's thread pool?
-    pub unsafe fn new(
-        address: usize,
-        config: usize,
-        inputs: Vec<ArgType>,
-        contiguous_inputs: Vec<bool>,
-        outputs: Vec<ArgType>,
-        provided: Vec<bool>,
-        uses_pool: bool,
-    ) -> R<Function> {
+    /// outputs of the types `signature.outputs` from inputs of the types
+    /// `signature.inputs`, writing the `provided` ones into the C-contiguous memory it
+    /// gets and returning a buffer reference for the others (the kernel contract).
+    pub unsafe fn new(address: usize, config: usize, signature: FunctionSignature) -> R<Function> {
+        let FunctionSignature {
+            inputs,
+            contiguous_inputs,
+            outputs,
+            provided,
+            uses_pool,
+        } = signature;
         // SAFETY: a null or a function pointer of this type (the function's contract).
         let kernel = unsafe { std::mem::transmute::<usize, Option<KernelFn>>(address) }
             .ok_or("null function")?;
         if contiguous_inputs.len() != inputs.len() || provided.len() != outputs.len() {
             return Err("one flag per argument".into());
         }
-        let mut provided_headers = vec![];
+        let mut provided_shapes_and_strides = vec![];
         let mut provided_bytes = vec![];
-        let mut returned_header_size = 0;
+        let mut returned_shapes_and_strides_len = 0;
         for (o, t) in outputs.iter().enumerate() {
             if !provided[o] {
-                provided_headers.push(vec![]);
+                provided_shapes_and_strides.push(vec![]);
                 provided_bytes.push(0);
-                returned_header_size += 2 * t.ndim();
+                returned_shapes_and_strides_len += 2 * t.ndim();
                 continue;
             }
             let Some(shape) = t.static_shape() else {
@@ -180,7 +194,7 @@ impl Function {
                     .ok_or_else(|| crate::abi::bad_size("output", &shape))?,
             );
             let strides = c_strides(&shape, itemsize as i64);
-            provided_headers.push([shape, strides].concat());
+            provided_shapes_and_strides.push([shape, strides].concat());
         }
         Ok(Function {
             kernel,
@@ -189,9 +203,9 @@ impl Function {
             contiguous_inputs,
             outputs,
             provided,
-            provided_headers,
+            provided_shapes_and_strides,
             provided_bytes,
-            returned_header_size,
+            returned_shapes_and_strides_len,
             uses_pool,
             check_memory: std::sync::atomic::AtomicBool::new(false),
         })
@@ -248,8 +262,30 @@ impl Function {
         session: &'s mut Session,
         inputs: impl IntoIterator<Item = R<PtArrayRef<'c>>>,
         outputs: impl IntoIterator<Item = R<Destination<'c>>>,
-    ) -> Result<std::vec::Drain<'s, (usize, OwnedArray)>, CallError> {
+    ) -> Result<std::vec::Drain<'s, (usize, OwnedArray)>, CallFailed> {
         let s = session;
+        s.ctx.error.clear();
+        if let Err(message) = self.prepare(s, inputs, outputs) {
+            s.ctx.error.set(&SITE_ARGUMENT, &message);
+            return Err(CallFailed);
+        }
+        // SAFETY: the arguments of this call, checked by `prepare`; the arrays they
+        // describe are borrowed for `'c`, which lasts until we return.
+        let result = unsafe { self.run(s) };
+        if result.is_err() {
+            s.ctx.error.finish();
+        }
+        result?;
+        Ok(s.results.drain(..))
+    }
+
+    /// Check the arguments of a call and put them into `s`.
+    fn prepare<'c>(
+        &self,
+        s: &mut Session,
+        inputs: impl IntoIterator<Item = R<PtArrayRef<'c>>>,
+        outputs: impl IntoIterator<Item = R<Destination<'c>>>,
+    ) -> R<()> {
         s.args.clear();
         s.targets.clear();
         s.in_ranges.clear();
@@ -258,7 +294,7 @@ impl Function {
         for a in inputs {
             let k = s.args.len();
             if k == self.n_inputs() {
-                return Err(format!("expected {} inputs", self.n_inputs()).into());
+                return Err(format!("expected {} inputs", self.n_inputs()));
             }
             let a = a?;
             self.check_input(k, &a)?;
@@ -272,8 +308,7 @@ impl Function {
                     "expected {} inputs and {} outputs",
                     self.n_inputs(),
                     self.n_outputs()
-                )
-                .into());
+                ));
             }
             let target = self.target(s, o, d?)?;
             s.targets.push(target);
@@ -285,13 +320,9 @@ impl Function {
                 self.n_outputs(),
                 s.args.len(),
                 s.targets.len()
-            )
-            .into());
+            ));
         }
-        // SAFETY: the arguments of this call, checked above; the arrays they describe
-        // are borrowed for `'c`, which lasts until we return.
-        unsafe { self.run(s) }?;
-        Ok(s.results.drain(..))
+        Ok(())
     }
 
     /// Where output `o` goes, for `destination`.
@@ -344,11 +375,12 @@ impl Function {
     /// # Safety
     /// `s.args` holds the inputs and `s.targets` the outputs of a call (`call`), all of
     /// them checked, and the arrays they describe are borrowed until we return.
-    unsafe fn run(&self, s: &mut Session) -> Result<(), CallError> {
+    unsafe fn run(&self, s: &mut Session) -> Result<(), CallFailed> {
         let (n_in, n_out) = (self.n_inputs(), self.n_outputs());
-        s.headers.clear();
-        s.headers.resize(self.returned_header_size, 0);
-        let headers = s.headers.as_mut_ptr();
+        s.shapes_and_strides.clear();
+        s.shapes_and_strides
+            .resize(self.returned_shapes_and_strides_len, 0);
+        let returned_storage = s.shapes_and_strides.as_mut_ptr();
         let mut at = 0;
         s.staged.clear();
         for (o, t) in self.outputs.iter().enumerate() {
@@ -364,30 +396,33 @@ impl Function {
             };
             let mut staged = None;
             if self.provided[o] {
-                // (kernels don't write the headers of provided outputs)
-                let header = self.provided_headers[o].as_ptr() as *mut i64;
-                arg.shape = header;
-                // SAFETY: the header has 2 * nd entries.
-                arg.strides = unsafe { header.add(nd) };
+                // (kernels don't write the shapes and strides of provided outputs)
+                let storage = self.provided_shapes_and_strides[o].as_ptr() as *mut i64;
+                arg.shape = storage;
+                // SAFETY: the storage has 2 * nd entries.
+                arg.strides = unsafe { storage.add(nd) };
+                arg.flags = PT_PROVIDED;
                 let target = &s.targets[o];
                 arg.data = if target.direct {
                     target.array.data
                 } else {
                     let n = self.provided_bytes[o];
-                    let buf = s.ctx.alloc(n).ok_or_else(|| CallError {
-                        code: ERR_RUNTIME,
-                        message: format!("could not allocate {n} bytes"),
-                    })?;
+                    let Some(buf) = s.ctx.alloc(n) else {
+                        s.ctx
+                            .error
+                            .set(&SITE_ALLOC, &format!("could not allocate {n} bytes"));
+                        return Err(CallFailed);
+                    };
                     let data = buf.data();
                     staged = Some(buf);
                     data
                 };
             } else {
-                // SAFETY: `headers` has `returned_header_size` entries, 2 * nd of them
-                // this output's.
+                // SAFETY: `returned_storage` has `returned_shapes_and_strides_len`
+                // entries, 2 * nd of them this output's.
                 unsafe {
-                    arg.shape = headers.add(at);
-                    arg.strides = headers.add(at + nd);
+                    arg.shape = returned_storage.add(at);
+                    arg.strides = returned_storage.add(at + nd);
                 }
                 at += 2 * nd;
             }
@@ -408,7 +443,7 @@ impl Function {
             // (we wait for the pool, and nobody else uses the context and arguments
             // meanwhile)
             let call = CallerWaits((&mut *ctx, run));
-            runtime().pool().install(move || {
+            runtime().install(move || {
                 let (ctx, run) = call.into_inner();
                 run(ctx)
             })
@@ -434,22 +469,13 @@ impl Function {
         };
         let ctx = &mut s.ctx;
         ctx.scratch_release(mark);
-        let mut result = match rc {
-            0 => match leaked {
-                None => Ok(()),
-                Some(message) => Err(CallError {
-                    code: ERR_RUNTIME,
-                    message,
-                }),
-            },
-            _ => Err(ctx
-                .error
-                .take()
-                .map(|(code, message)| CallError { code, message })
-                .unwrap_or_else(|| CallError {
-                    code: ERR_RUNTIME,
-                    message: format!("error {rc}"),
-                })),
+        // What failed, as a site and its detail. A failure the kernel reported is
+        // already the context's error.
+        let kernel_failed = rc != 0 && ctx.error.is_set();
+        let mut result: Result<(), (&PtErrorSite, String)> = match (rc, leaked) {
+            (0, None) => Ok(()),
+            (0, Some(message)) => Err((&SITE_INTERNAL, message)),
+            _ => Err((&SITE_INTERNAL, format!("error {rc} without a message"))),
         };
         // every output: what it is in (also on failure, to release it)
         for (o, t) in self.outputs.iter().enumerate() {
@@ -464,20 +490,24 @@ impl Function {
             if result.is_err() || target.direct {
                 continue;
             }
+            let internal = |e: String| (&SITE_INTERNAL, format!("output {o}: {e}"));
             result = (|| {
-                let buf = buf.ok_or("the function returned no buffer")?;
+                let buf = buf
+                    .ok_or("the function returned no buffer".to_string())
+                    .map_err(internal)?;
                 let nd = t.ndim();
-                // SAFETY: the header's storage: nd lengths and nd strides, which the
-                // kernel wrote (returned) or we did (provided).
+                // SAFETY: the output's shape and strides storage: nd lengths and nd
+                // strides, which the kernel wrote (returned) or we did (provided).
                 let (shape, strides) = unsafe {
                     (
                         std::slice::from_raw_parts(raw.shape, nd).to_vec(),
                         std::slice::from_raw_parts(raw.strides, nd).to_vec(),
                     )
                 };
-                let array = OwnedArray::in_buffer(buf, raw.data, shape, strides, t.dtype)?;
+                let array = OwnedArray::in_buffer(buf, raw.data, shape, strides, t.dtype)
+                    .map_err(internal)?;
                 if !self.provided[o] {
-                    t.check(array.shape())?;
+                    t.check(array.shape()).map_err(internal)?;
                 }
                 if target.array.data.is_null() {
                     s.results.push((o, array));
@@ -485,25 +515,31 @@ impl Function {
                 }
                 // SAFETY: the caller's memory, checked as an array to write and
                 // borrowed until we return (this function's contract).
-                let mut into = unsafe { PtArrayMut::from_raw(&target.array) }?;
+                let mut into = unsafe { PtArrayMut::from_raw(&target.array) }.map_err(internal)?;
                 if array.shape() != into.shape() {
-                    return Err(format!(
-                        "provided output {o}: shape mismatch: the result has shape {:?}, got {:?}",
-                        array.shape(),
-                        into.shape()
+                    // The caller's memory doesn't fit the result: an argument error,
+                    // found only now that the result's shape is known.
+                    return Err((
+                        &SITE_ARGUMENT,
+                        format!(
+                            "provided output {o}: shape mismatch: the result has shape \
+                             {:?}, got {:?}",
+                            array.shape(),
+                            into.shape()
+                        ),
                     ));
                 }
-                into.copy_from(&array.as_ref())
-            })()
-            .map_err(|e| CallError {
-                code: ERR_RUNTIME,
-                message: format!("output {o}: {e}"),
-            });
+                into.copy_from(&array.as_ref()).map_err(internal)
+            })();
         }
-        if result.is_err() {
-            s.results.clear();
+        let Err((site, detail)) = result else {
+            return Ok(());
+        };
+        s.results.clear();
+        if !kernel_failed {
+            s.ctx.error.set(site, &detail);
         }
-        result
+        Err(CallFailed)
     }
 }
 
@@ -521,7 +557,7 @@ pub struct Session {
     /// kernel can't write directly
     staged: Vec<Option<OwnedBuf>>,
     /// the shapes and strides of the returned outputs (the kernel writes them)
-    headers: Vec<i64>,
+    shapes_and_strides: Vec<i64>,
     /// byte ranges of the inputs and of the memory for outputs of the call
     in_ranges: Vec<(usize, usize)>,
     out_ranges: Vec<(usize, usize)>,

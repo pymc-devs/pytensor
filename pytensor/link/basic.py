@@ -614,6 +614,12 @@ class JITLinker(PerformLinker):
         A list of thunk inputs
         """
 
+    def failing_node(self, exc: Exception, default: Apply) -> Apply:
+        """The node to blame for the exception `exc` of the compiled function
+        (`raise_with_op`): `default`, one of the graph's output nodes, unless the
+        backend knows better."""
+        return default
+
     @abstractmethod
     def jit_compile(self, fn: Callable) -> Callable:
         """JIT compile a converted ``FunctionGraph``."""
@@ -678,10 +684,12 @@ class JITLinker(PerformLinker):
             ):
                 try:
                     outputs = fgraph_jit(*(x[0] for x in thunk_inputs))
-                except Exception:
+                except Exception as e:
                     # TODO: Should we add a fake node that combines all outputs,
                     #  since the error may come from any of them?
-                    raise_with_op(self.fgraph, output_nodes[0], thunk)
+                    raise_with_op(
+                        self.fgraph, self.failing_node(e, output_nodes[0]), thunk
+                    )
 
                 # zip strict not specified because we are in a hot loop
                 for o_storage, o_val in zip(thunk_outputs, outputs):
@@ -696,8 +704,10 @@ class JITLinker(PerformLinker):
             ):
                 try:
                     res = fgraph_jit(*(x[0] for x in thunk_inputs))
-                except Exception:
-                    raise_with_op(self.fgraph, output_nodes[0], thunk)
+                except Exception as e:
+                    raise_with_op(
+                        self.fgraph, self.failing_node(e, output_nodes[0]), thunk
+                    )
                 assert res is None
                 return thunk_outputs
 

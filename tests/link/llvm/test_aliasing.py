@@ -20,6 +20,7 @@ ir = pytest.importorskip("pytensor_llvm.ir")
 
 import pytensor.scalar as ps  # noqa: E402
 from pytensor.link.llvm.codegen.array import Array  # noqa: E402
+from pytensor.link.llvm.codegen.kernel_module import CodegenOptions  # noqa: E402
 from pytensor.link.llvm.codegen.num import load  # noqa: E402
 from pytensor.link.llvm.layout import Layout  # noqa: E402
 from pytensor.link.llvm.planning.memory import (  # noqa: E402
@@ -34,7 +35,7 @@ from pytensor.link.llvm.planning.signature import (  # noqa: E402
     Signature,
     node_outputs,
 )
-from pytensor.link.llvm.program import Options, Stats, compile_program  # noqa: E402
+from pytensor.link.llvm.program import Options, compile_program  # noqa: E402
 from pytensor.link.llvm.registry import llvm_emit, llvm_layout  # noqa: E402
 from pytensor.link.llvm.types import TensorRepr  # noqa: E402
 
@@ -44,14 +45,9 @@ P, R, V = Passing.CALLER_BUFFER, Passing.CALLEE_SLOT, Passing.VIEW
 S = Frame.STACK
 
 
-def planner() -> Planner:
-    """A planner for a module or a signature built outside a program."""
-    return Planner(Options(), Stats())
-
-
 def layout_ctx():
     """What an op's `llvm_layout` gets outside a program."""
-    return planner().ctx
+    return Planner(CodegenOptions()).ctx
 
 
 # ------------------------------------------------------------------ what the op says
@@ -91,6 +87,17 @@ def test_a_unit_output_made_by_views_of_an_input_is_a_view():
     r = fn(v)
     np.testing.assert_allclose(r[0], v[1:][::-1] * 2)
     np.testing.assert_allclose(r[1], np.exp(v))
+
+
+def test_an_llvm_layout_an_llvm_plan_hides_is_refused():
+    class Unit(OpFromGraph):
+        pass
+
+    # OpFromGraph's `llvm_plan` decides its layouts, so this would never be called.
+    llvm_layout.register(Unit, lambda op, node, input_layouts, ctx: [Layout.c(1)])
+    x = pt.vector("x")
+    with pytest.raises(TypeError, match="never called"):
+        node_outputs(Unit([x], [pt.exp(x)])(x).owner, ctx=layout_ctx())
 
 
 # ------------------------------------------------------------------ memory planning
