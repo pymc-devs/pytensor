@@ -72,6 +72,17 @@ def test_sparse_boxing():
     np.testing.assert_allclose(res_y_sum, y_val.sum())
 
 
+@pytest.mark.parametrize("format", ["csr", "csc"])
+def test_sparse_input_int64_indices(format):
+    x = ps.matrix(format, dtype="float64")
+    f = function([x], ps.dot(x, pt.constant([5.0, 7.0], dtype="float64")), mode="NUMBA")
+
+    value = sp.sparse.eye(2, format=format)
+    value.indices = value.indices.astype("int64")
+    value.indptr = value.indptr.astype("int64")
+    np.testing.assert_array_equal(f(value), [5, 7])
+
+
 def test_sparse_creation_refcount():
     @numba.njit
     def create_csr_matrix(data, indices, ind_ptr):

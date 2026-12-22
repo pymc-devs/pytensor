@@ -67,7 +67,7 @@ def numba_funcify_CSM(op, node, **kwargs):
         else:
             return sp.sparse.csc_matrix(constructor_arg, shape=shape_arg)
 
-    return csm_constructor
+    return csm_constructor, 1
 
 
 @register_funcify_default_op_cache_key(EnsureSortedIndices)

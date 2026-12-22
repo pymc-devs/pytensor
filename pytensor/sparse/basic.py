@@ -361,6 +361,31 @@ def csm_shape(csm):
     return csm_properties(csm)[3]
 
 
+def as_csm_vector(value, name):
+    """Convert the input to a symbolic int32 vector."""
+    if not isinstance(value, Variable):
+        array = np.asarray(value)
+        value = np.asarray(array, dtype="int32")
+        if value is not array and not np.array_equal(array, value):
+            raise OverflowError(f"Cannot represent {name} exactly as int32")
+
+    value = ptb.as_tensor_variable(value)
+    if value.ndim != 1 or value.dtype not in discrete_dtypes:
+        raise TypeError(f"{name} must be a vector of integers", value, value.type)
+
+    if value.dtype == "int32":
+        return value
+
+    if isinstance(value, Constant):
+        array = value.data
+        if array.size and (array.min() < 0 or array.max() > np.iinfo(np.int32).max):
+            raise OverflowError(f"{name} out of int32 range")
+        return ptb.constant(array, dtype="int32")
+
+    # This cast assumes symbolic indices, pointers and dimensions fit in int32.
+    return value.astype("int32")
+
+
 class CSM(Op):
     """Construct a CSM matrix from constituent parts.
 
@@ -403,34 +428,12 @@ class CSM(Op):
         """
         data = ptb.as_tensor_variable(data)
 
-        if not isinstance(indices, Variable):
-            indices_ = np.asarray(indices)
-            indices_32 = np.asarray(indices, dtype="int32")
-            assert (indices_ == indices_32).all()
-            indices = indices_32
-        if not isinstance(indptr, Variable):
-            indptr_ = np.asarray(indptr)
-            indptr_32 = np.asarray(indptr, dtype="int32")
-            assert (indptr_ == indptr_32).all()
-            indptr = indptr_32
-        if not isinstance(shape, Variable):
-            shape_ = np.asarray(shape)
-            shape_32 = np.asarray(shape, dtype="int32")
-            assert (shape_ == shape_32).all()
-            shape = shape_32
-
-        indices = ptb.as_tensor_variable(indices)
-        indptr = ptb.as_tensor_variable(indptr)
-        shape = ptb.as_tensor_variable(shape)
+        indices = as_csm_vector(indices, "indices")
+        indptr = as_csm_vector(indptr, "indptr")
+        shape = as_csm_vector(shape, "shape")
 
         if data.type.ndim != 1:
             raise TypeError("data argument must be a vector", data.type, data.type.ndim)
-        if indices.type.ndim != 1 or indices.type.dtype not in discrete_dtypes:
-            raise TypeError("indices must be vector of integers", indices, indices.type)
-        if indptr.type.ndim != 1 or indptr.type.dtype not in discrete_dtypes:
-            raise TypeError("indices must be vector of integers", indptr, indptr.type)
-        if shape.type.ndim != 1 or shape.type.dtype not in discrete_dtypes:
-            raise TypeError("n_rows must be integer type", shape, shape.type)
 
         static_shape = (None, None)
         if (
@@ -788,6 +791,11 @@ class SparseFromDense(Op):
             x = x.dimshuffle("x", "x")
         else:
             assert x.ndim == 2
+
+        if any(
+            size is not None and size > np.iinfo(np.int32).max for size in x.type.shape
+        ):
+            raise OverflowError("Sparse dimensions must fit in int32")
 
         return Apply(
             self, [x], [SparseTensorType(dtype=x.type.dtype, format=self.format)()]
