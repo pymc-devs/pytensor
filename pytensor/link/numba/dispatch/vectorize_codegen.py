@@ -567,7 +567,7 @@ class _ScalarReduction:
         """Emit one loop-body update from a scalar core result."""
         value = self.context.cast(self.builder, value, value_type, self.dtype)
         current = self.builder.load(self.accumulator)
-        updated = _combine_scalar_reduction(
+        updated = combine_scalar_reduction(
             self.builder, self.op_name, self.dtype, current, value
         )
         self.builder.store(updated, self.accumulator)
@@ -619,7 +619,7 @@ class _PartialReduction:
     def write(self, value, value_type):
         """Combine the scalar core result with the loaded value and store it."""
         value = self.context.cast(self.builder, value, value_type, self.dtype)
-        updated = _combine_scalar_reduction(
+        updated = combine_scalar_reduction(
             self.builder, self.op_name, self.dtype, self.current, value
         )
         data = self.model.as_data(self.builder, updated)
@@ -1097,38 +1097,45 @@ def _supports_scalar_reduction(op_name: str, dtype: Any) -> bool:
     return False
 
 
-def _combine_scalar_reduction(builder, op_name, dtype, left, right):
+def combine_scalar_reduction(builder, op_name, dtype, left, right):
     if op_name == "Add":
         return (
             builder.fadd(left, right)
             if isinstance(dtype, types.Float)
             else builder.add(left, right)
         )
-    if op_name == "Mul":
+    elif op_name == "Mul":
         return (
             builder.fmul(left, right)
             if isinstance(dtype, types.Float)
             else builder.mul(left, right)
         )
-    if op_name == "AND":
+    elif op_name == "AND":
         return builder.and_(left, right)
-    if op_name == "OR":
+    elif op_name == "OR":
         return builder.or_(left, right)
-    if op_name == "XOR":
+    elif op_name == "XOR":
         return builder.xor(left, right)
-
-    if isinstance(dtype, types.Float):
-        comparison = "<" if op_name == "Maximum" else ">"
-        choose_right = builder.fcmp_ordered(comparison, left, right)
-        right_is_nan = builder.fcmp_unordered("uno", right, right)
-        choose_right = builder.or_(choose_right, right_is_nan)
-    else:
-        comparison = "<" if op_name == "Maximum" else ">"
-        if isinstance(dtype, types.Integer) and not dtype.signed:
-            choose_right = builder.icmp_unsigned(comparison, left, right)
+    elif op_name in {"Maximum", "Minimum"}:
+        if isinstance(dtype, types.Float):
+            # Expose the NaN-propagating reduction to LLVM's loop vectorizer.
+            name = "llvm.maximum" if op_name == "Maximum" else "llvm.minimum"
+            ty = left.type
+            fn = builder.module.declare_intrinsic(
+                name, [ty], ir.FunctionType(ty, [ty, ty])
+            )
+            return builder.call(fn, [left, right])
+        elif isinstance(dtype, types.Integer):
+            comparison = "<" if op_name == "Maximum" else ">"
+            if dtype.signed:
+                choose_right = builder.icmp_signed(comparison, left, right)
+            else:
+                choose_right = builder.icmp_unsigned(comparison, left, right)
+            return builder.select(choose_right, right, left)
         else:
-            choose_right = builder.icmp_signed(comparison, left, right)
-    return builder.select(choose_right, right, left)
+            raise TypeError(f"Unsupported dtype {dtype} for {op_name} reduction")
+    else:
+        raise NotImplementedError(f"Unsupported scalar reduction {op_name}")
 
 
 @numba.extending.intrinsic(prefer_literal=True)

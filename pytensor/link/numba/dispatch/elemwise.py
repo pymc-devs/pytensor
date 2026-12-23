@@ -36,6 +36,7 @@ from pytensor.link.numba.dispatch.vectorize_codegen import (
     NO_SIZE,
     _jit_options,
     _vectorized,
+    combine_scalar_reduction,
     encode_literals,
 )
 from pytensor.scalar.basic import (
@@ -60,7 +61,7 @@ from pytensor.tensor.rewriting.scalarize import ScalarCAReduce, ScalarizedElemwi
 
 @singledispatch
 def scalar_in_place_fn(
-    op: Op, idx: str, res: str, arr: str, *, invariant_acc: bool = False
+    op: Op, idx: str, res: str, arr: str
 ) -> Sequence[CODE_TOKEN | str]:
     """Return code for an in-place update on an array using a binary scalar :class:`Op`.
 
@@ -74,9 +75,6 @@ def scalar_in_place_fn(
         The symbol name for the first input and results/output.
     arr
         The symbol name for the second input.
-    invariant_acc
-        Whether ``res[idx]`` is the same element on every step of the innermost
-        loop, as it is when that loop's axis is one of the reduced ones.
     """
     raise NotImplementedError(f"No scalar_in_place_fn implemented for {op}")
 
@@ -128,39 +126,54 @@ def scalar_in_place_fn_IntDiv(op, idx, res, arr):
     return [f"{res}[{idx}] //= {arr}"]
 
 
+def make_minmax_reducer(op_name):
+    """Make a NaN-propagating min/max update that LLVM can vectorize.
+
+    For floats, Numba lowers ``np.maximum`` and ``np.minimum`` to comparisons
+    and selects that handle NaNs. LLVM can miss the reduction pattern and
+    process one element at a time, waiting for the previous result on each
+    iteration. The scalar LLVM intrinsic makes the reduction explicit so
+    LLVM can use independent vector accumulators when profitable.
+    """
+
+    numpy_op = np.maximum if op_name == "Maximum" else np.minimum
+
+    def reduce_minmax(acc, value):
+        return numpy_op(acc, value)
+
+    @intrinsic
+    def combine(typingctx, acc_type, value_type):
+        def codegen(context, builder, sig, args):
+            return combine_scalar_reduction(builder, op_name, acc_type, *args)
+
+        # Cast the input to the accumulator dtype before combining.
+        return acc_type(acc_type, acc_type), codegen
+
+    @overload(reduce_minmax)
+    def reduce_minmax_impl(acc, value):
+        if not isinstance(acc, types.Float):
+            return reduce_minmax
+
+        def impl(acc, value):
+            return combine(acc, value)
+
+        return impl
+
+    return reduce_minmax
+
+
+reduce_maximum = make_minmax_reducer("Maximum")
+reduce_minimum = make_minmax_reducer("Minimum")
+
+
 @scalar_in_place_fn.register(Maximum)
-def scalar_in_place_fn_Maximum(op, idx, res, arr, *, invariant_acc=False):
-    # `arr != arr` catches NaN.
-    # For integer dtypes LLVM folds the always-false clause away.
-    if invariant_acc:
-        # Store only on an actual update: an unconditional store to the same
-        # address every step serializes the loop on store-to-load forwarding.
-        return [
-            f"if {res}[{idx}] < {arr} or {arr} != {arr}:",
-            CODE_TOKEN.INDENT,
-            f"{res}[{idx}] = {arr}",
-            CODE_TOKEN.DEDENT,
-        ]
-    # A single select with non-short-circuiting `|` keeps code SIMD friendly,
-    # which `or` would split into two basic blocks.
-    return [
-        f"{res}[{idx}] = {arr} if ({arr} != {arr}) | ({res}[{idx}] < {arr}) else {res}[{idx}]"
-    ]
+def scalar_in_place_fn_Maximum(op, idx, res, arr):
+    return [f"{res}[{idx}] = reduce_maximum({res}[{idx}], {arr})"]
 
 
 @scalar_in_place_fn.register(Minimum)
-def scalar_in_place_fn_Minimum(op, idx, res, arr, *, invariant_acc=False):
-    # See comments in scalar_in_place_fn_Maximum
-    if invariant_acc:
-        return [
-            f"if {res}[{idx}] > {arr} or {arr} != {arr}:",
-            CODE_TOKEN.INDENT,
-            f"{res}[{idx}] = {arr}",
-            CODE_TOKEN.DEDENT,
-        ]
-    return [
-        f"{res}[{idx}] = {arr} if ({arr} != {arr}) | ({res}[{idx}] > {arr}) else {res}[{idx}]"
-    ]
+def scalar_in_place_fn_Minimum(op, idx, res, arr):
+    return [f"{res}[{idx}] = reduce_minimum({res}[{idx}], {arr})"]
 
 
 @intrinsic
@@ -466,40 +479,6 @@ def create_multiaxis_reducer(
             for l in scalar_in_place_fn(scalar_op, "()", res_sym, arr_expr)
         ]
 
-    # Only max/min take `invariant_acc`, and only they need lanes: LLVM already
-    # vectorizes the other reductions, which lanes would defeat.
-    is_minmax = isinstance(scalar_op, Maximum | Minimum)
-    # Same unroll numpy uses for its scalar minmax reduction.
-    n_lanes = 8
-
-    def _inplace(idx, arr_expr, invariant_acc):
-        extra = {"invariant_acc": invariant_acc} if is_minmax else {}
-        return scalar_in_place_fn(scalar_op, idx, "res", arr_expr, **extra)
-
-    def _emit_lane_reduce(code, run_len, elem_expr, res_sym):
-        """Emit a lane-blocked reduction of ``run_len`` elements into *res_sym*.
-
-        ``elem_expr`` maps an index expression to the element at that offset of
-        the run.  Lanes are held in scalar locals so they stay in registers, and
-        lane indices are cast to ``uint64`` so Numba skips the negative-index
-        wraparound arithmetic it would otherwise emit on every access.
-        """
-        code.append(f"_limit = {run_len} - ({run_len} % {n_lanes})")
-        for j in range(n_lanes):
-            code.append(f"_acc{j} = identity")
-        code.append(f"for _i in range(0, _limit, {n_lanes}):")
-        code.append(CODE_TOKEN.INDENT)
-        for j in range(n_lanes):
-            code.extend(_scalar_inplace(f"_acc{j}", elem_expr(f"np.uint64(_i + {j})")))
-        code.append(CODE_TOKEN.DEDENT)
-        code.append(f"{res_sym} = _acc0")
-        for j in range(1, n_lanes):
-            code.extend(_scalar_inplace(res_sym, f"_acc{j}"))
-        code.append(f"for _i in range(_limit, {run_len}):")
-        code.append(CODE_TOKEN.INDENT)
-        code.extend(_scalar_inplace(res_sym, elem_expr("_i")))
-        code.append(CODE_TOKEN.DEDENT)
-
     code: list[str | CODE_TOKEN] = [
         f"def {careduce_fn_name}(x):",
         CODE_TOKEN.INDENT,
@@ -519,14 +498,9 @@ def create_multiaxis_reducer(
 
         def _emit_flat_reduce(code):
             """Emit flat buffer iteration via _flat_view helper."""
-            code.append("y = _flat_view(x)")
-            if is_minmax:
-                code.append("_n = len(y)")
-                _emit_lane_reduce(code, "_n", lambda i: f"y[{i}]", "res")
-                code.append(f"return {return_obj}")
-                return
             code.extend(
                 [
+                    "y = _flat_view(x)",
                     "res = identity",
                     "for i in range(len(y)):",
                     CODE_TOKEN.INDENT,
@@ -614,9 +588,8 @@ def create_multiaxis_reducer(
         )
         c_res_idx = tpl(f"l{p}" for p in range(ndim) if p in kept_axes)
         c_arr_idx = tpl(f"l{i}" for i in range(ndim))
-        # This path loops over ``x`` untransposed, so the innermost axis is the last
-        c_inplace_lines = _inplace(
-            c_res_idx, f"x[{c_arr_idx}]", ndim - 1 not in kept_axes
+        c_inplace_lines = scalar_in_place_fn(
+            scalar_op, c_res_idx, "res", f"x[{c_arr_idx}]"
         )
         _emit_loop_nest(code, ndim, c_inplace_lines)
         code.append(CODE_TOKEN.DEDENT)
@@ -736,9 +709,8 @@ def create_multiaxis_reducer(
                 )
                 arr_idx = tpl(f"l{i}" for i in range(ndim))
                 res_idx = tpl(f"l{p}" for p in kept_pos)
-                # The last axis in stride order is reduced when absent from kept_pos
-                inplace_lines = _inplace(
-                    res_idx, f"x_t[{arr_idx}]", ndim - 1 not in kept_pos
+                inplace_lines = scalar_in_place_fn(
+                    scalar_op, res_idx, "res", f"x_t[{arr_idx}]"
                 )
                 _emit_loop_nest(code, ndim, inplace_lines)
                 # kept_orig assignments (for un-transpose)
@@ -1210,7 +1182,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
         def ov_fused_elemwise_fn(*outer_inputs):
             return impl_fn
 
-    cache_version = 13
+    cache_version = 14
     if scalar_cache_key is None:
         key = None
     else:
@@ -1268,7 +1240,7 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
     )
     careduce_fn = numba_basic.numba_njit(careduce_py_fn, boundscheck=False)
 
-    cache_version = 8
+    cache_version = 9
     careduce_key = sha256(
         str(
             (
