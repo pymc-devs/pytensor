@@ -6,6 +6,7 @@ import scipy.special
 
 import pytensor
 import pytensor.scalar as ps
+import pytensor.tensor as pt
 from pytensor import shared
 from pytensor.compile import optdb
 from pytensor.compile.builders import OpFromGraph
@@ -15,7 +16,7 @@ from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import check_stack_trace
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery
 from pytensor.tensor.elemwise import DimShuffle
-from pytensor.tensor.math import Max, exp, log
+from pytensor.tensor.math import Max, Sum, exp, log
 from pytensor.tensor.math import sum as pt_sum
 from pytensor.tensor.rewriting.special import (
     local_exp_log_softmax,
@@ -92,6 +93,19 @@ class TestLogSoftmaxRewrites:
         )
         result.assert_graph(x - lse, lse)
 
+    def test_log_softmax_nan_guard(self):
+        x = pt.dmatrix("x")
+        valid = pt.matrix("valid", dtype="bool")
+        scores = pt.switch(valid, x, np.array([[np.nan]]))
+        out = scores - log(exp(scores).sum(axis=1, keepdims=True))
+
+        result = RewriteTester([x, valid], [out], include=("canonicalize", "stabilize"))
+        result.assert_graph(log_softmax(scores, axis=1))
+
+        data = np.full((2, 2), 1e16)
+        mask = np.array([[True, True], [True, False]])
+        result.assert_allclose([data, mask], [[[-np.log(2)] * 2, [np.nan] * 2]])
+
     @pytest.mark.parametrize("axis", [None, 0, -1])
     @pytest.mark.parametrize("idx0", [0, slice(1, None), slice(None)])
     @pytest.mark.parametrize("idx1", [None, [0, 1, 1, -1]])
@@ -152,6 +166,56 @@ class TestLogSoftmaxRewrites:
         assert check_stack_trace(f, ops_to_check="all")
 
 
+@pytest.mark.parametrize("axis", [None, 0, -1, (0, 1)])
+def test_softmax_bounds(axis):
+    x = matrix("x", shape=(5, 2))
+    p = softmax(x, axis=axis)
+    outputs = [p >= 0, pt.le(0, p), p <= 1, pt.ge(1, p)]
+
+    result = RewriteTester([x], outputs, include=("canonicalize", "stabilize"))
+    valid = pt.isfinite(x.max(axis=axis, keepdims=True, initial=-np.inf))
+    expected = pt.alloc(valid, 5, 2)
+    result.assert_graph(*[expected] * 4)
+
+    data = np.array(
+        [[0, -1000], [-np.inf, 0], [-np.inf, -np.inf], [np.inf, 0], [0, np.nan]],
+        dtype=x.dtype,
+    )
+    with np.errstate(invalid="ignore"):
+        result.assert_eval(data)
+
+
+def test_softmax_bounds_broadcast():
+    x = matrix("x", shape=(1, None))
+    p = softmax(x, axis=-1)
+    outputs = [p <= np.ones((3, 1)), p > 0, p < 1, p >= 0.5]
+
+    result = RewriteTester([x], outputs, include=("canonicalize", "stabilize"))
+
+    result.assert_eval(np.array([[0, -np.inf]], dtype=x.dtype))
+    result.assert_eval(np.empty((1, 0), dtype=x.dtype))
+
+
+def test_nan_guarded_exponentials():
+    x = pt.dmatrix("x")
+    valid = pt.matrix("valid", dtype="bool")
+    weights = pt.switch(valid, exp(x), np.nan)
+    total = weights.sum(axis=1, keepdims=True)
+    outputs = [log(total), weights / total, pt.switch(valid, exp(x) / total, np.nan)]
+
+    result = RewriteTester([x, valid], outputs, include=("canonicalize", "stabilize"))
+    scores = pt.switch(valid, x, np.array([[np.nan]]))
+    probs = softmax(scores, axis=1)
+    result.assert_graph(logsumexp(scores, axis=1, keepdims=True), probs, probs)
+
+    data = np.array([[1000, 1000], [1, 2]], dtype=x.dtype)
+    mask = np.array([[True, True], [True, False]])
+    expected = [[0.5, 0.5], [np.nan, np.nan]]
+    result.assert_allclose(
+        [data, mask], [[[1000 + np.log(2)], [np.nan]], expected, expected]
+    )
+
+
 def test_softmax_graph():
     """Make sure that sotfmax expressions are turned into
     a softmax Op.
@@ -170,22 +234,32 @@ def test_softmax_graph():
     utt.verify_grad(f, [rng.random((3, 4))])
 
 
-def test_logsumexp_gradient_reuses_exponential():
+@pytest.mark.parametrize("guarded", [False, True])
+def test_logsumexp_gradient_reuses_exponential(guarded):
     x = matrix("x", shape=(2, 3))
-    value = logsumexp(x, axis=1)
+    valid = pt.scalar("valid", dtype="bool")
+    inputs = [x, valid] if guarded else [x]
+    scores = pt.switch(valid, x, np.nan) if guarded else x
+    value = logsumexp(scores, axis=1)
     grad = pytensor.grad(value.sum(), x)
     out = [value, grad]
 
-    # Keep tensor expressions unfused and non-inplace for structural assertions.
+    # Reduction fusion can hide a second exponential inside the forward sum.
     result = RewriteTester(
-        [x],
+        inputs,
         out,
         include="o3",
-        exclude=["composite_elemwise_fusion"],
+        exclude=["composite_elemwise_fusion", "local_careduce_fusion"],
     )
     nodes = result.rewr_fg.apply_nodes
     assert not any(isinstance(node.op, OpFromGraph) for node in nodes)
     assert sum(node.op == exp for node in nodes) == 1
+    sums_of_exp = [
+        node
+        for node in nodes
+        if isinstance(node.op, Sum) and node.inputs[0].owner_op == exp
+    ]
+    assert len(sums_of_exp) == 1
 
 
 def test_shared_exponential():
@@ -197,16 +271,17 @@ def test_shared_exponential():
     grad_p = pytensor.grad((p * coeff).sum(), x)
     grad_log_p = pytensor.grad((log_p * coeff).sum(), x)
     grad_value = pytensor.grad(value.sum(), x)
-    out = [p, log_p, value, grad_p, grad_log_p, grad_value]
+    out = [p, log_p, value, grad_p, grad_log_p, grad_value, p >= 0, p <= 1]
     result = RewriteTester(
         [x, coeff],
         out,
         include="o3",
-        exclude=["composite_elemwise_fusion"],
+        exclude=["composite_elemwise_fusion", "local_careduce_fusion"],
     )
     nodes = result.rewr_fg.apply_nodes
     assert not any(isinstance(node.op, OpFromGraph) for node in nodes)
     assert sum(node.op == exp for node in nodes) == 1
+    assert sum(isinstance(node.op, Max) for node in nodes) == 1
 
 
 @pytest.mark.parametrize("mode", ["FAST_COMPILE", "FAST_RUN"])

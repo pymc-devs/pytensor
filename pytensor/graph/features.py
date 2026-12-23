@@ -522,7 +522,7 @@ class FullHistory(Feature):
         history.start()
         pytensor.dprint(fg)
         with pytensor.config.change_flags(optimizer_verbose = True):
-            for i in range(3):
+            for i in range(4):
                 print(">> ", end="")
                 pytensor.dprint(history.next())
 
@@ -544,11 +544,21 @@ class FullHistory(Feature):
                └─ Sum{axes=None} [id F] 1
                   └─ Exp [id C] 0
                      └─ ···
-        >> local_softmax_stabilize
-        Log [id A] 1
-         └─ Softmax{axis=(0,)} [id B] 0
-            └─ x [id C]
-        >> local_logsoftmax
+        >> local_exp_log
+        Sub [id A] 4
+         ├─ x [id B]
+         └─ Log [id C] 3
+            └─ ExpandDims{axis=0} [id D] 2
+               └─ Sum{axes=None} [id E] 1
+                  └─ Exp [id F] 0
+                     └─ x [id B]
+        >> local_log_sum_exp
+        Sub [id A] 2
+         ├─ x [id B]
+         └─ ExpandDims{axis=0} [id C] 1
+            └─ LogSumExp{axis=(0,)} [id D] 0
+               └─ x [id B]
+        >> local_log_softmax_from_logsumexp
         LogSoftmax{axis=(0,)} [id A] 0
          └─ x [id B]
 
@@ -556,16 +566,26 @@ class FullHistory(Feature):
     .. testcode::
         # Or in reverse
         with pytensor.config.change_flags(optimizer_verbose=True):
-            for i in range(3):
+            for i in range(4):
                 print(">> ", end="")
                 pytensor.dprint(history.prev())
 
     .. testoutput::
-        >> local_logsoftmax
-        Log [id A] 1
-         └─ Softmax{axis=(0,)} [id B] 0
-            └─ x [id C]
-        >> local_softmax_stabilize
+        >> local_log_softmax_from_logsumexp
+        Sub [id A] 2
+         ├─ x [id B]
+         └─ ExpandDims{axis=0} [id C] 1
+            └─ LogSumExp{axis=(0,)} [id D] 0
+               └─ x [id B]
+        >> local_log_sum_exp
+        Sub [id A] 4
+         ├─ x [id B]
+         └─ Log [id C] 3
+            └─ ExpandDims{axis=0} [id D] 2
+               └─ Sum{axes=None} [id E] 1
+                  └─ Exp [id F] 0
+                     └─ x [id B]
+        >> local_exp_log
         Log [id A] 4
          └─ True_div [id B] 3
             ├─ Exp [id C] 0
@@ -587,12 +607,14 @@ class FullHistory(Feature):
 
     .. testcode::
         # Or go to any step
-        pytensor.dprint(history.goto(2))
+        pytensor.dprint(history.goto(3))
 
     .. testoutput::
-        Log [id A] 1
-         └─ Softmax{axis=(0,)} [id B] 0
-            └─ x [id C]
+        Sub [id A] 2
+         ├─ x [id B]
+         └─ ExpandDims{axis=0} [id C] 1
+            └─ LogSumExp{axis=(0,)} [id D] 0
+               └─ x [id B]
 
 
     """
