@@ -45,6 +45,22 @@ def test_convolve1d(mode, bcast_order):
         )
 
 
+@pytest.mark.parametrize("kernel_length", [15, 64])
+def test_convolve1d_valid_kernel_sizes(kernel_length):
+    signal = dmatrix("signal")
+    kernel = dmatrix("kernel")
+    outputs = [
+        convolve1d(signal, kernel, mode="valid"),
+        convolve1d(kernel, signal[:, ::-1], mode="valid"),
+    ]
+
+    rng = np.random.default_rng(2851)
+    # 15 taps exercise 8 + 4 + 3 singles. At 64 taps we have exactly 64 outputs.
+    x = rng.standard_normal((2, 127))
+    w = rng.standard_normal((2, kernel_length))
+    compare_numba_and_py([signal, kernel], outputs, [x, w], eval_obj_mode=False)
+
+
 @pytest.mark.parametrize("x_shape", [(10,), (None,)], ids=["static", "dynamic"])
 @pytest.mark.parametrize("mode", ["valid", "full"])
 def test_grad_chained_vectorized_convolve1d(mode, x_shape):
