@@ -2455,6 +2455,8 @@ identity = Identity()
 class Cast(UnaryScalarOp):
     __props__ = ("o_type",)
 
+    preserves_zero = True
+
     def __init__(self, o_type):
         if not isinstance(o_type, ScalarType):
             raise TypeError(o_type)
