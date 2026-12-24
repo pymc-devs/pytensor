@@ -255,6 +255,7 @@ def create_multiaxis_reducer(
     identity,
     axes,
     ndim,
+    input_dtype,
     acc_dtype=None,
     out_dtype,
     scalar_out=False,
@@ -283,6 +284,8 @@ def create_multiaxis_reducer(
         The axes to reduce.
     ndim:
         The number of dimensions of the input variable.
+    input_dtype:
+        The data type of the input array.
     acc_dtype: dtype, optional
         The data type used during accumulation. Defaults to out_dtype if not provided
     out_dtype:
@@ -429,8 +432,24 @@ def create_multiaxis_reducer(
         axes = tuple(range(ndim))
     else:
         axes = normalize_axis_tuple(axes, ndim)
+    kept_axes = [i for i in range(ndim) if i not in axes]
+    n_kept = len(kept_axes)
+
     out_dtype = np.dtype(out_dtype)
     acc_dtype = out_dtype if acc_dtype is None else np.dtype(acc_dtype)
+    # Numba normalizes bool array loads with a nonzero comparison, which can
+    # prevent LLVM from vectorizing partial reductions. These operations keep
+    # boolean inputs in {0, 1}, so we can view the byte buffer as bool on return.
+    use_bool_view = (
+        n_kept > 0
+        and input_dtype == "bool"
+        and out_dtype.kind == "b"
+        and isinstance(scalar_op, AND | OR | XOR)
+    )
+    if use_bool_view:
+        acc_dtype = np.dtype("uint8")
+        identity = bool(identity)  # AND's -1 must become 1, not 255.
+
     # Numba doesn't allow converting complex to real with a simple `astype`
     complex_to_real = acc_dtype.kind == "c" and out_dtype.kind != "c"
     out_dtype_str = f"np.{out_dtype.name}"
@@ -450,9 +469,6 @@ def create_multiaxis_reducer(
     # into an unsigned acc_dtype like C does instead of raising: ``np.uint64(-1)``
     # is out of range, but ``-1`` cast to uint64 is all-ones -- the AND identity.
     identity = np.asarray(identity).astype(acc_dtype)[()]
-
-    kept_axes = [i for i in range(ndim) if i not in axes]
-    n_kept = len(kept_axes)
 
     def _emit_loop_nest(
         code: list[str | CODE_TOKEN], ndim: int, inplace_lines: list[str | CODE_TOKEN]
@@ -733,7 +749,9 @@ def create_multiaxis_reducer(
 
         code.append(CODE_TOKEN.DEDENT)  # close else branch
 
-        if complex_to_real:
+        if use_bool_view:
+            return_obj = "res.view(np.bool_)"
+        elif complex_to_real:
             return_obj = f"res.real.astype({out_dtype_str})"
         elif acc_dtype != out_dtype:
             return_obj = f"res.astype({out_dtype_str})"
@@ -1226,6 +1244,7 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
     else:
         acc_dtype = node.outputs[0].type.dtype
 
+    input_dtype = node.inputs[0].type.dtype
     out_dtype = np.dtype(node.outputs[0].type.dtype)
 
     ndim = node.inputs[0].ndim
@@ -1234,6 +1253,7 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
         identity=op.scalar_op.identity,
         axes=axes,
         ndim=ndim,
+        input_dtype=input_dtype,
         acc_dtype=acc_dtype,
         out_dtype=out_dtype,
         scalar_out=scalar_out,
@@ -1247,6 +1267,7 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
                 type(op),
                 type(op.scalar_op),
                 axes,
+                input_dtype,
                 out_dtype,
                 acc_dtype,
                 op.scalar_op.identity,
