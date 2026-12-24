@@ -259,6 +259,7 @@ def create_multiaxis_reducer(
     acc_dtype=None,
     out_dtype,
     scalar_out=False,
+    singleton_output=False,
     layout="A",
 ):
     r"""Construct a function that reduces multiple axes.
@@ -293,6 +294,8 @@ def create_multiaxis_reducer(
         The data type used during accumulation. Defaults to out_dtype if not provided
     out_dtype:
         The data type of the result.
+    singleton_output:
+        All axes retained by a partial reduction are statically length one.
     layout:
         Input layout known to Numba ("C", "F" or "A" for arbitrary strides).
 
@@ -495,10 +498,15 @@ def create_multiaxis_reducer(
 
     def _scalar_inplace(res_sym, arr_expr):
         """``scalar_in_place_fn`` accumulating into the scalar local *res_sym*."""
-        return [
+        lines = [
             l if isinstance(l, CODE_TOKEN) else l.replace(f"{res_sym}[()]", res_sym)
             for l in scalar_in_place_fn(scalar_op, "()", res_sym, arr_expr)
         ]
+        if singleton_output:
+            # Match the cast on each array store, even when Numba widens
+            # scalar arithmetic (e.g. an explicit int8 accumulator).
+            lines.append(f"{res_sym} = {acc_dtype_str}({res_sym})")
+        return lines
 
     code: list[str | CODE_TOKEN] = [
         f"def {careduce_fn_name}(x):",
@@ -507,22 +515,33 @@ def create_multiaxis_reducer(
         CODE_TOKEN.EMPTY_LINE,
     ]
 
+    views = {}
+
     def compile_reducer():
         return compile_numba_function_src(
             build_source_code(code),
             careduce_fn_name,
-            globals() | {"identity": identity},
+            globals() | {"identity": identity} | views,
         )
 
-    if n_kept == 0:
-        # Full reduction: Use scalar accumulation
-        # TODO: Consider if worth preserving narrow integer acc_dtype as partial reductions do.
-        # Numba widens scalar addition and multiplication to machine width.
+    if n_kept == 0 or singleton_output:
+        # A single result can accumulate in a scalar regardless of output rank.
         result = "res.real" if complex_to_real else "res"
         if scalar_out:
             return_obj = f"{out_dtype_str}({result})"
         else:
             return_obj = f"np.array({result}, dtype={out_dtype_str})"
+        if singleton_output:
+            # Drop the retained axes before ordering loops by stride. In
+            # particular, a strided row or column needs just the 1-D loop.
+            order = tuple(sorted(axes))
+            views["squeeze"] = _make_strided_view(order, frozenset(kept_axes))
+            views["expand"] = _make_strided_view((-1,) * n_kept, frozenset())
+            shape = tpl(f"x.shape[{i}]" for i in order)
+            strides = tpl(f"x.strides[{i}]" for i in order)
+            code.append(f"x = squeeze(x, {shape}, {strides})")
+            ndim = len(axes)
+            return_obj = f"expand({return_obj}, {(1,) * n_kept}, {(0,) * n_kept})"
 
         def _emit_flat_reduce(code):
             """Emit flat buffer iteration via _flat_view helper."""
@@ -549,6 +568,8 @@ def create_multiaxis_reducer(
             arr_indices = tpl(f"l{i}" for i in range(ndim))
             _emit_loop_nest(code, ndim, _scalar_inplace("res", f"x_t[{arr_indices}]"))
             code.append(f"return {return_obj}")
+        elif layout in ("C", "F"):
+            _emit_flat_reduce(code)
         else:
             # C or F contiguous: iterate flat buffer directly
             code.extend(
@@ -1262,6 +1283,7 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
     out_dtype = np.dtype(node.outputs[0].type.dtype)
 
     ndim = node.inputs[0].ndim
+    singleton_output = 0 < len(axes) < ndim and all(node.outputs[0].type.broadcastable)
     make_reducer = partial(
         create_multiaxis_reducer,
         op.scalar_op,
@@ -1272,6 +1294,7 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
         acc_dtype=acc_dtype,
         out_dtype=out_dtype,
         scalar_out=scalar_out,
+        singleton_output=singleton_output,
     )
     if len(axes) == ndim:
         careduce_fn = numba_basic.numba_njit(make_reducer(), boundscheck=False)
@@ -1286,13 +1309,15 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
         def ov_careduce(x):
             return make_reducer(layout=x.layout)
 
-    cache_version = 10
+    cache_version = 12
     careduce_key = sha256(
         str(
             (
                 type(op),
                 type(op.scalar_op),
                 axes,
+                ndim,
+                singleton_output,
                 input_dtype,
                 out_dtype,
                 acc_dtype,
