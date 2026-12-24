@@ -361,6 +361,31 @@ def csm_shape(csm):
     return csm_properties(csm)[3]
 
 
+def as_csm_vector(value, name):
+    """Convert the input to a symbolic int32 vector."""
+    if not isinstance(value, Variable):
+        array = np.asarray(value)
+        value = np.asarray(array, dtype="int32")
+        if value is not array and not np.array_equal(array, value):
+            raise OverflowError(f"Cannot represent {name} exactly as int32")
+
+    value = ptb.as_tensor_variable(value)
+    if value.ndim != 1 or value.dtype not in discrete_dtypes:
+        raise TypeError(f"{name} must be a vector of integers", value, value.type)
+
+    if value.dtype == "int32":
+        return value
+
+    if isinstance(value, Constant):
+        array = value.data
+        if array.size and (array.min() < 0 or array.max() > np.iinfo(np.int32).max):
+            raise OverflowError(f"{name} out of int32 range")
+        return ptb.constant(array, dtype="int32")
+
+    # This cast assumes symbolic indices, pointers and dimensions fit in int32.
+    return value.astype("int32")
+
+
 class CSM(Op):
     """Construct a CSM matrix from constituent parts.
 
@@ -403,34 +428,12 @@ class CSM(Op):
         """
         data = ptb.as_tensor_variable(data)
 
-        if not isinstance(indices, Variable):
-            indices_ = np.asarray(indices)
-            indices_32 = np.asarray(indices, dtype="int32")
-            assert (indices_ == indices_32).all()
-            indices = indices_32
-        if not isinstance(indptr, Variable):
-            indptr_ = np.asarray(indptr)
-            indptr_32 = np.asarray(indptr, dtype="int32")
-            assert (indptr_ == indptr_32).all()
-            indptr = indptr_32
-        if not isinstance(shape, Variable):
-            shape_ = np.asarray(shape)
-            shape_32 = np.asarray(shape, dtype="int32")
-            assert (shape_ == shape_32).all()
-            shape = shape_32
-
-        indices = ptb.as_tensor_variable(indices)
-        indptr = ptb.as_tensor_variable(indptr)
-        shape = ptb.as_tensor_variable(shape)
+        indices = as_csm_vector(indices, "indices")
+        indptr = as_csm_vector(indptr, "indptr")
+        shape = as_csm_vector(shape, "shape")
 
         if data.type.ndim != 1:
             raise TypeError("data argument must be a vector", data.type, data.type.ndim)
-        if indices.type.ndim != 1 or indices.type.dtype not in discrete_dtypes:
-            raise TypeError("indices must be vector of integers", indices, indices.type)
-        if indptr.type.ndim != 1 or indptr.type.dtype not in discrete_dtypes:
-            raise TypeError("indices must be vector of integers", indptr, indptr.type)
-        if shape.type.ndim != 1 or shape.type.dtype not in discrete_dtypes:
-            raise TypeError("n_rows must be integer type", shape, shape.type)
 
         static_shape = (None, None)
         if (
@@ -483,10 +486,10 @@ class CSM(Op):
     def pullback(self, inputs, outputs, gout):
         (x_data, x_indices, x_indptr, x_shape) = inputs
         (g_out,) = gout
-        g_data, g_indices, g_indptr, g_shape = csm_properties(g_out)
+        g_data, g_indices, g_indptr, _ = csm_properties(g_out)
         # unpack the data vector and wrap it as a 1d TensorType
-        g_data = csm_grad()(
-            x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr, g_shape
+        g_data = csm_grad(self.format)(
+            x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr
         )
         return [
             g_data,
@@ -524,48 +527,36 @@ class CSMGrad(Op):
     gradient data vector.
     """
 
-    __props__ = ()
+    __props__ = ("format",)
 
-    def __init__(self, kmap=None):
-        if kmap is not None:
-            raise Exception("Do not use kmap, it is removed")
-        # This class always allocate a new output.
-        # I keep this here to help GD understand what this kmap think is.
-        # if self.kmap is None:
-        #    self.view_map = {0: [1]}
+    def __init__(self, format):
+        if format not in ("csr", "csc"):
+            raise ValueError("format must be one of: 'csr', 'csc'", format)
+        self.format = format
 
     def make_node(
-        self, x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr, g_shape
+        self, x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr
     ):
         gout_data = g_data.type()
         return Apply(
             self,
             [
                 x_data,
-                x_indices,
-                x_indptr,
-                x_shape,
+                as_csm_vector(x_indices, "x_indices"),
+                as_csm_vector(x_indptr, "x_indptr"),
+                as_csm_vector(x_shape, "x_shape"),
                 g_data,
-                g_indices,
-                g_indptr,
-                g_shape,
+                as_csm_vector(g_indices, "g_indices"),
+                as_csm_vector(g_indptr, "g_indptr"),
             ],
             [gout_data],
         )
 
     def perform(self, node, inputs, outputs):
-        (
-            x_data,
-            x_indices,
-            x_indptr,
-            x_shape,
-            g_data,
-            g_indices,
-            g_indptr,
-            _g_shape,
-        ) = inputs
+        x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr = inputs
         (g_out,) = outputs
-        if len(x_indptr) - 1 == x_shape[0]:
+
+        if self.format == "csr":
             sp_dim = x_shape[1]
         else:
             sp_dim = x_shape[0]
@@ -788,6 +779,11 @@ class SparseFromDense(Op):
             x = x.dimshuffle("x", "x")
         else:
             assert x.ndim == 2
+
+        if any(
+            size is not None and size > np.iinfo(np.int32).max for size in x.type.shape
+        ):
+            raise OverflowError("Sparse dimensions must fit in int32")
 
         return Apply(
             self, [x], [SparseTensorType(dtype=x.type.dtype, format=self.format)()]

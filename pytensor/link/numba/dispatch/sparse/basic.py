@@ -15,6 +15,7 @@ from pytensor.sparse import (
     CSM,
     Cast,
     ColScaleCSC,
+    CSMGrad,
     CSMProperties,
     DenseFromSparse,
     Diag,
@@ -67,7 +68,45 @@ def numba_funcify_CSM(op, node, **kwargs):
         else:
             return sp.sparse.csc_matrix(constructor_arg, shape=shape_arg)
 
-    return csm_constructor
+    return csm_constructor, 1
+
+
+@register_funcify_default_op_cache_key(CSMGrad)
+def numba_funcify_CSMGrad(op, node, **kwargs):
+    format = op.format
+
+    @numba_basic.numba_njit
+    def csm_grad(x_data, x_indices, x_indptr, x_shape, g_data, g_indices, g_indptr):
+        x_indices = x_indices.view(np.uint32)
+        x_indptr = x_indptr.view(np.uint32)
+        g_indices = g_indices.view(np.uint32)
+        g_indptr = g_indptr.view(np.uint32)
+        n_major = len(x_indptr) - 1
+        if format == "csr":
+            n_minor = x_shape[1]
+        else:
+            n_minor = x_shape[0]
+
+        out = np.empty(x_data.shape, dtype=g_data.dtype)
+        out[x_indptr[-1] :] = 0
+        sums = np.zeros(n_minor, dtype=g_data.dtype)
+
+        for major in range(n_major):
+            start = g_indptr[major]
+            end = g_indptr[major + 1]
+            # Accumulate duplicates, gather in x's storage order, then reset
+            # only the entries touched by the gradient in this segment.
+            for k in range(start, end):
+                sums[g_indices[k]] += g_data[k]
+
+            for k in range(x_indptr[major], x_indptr[major + 1]):
+                out[k] = sums[x_indices[k]]
+
+            for k in range(start, end):
+                sums[g_indices[k]] = 0
+        return out
+
+    return csm_grad, 2
 
 
 @register_funcify_default_op_cache_key(EnsureSortedIndices)

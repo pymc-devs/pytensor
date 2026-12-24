@@ -960,142 +960,137 @@ register_specialize(local_usmm_csx, "cxx_only")
 
 
 class CSMGradC(_NoPythonCOp):
-    __props__ = ()
+    __props__ = ("format",)
 
-    def make_node(self, a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr, b_dim):
+    def __init__(self, format):
+        self.format = format
+
+    def make_node(self, a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr):
         return Apply(
             self,
-            [a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr, b_dim],
+            [a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr],
             [b_val.type()],
         )
 
     def c_code(self, node, name, inputs, outputs, sub):
-        # retrieve dtype number
-        (a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr, _b_dim) = inputs
+        a_val, a_ind, a_ptr, a_dim, b_val, b_ind, b_ptr = inputs
         (z,) = outputs
         typenum_z = node.outputs[0].type.dtype_specs()[2]
-        if node.inputs[0].type.dtype in ("complex64", "complex128"):
-            raise NotImplementedError("Complex types are not supported for a_val")
-        if node.inputs[3].type.dtype in ("complex64", "complex128"):
-            raise NotImplementedError("Complex types are not supported for b_val")
-
+        # CSR stores rows (major axis) with column indices (minor axis).
+        # CSC stores columns (major axis) with row indices (minor axis).
+        major_axis = 0 if self.format == "csr" else 1
+        minor_axis = 1 - major_axis
         fail = sub["fail"]
+
         return f"""
-        if (PyArray_NDIM({a_val}) != 1) {{PyErr_SetString(PyExc_NotImplementedError, "rank(a_val) != 1"); {fail};}}
-        if (PyArray_NDIM({a_ind}) != 1) {{PyErr_SetString(PyExc_NotImplementedError, "rank(a_ind) != 1"); {fail};}}
-        if (PyArray_NDIM({a_ptr}) != 1) {{PyErr_SetString(PyExc_NotImplementedError, "rank(a_ptr) != 1"); {fail};}}
-        if (PyArray_NDIM({b_val}) != 1) {{PyErr_SetString(PyExc_NotImplementedError, "rank(b_val) != 1"); {fail};}}
-        if (PyArray_NDIM({b_ind}) != 1) {{PyErr_SetString(PyExc_NotImplementedError, "rank(b_ind) != 1"); {fail};}}
-        if (PyArray_NDIM({b_ptr}) != 1) {{PyErr_SetString(PyExc_NotImplementedError, "rank(b_ptr) != 1"); {fail};}}
-
-        if (PyArray_TYPE({a_ind}) != NPY_INT32) {{
-        PyErr_SetString(PyExc_NotImplementedError, "a_ind dtype not INT32"); {fail};}}
-
-        if (PyArray_TYPE({a_ptr}) != NPY_INT32)
-        {{PyErr_SetString(PyExc_NotImplementedError, "a_ptr dtype not INT32"); {fail};}}
-
-        if (PyArray_TYPE({b_ind}) != NPY_INT32) {{
-        PyErr_SetString(PyExc_NotImplementedError, "b_ind dtype not INT32"); {fail};}}
-
-        if (PyArray_TYPE({b_ptr}) != NPY_INT32)
-        {{PyErr_SetString(PyExc_NotImplementedError, "b_ptr dtype not INT32"); {fail};}}
-
-        if (PyArray_DIMS({a_val})[0] != PyArray_DIMS({a_ind})[0])
-        {{PyErr_SetString(PyExc_NotImplementedError, "a_val and a_ind have different lengths"); {fail};}}
-
-        if (PyArray_DIMS({b_val})[0] != PyArray_DIMS({b_ind})[0])
-        {{PyErr_SetString(PyExc_NotImplementedError, "b_val and b_ind have different lengths"); {fail};}}
-
-        if (PyArray_DIMS({a_ptr})[0] != PyArray_DIMS({b_ptr})[0])
-        {{PyErr_SetString(PyExc_NotImplementedError, "a_ptr and b_ptr have different lengths"); {fail};}}
-
-        if ((!{z}) || (PyArray_DIMS({z})[0] != PyArray_DIMS({a_val})[0]))
         {{
-            {{Py_XDECREF({z});}}
-            npy_intp dims[] = {{0}};
-            dims[0] = PyArray_DIMS({a_val})[0];
-            {z} = (PyArrayObject*) PyArray_SimpleNew(1, dims, {typenum_z});
-        }}
+            // Strides in elements, including non-contiguous shape vectors.
+            const npy_intp Sa_dim = PyArray_STRIDE({a_dim}, 0) / PyArray_ITEMSIZE({a_dim});
+            const npy_intp Sa_ind = PyArray_STRIDE({a_ind}, 0) / PyArray_ITEMSIZE({a_ind});
+            const npy_intp Sa_ptr = PyArray_STRIDE({a_ptr}, 0) / PyArray_ITEMSIZE({a_ptr});
+            const npy_intp Sb_val = PyArray_STRIDE({b_val}, 0) / PyArray_ITEMSIZE({b_val});
+            const npy_intp Sb_ind = PyArray_STRIDE({b_ind}, 0) / PyArray_ITEMSIZE({b_ind});
+            const npy_intp Sb_ptr = PyArray_STRIDE({b_ptr}, 0) / PyArray_ITEMSIZE({b_ptr});
 
-        {{
-            // sparse array has size MxK, dense KxN, output MxN
-            npy_intp M = PyArray_DIMS({a_ptr})[0] - 1;
-            npy_intp a_dim_0 = ((npy_int32 *)PyArray_DATA({a_dim}))[0];
-            npy_intp a_dim_1 = ((npy_int32 *)PyArray_DATA({a_dim}))[1];
+            // Symbolic indices, pointers and shape can have different integer widths.
+            const dtype_{a_dim}* Da_dim = (dtype_{a_dim}*)PyArray_DATA({a_dim});
+            const dtype_{a_ind}* Da_ind = (dtype_{a_ind}*)PyArray_DATA({a_ind});
+            const dtype_{a_ptr}* Da_ptr = (dtype_{a_ptr}*)PyArray_DATA({a_ptr});
+            const dtype_{b_val}* Db_val = (dtype_{b_val}*)PyArray_DATA({b_val});
+            const dtype_{b_ind}* Db_ind = (dtype_{b_ind}*)PyArray_DATA({b_ind});
+            const dtype_{b_ptr}* Db_ptr = (dtype_{b_ptr}*)PyArray_DATA({b_ptr});
 
-            npy_intp sp_dim = (M == a_dim_0)?a_dim_1:a_dim_0;
-
-            // strides tell you how many bytes to skip to go to next column/row entry
-            npy_intp Sz = PyArray_STRIDES({z})[0] / PyArray_ITEMSIZE({z});
-            npy_intp Sa_val = PyArray_STRIDES({a_val})[0] / PyArray_ITEMSIZE({a_val});
-            npy_intp Sa_ind = PyArray_STRIDES({a_ind})[0] / PyArray_ITEMSIZE({a_ind});
-            npy_intp Sa_ptr = PyArray_STRIDES({a_ptr})[0] / PyArray_ITEMSIZE({a_ptr});
-            npy_intp Sb_val = PyArray_STRIDES({b_val})[0] / PyArray_ITEMSIZE({b_val});
-            npy_intp Sb_ind = PyArray_STRIDES({b_ind})[0] / PyArray_ITEMSIZE({b_ind});
-            npy_intp Sb_ptr = PyArray_STRIDES({b_ptr})[0] / PyArray_ITEMSIZE({b_ptr});
-
-            // pointers to access actual data in the arrays passed as params.
-            dtype_{z}* __restrict__ Dz = (dtype_{z}*)PyArray_DATA({z});
-            const dtype_{a_val}* __restrict__ Da_val = (dtype_{a_val}*)PyArray_DATA({a_val});
-            const npy_int32 * __restrict__ Da_ind = (npy_int32*)PyArray_DATA({a_ind});
-            const npy_int32 * __restrict__ Da_ptr = (npy_int32*)PyArray_DATA({a_ptr});
-            const dtype_{b_val}* __restrict__ Db_val = (dtype_{b_val}*)PyArray_DATA({b_val});
-            const npy_int32 * __restrict__ Db_ind = (npy_int32*)PyArray_DATA({b_ind});
-            const npy_int32 * __restrict__ Db_ptr = (npy_int32*)PyArray_DATA({b_ptr});
-
-            npy_intp nnz = PyArray_DIMS({a_ind})[0];
-
-            dtype_{b_val} b_row[sp_dim];
-
-            //clear the output array
-            for (npy_int64 i = 0; i < nnz; ++i)
-            {{
-                Dz[i*Sz] = 0;
+            const npy_intp n_major = PyArray_DIM({a_ptr}, 0) - 1;
+            npy_intp a_size = PyArray_DIM({a_val}, 0);
+            const npy_intp b_size = PyArray_DIM({b_val}, 0);
+            if (PyArray_DIM({a_dim}, 0) != 2 || n_major < 0 ||
+                Da_dim[{major_axis} * Sa_dim] != n_major ||
+                PyArray_DIM({a_ind}, 0) != a_size ||
+                PyArray_DIM({b_ind}, 0) != b_size ||
+                PyArray_DIM({b_ptr}, 0) != n_major + 1 ||
+                Da_ptr[0] != 0 || Db_ptr[0] != 0) {{
+                PyErr_SetString(PyExc_ValueError, "Inconsistent CSMGrad dimensions");
+                {fail}
             }}
-            memset(b_row, 0, sp_dim*sizeof(dtype_{b_val}));
 
-            // loop over inner dimension
-            for (npy_int64 m = 0; m < M; ++m)
-            {{
-                for (npy_int32 j_ptr = Db_ptr[m * Sb_ptr];
-                    j_ptr < Db_ptr[(m + 1) * Sb_ptr]; j_ptr++) {{
-                    b_row[Db_ind[j_ptr * Sb_ind]] += Db_val[j_ptr*Sb_val];
+            npy_intp n_minor = Da_dim[{minor_axis} * Sa_dim];
+            if (n_minor < 0) {{
+                PyErr_SetString(PyExc_ValueError, "Negative CSMGrad dimension");
+                {fail}
+            }}
+            if (!{z} || PyArray_DIM({z}, 0) != a_size) {{
+                Py_XDECREF({z});
+                {z} = (PyArrayObject*)PyArray_SimpleNew(1, &a_size, {typenum_z});
+                if (!{z}) {{ {fail} }}
+            }}
+
+            const npy_intp Sz = PyArray_STRIDE({z}, 0) / PyArray_ITEMSIZE({z});
+            dtype_{z}* Dz = (dtype_{z}*)PyArray_DATA({z});
+
+            // A row (CSR) or column (CSC) can be too large for the stack.
+            PyArrayObject* buffer = (PyArrayObject*)PyArray_ZEROS(
+                1, &n_minor, {typenum_z}, 0);
+            if (!buffer) {{ {fail} }}
+            dtype_{z}* sums = (dtype_{z}*)PyArray_DATA(buffer);
+            npy_intp a_start = 0, b_start = 0;
+            for (npy_intp m = 0; m < n_major; ++m) {{
+                const npy_intp a_end = Da_ptr[(m + 1) * Sa_ptr];
+                const npy_intp b_end = Db_ptr[(m + 1) * Sb_ptr];
+                if (a_end < a_start || a_end > a_size ||
+                    b_end < b_start || b_end > b_size) {{
+                    Py_DECREF(buffer);
+                    PyErr_SetString(PyExc_ValueError, "Invalid CSMGrad indptr");
+                    {fail}
                 }}
 
-                for (npy_int32 j_ptr = Da_ptr[m * Sa_ptr];
-                    j_ptr < Da_ptr[(m + 1) * Sa_ptr]; j_ptr++) {{
-                    Dz[j_ptr*Sz] = b_row[Da_ind[j_ptr * Sa_ind]];
+                // Accumulate duplicates and gather in the original storage order.
+                for (npy_intp k = b_start; k < b_end; ++k) {{
+                    const npy_intp idx = Db_ind[k * Sb_ind];
+                    if (idx < 0 || idx >= n_minor) {{
+                        Py_DECREF(buffer);
+                        PyErr_SetString(PyExc_IndexError, "Gradient index out of bounds");
+                        {fail}
+                    }}
+                    sums[idx] += Db_val[k * Sb_val];
                 }}
-
-                for (npy_int32 j_ptr = Db_ptr[m * Sb_ptr];
-                    j_ptr < Db_ptr[(m + 1) * Sb_ptr]; j_ptr++) {{
-                    b_row[Db_ind[j_ptr * Sb_ind]] = 0;
+                for (npy_intp k = a_start; k < a_end; ++k) {{
+                    const npy_intp idx = Da_ind[k * Sa_ind];
+                    if (idx < 0 || idx >= n_minor) {{
+                        Py_DECREF(buffer);
+                        PyErr_SetString(PyExc_IndexError, "CSM index out of bounds");
+                        {fail}
+                    }}
+                    Dz[k * Sz] = sums[idx];
                 }}
+                for (npy_intp k = b_start; k < b_end; ++k) {{
+                    sums[Db_ind[k * Sb_ind]] = 0;
+                }}
+                a_start = a_end;
+                b_start = b_end;
+            }}
+            Py_DECREF(buffer);
+            for (npy_intp k = a_start; k < a_size; ++k) {{
+                Dz[k * Sz] = 0;
             }}
         }}
-
         """
 
     def c_code_cache_version(self):
-        return (4,)
+        return (6,)
 
 
-csm_grad_c = CSMGradC()
-
-
-@node_rewriter([sparse.csm_grad(None)])
+@node_rewriter([sparse.CSMGrad])
 def local_csm_grad_c(fgraph, node):
-    """
-    csm_grad(None) -> csm_grad_c
-
-    """
-    if node.op == sparse.csm_grad(None):
-        return [csm_grad_c(*node.inputs)]
+    """Replace CSMGrad with CSMGradC."""
+    if isinstance(node.op, sparse.CSMGrad) and node.outputs[0].dtype in (
+        "float32",
+        "float64",
+    ):
+        return [CSMGradC(node.op.format)(*node.inputs)]
     return False
 
 
-# DISABLED AS IT IS BROKEN FOR UNSORTED INDICES!
-# register_specialize(local_csm_grad_c, 'cxx_only')
+register_specialize(local_csm_grad_c, "cxx_only")
 
 
 class MulSDCSC(_NoPythonCOp):

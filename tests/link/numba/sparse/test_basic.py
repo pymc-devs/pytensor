@@ -17,7 +17,7 @@ numba = pytest.importorskip("numba")
 
 # Make sure the Numba customizations are loaded
 import pytensor.link.numba.dispatch.sparse  # noqa: F401
-from pytensor import config, function
+from pytensor import config, function, pullback
 from pytensor.link.numba.dispatch.sparse.basic import make_sum_duplicates
 from pytensor.sparse import SparseTensorType
 from tests.link.numba.test_basic import compare_numba_and_py
@@ -70,6 +70,17 @@ def test_sparse_boxing():
     assert res_y_val.shape == y_val.shape
 
     np.testing.assert_allclose(res_y_sum, y_val.sum())
+
+
+@pytest.mark.parametrize("format", ["csr", "csc"])
+def test_sparse_input_int64_indices(format):
+    x = ps.matrix(format, dtype="float64")
+    f = function([x], ps.dot(x, pt.constant([5.0, 7.0], dtype="float64")), mode="NUMBA")
+
+    value = sp.sparse.eye(2, format=format)
+    value.indices = value.indices.astype("int64")
+    value.indptr = value.indptr.astype("int64")
+    np.testing.assert_array_equal(f(value), [5, 7])
 
 
 def test_sparse_creation_refcount():
@@ -194,6 +205,61 @@ def test_sparse_constructor(func):
     assert (out_pt.indices == inp.indices).all()
 
     assert out_pt.indptr is inp.indptr
+
+
+def test_csm_grad_constant_indices():
+    data = pt.dvector()
+    indices = pt.constant([1, 0, 1], dtype="int64")
+    indptr = pt.constant([0, 2, 3], dtype="int64")
+    x = ps.CSR(data, indices, indptr, (2, 2))
+    g = ps.matrix("csr", dtype="float64")
+    f = function([data, g], pullback(x, data, g), mode="NUMBA")
+
+    grad = sp.sparse.csr_matrix([[1.0, 2.0], [3.0, 4.0]])
+    np.testing.assert_array_equal(f(np.ones(3), grad), [2, 1, 4])
+
+
+@pytest.mark.parametrize("format", ["csr", "csc"])
+@pytest.mark.parametrize(
+    "dtype, index_dtype", [("float32", "int32"), ("float64", "int64")]
+)
+def test_csm_grad(format, dtype, index_dtype):
+    data = pt.vector(dtype=dtype)
+    indices = pt.vector(dtype=index_dtype)
+    indptr = pt.vector(dtype=index_dtype)
+    shape = pt.ivector()
+    x = ps.CSM(format)(data, indices, indptr, shape)
+    g = ps.matrix(format, dtype=dtype)
+    grad_data = pullback(x, data, g)
+
+    # Unsorted and repeated indices in both inputs. The gradient has a
+    # different pattern, including a nonempty segment where x is empty.
+    x_data = np.arange(6, dtype=dtype)
+    x_indices = np.array([4, 0, 4, 2, 4, 1], dtype=index_dtype)
+    x_indptr = np.array([0, 4, 4, 6], dtype=index_dtype)
+    g_val = sp.sparse.csr_matrix(
+        (np.array([1, 2, 3, 7, 8], dtype=dtype), [4, 2, 4, 1, 3], [0, 3, 5, 5]),
+        shape=(3, 5),
+    )
+    if format == "csc":
+        g_val = g_val.T
+
+    args = [x_data, x_indices, x_indptr, np.asarray(g_val.shape, dtype="int32")]
+    fn, result = compare_numba_and_py_sparse(
+        [data, indices, indptr, shape, g],
+        grad_data,
+        [*args, g_val],
+    )
+    np.testing.assert_array_equal(result, [4, 0, 4, 2, 0, 0])
+
+    empty_grad = type(g_val)(g_val.shape, dtype=dtype)
+    np.testing.assert_array_equal(fn(*args, empty_grad), np.zeros_like(x_data))
+
+    empty = type(g_val)((0, 0), dtype=dtype)
+    result = fn(
+        x_data[:0], x_indices[:0], x_indptr[:1], np.zeros(2, dtype="int32"), empty
+    )
+    assert result.shape == (0,)
 
 
 @pytest.mark.parametrize("cache", [True, False])

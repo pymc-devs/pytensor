@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import scipy as sp
 
@@ -81,3 +82,29 @@ def test_SparseTensorType_filter():
 
     with pytest.raises(TypeError, match=r".*dtype but got.*"):
         w.type.filter(x)
+
+
+def test_filter_sparse_int64_indices():
+    typ = SparseTensorType("csr", "float64")
+    x = sp.sparse.eye(2, format="csr")
+    x.indices = x.indices.astype("int64")
+    x.indptr = x.indptr.astype("int64")
+
+    filtered = typ.filter(x)
+    assert filtered.indices.dtype == filtered.indptr.dtype == np.int32
+    assert x.indices.dtype == x.indptr.dtype == np.int64
+    assert filtered.data is x.data
+    np.testing.assert_array_equal(filtered.indices, x.indices)
+    np.testing.assert_array_equal(filtered.indptr, x.indptr)
+
+
+@pytest.mark.parametrize("format", ["csr", "csc"])
+def test_filter_sparse_shape_overflow(format):
+    # The filter rejects dimensions that exceed int32 even for empty matrices.
+    typ = SparseTensorType(format, "float64")
+    # Use a large uncompressed dimension so this only needs two pointers.
+    shape = (1, 2**31) if format == "csr" else (2**31, 1)
+    with pytest.raises(
+        OverflowError, match="Sparse dimensions and nnz must fit in int32"
+    ):
+        typ.filter(typ.format_cls[format](shape))
