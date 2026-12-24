@@ -8,7 +8,7 @@ from scipy.signal import convolve2d as scipy_convolve2d
 from pytensor import config, function, grad
 from pytensor.graph.rewriting import rewrite_graph
 from pytensor.graph.traversal import ancestors, io_toposort
-from pytensor.tensor import matrix, vector
+from pytensor.tensor import matrix, tensor, vector
 from pytensor.tensor.basic import expand_dims
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.signal.conv import Convolve1d, convolve1d, convolve2d
@@ -34,6 +34,21 @@ def test_convolve1d(mode, data_shape, kernel_shape):
         rtol=1e-6 if config.floatX == "float32" else 1e-14,
     )
     utt.verify_grad(op=lambda x: op(x, kernel_val), pt=[data_val])
+
+
+@pytest.mark.parametrize(
+    "op, batch_shape", [(Convolve1d(), ()), (Blockwise(Convolve1d()), (2,))]
+)
+def test_convolve1d_static_shape(op, batch_shape):
+    x = tensor(shape=(*batch_shape, 8))
+    k = vector(shape=(3,))
+    valid = op.make_node(x, k, np.bool_(False))
+    full = op.make_node(x, k, np.bool_(True))
+    assert valid.outputs[0].type.shape == (*batch_shape, 6)
+
+    # Both modes have the same input type, but the output length must be recomputed.
+    clone = valid.clone_with_new_inputs(full.inputs, strict=False)
+    assert clone.outputs[0].type.shape == (*batch_shape, 10)
 
 
 def test_convolve1d_batch():
