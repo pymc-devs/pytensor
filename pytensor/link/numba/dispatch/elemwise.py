@@ -973,17 +973,15 @@ def _build_reduce_impl_src(nout, post_specs, scalar_positions, n_outer):
                 expr = f"np.array({expr}[()], dtype=np.{np_dtype})"
             code.append(f"{sym} = {expr}")
         else:
-            # Partial reduction: squeeze the size-1 reduced axes back out with the
-            # same as_strided trick DimShuffle uses -- pure stride arithmetic,
-            # whereas reshape emits a runtime numba_attempt_nocopy_reshape call and
-            # only works on contiguous input.
+            # Dropping the size-1 reduced axes preserves the buffer layout.
+            # Use the same typed view as DimShuffle so consumers see it too.
             shape_expr = create_tuple_string(
                 tuple(f"{src}.shape[{k}]" for k in kept_axes)
             )
             strides_expr = create_tuple_string(
                 tuple(f"{src}.strides[{k}]" for k in kept_axes)
             )
-            expr = f"as_strided({src}, shape={shape_expr}, strides={strides_expr})"
+            expr = f"squeeze_{i}({src}, {shape_expr}, {strides_expr})"
             if cast_needed:
                 expr = f"{expr}.astype(np.{np_dtype})"
             code.append(f"{sym} = {expr}")
@@ -1080,6 +1078,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
     output_dtypes_list = []
     reduce_entries = []
     post_specs: list = []
+    squeeze_views = {}
     has_reductions = bool(reduced_idxs)
     for i, inner_out in enumerate(elemwise_node.outputs):
         spec = reduced_outputs[i]
@@ -1095,6 +1094,8 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
         output_bc_patterns_list.append(tuple(bc))
         output_dtypes_list.append(str(np.dtype(acc_dtype)))
         kept_axes = tuple(d for d in range(len(bc)) if d not in axes)
+        if kept_axes:
+            squeeze_views[f"squeeze_{i}"] = _make_strided_view(kept_axes, frozenset())
         out_dtype = node.outputs[i].type.dtype
         cast_needed = np.dtype(acc_dtype) != np.dtype(out_dtype)
         scalar_output = isinstance(node.outputs[i].type, ScalarType)
@@ -1183,6 +1184,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
             "fused_elemwise_impl",
             {
                 **globals(),
+                **squeeze_views,
                 "core_op_fn": core_op_fn,
                 "input_bc_patterns_enc": input_bc_patterns_enc,
                 "output_bc_patterns_enc": output_bc_patterns_enc,
@@ -1200,7 +1202,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
         def ov_fused_elemwise_fn(*outer_inputs):
             return impl_fn
 
-    cache_version = 14
+    cache_version = 15
     if scalar_cache_key is None:
         key = None
     else:
