@@ -913,7 +913,7 @@ def _build_reduce_impl_src(nout, post_specs, scalar_positions, n_outer):
     axes back out and casts to the true output dtype.  ``post_specs[i]`` is
     ``None`` for a passthrough output, else
     ``(kept_axes, out_dtype, cast_needed, scalar_out)``; ``scalar_out`` returns a
-    full reduction as a scalar register rather than a 0-d array.
+    single-element reduction as a native scalar.
 
     ``scalar_positions`` lists the outer input positions that are ``ScalarType``
     and so are handed to ``_vectorized`` as native scalar ``constant_inputs``
@@ -1102,12 +1102,15 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
             bc[ax] = True
         output_bc_patterns_list.append(tuple(bc))
         output_dtypes_list.append(str(np.dtype(acc_dtype)))
-        kept_axes = tuple(d for d in range(len(bc)) if d not in axes)
+        # A scalarized partial reduction also drops retained singleton axes.
+        scalar_output = isinstance(node.outputs[i].type, ScalarType)
+        kept_axes = (
+            () if scalar_output else tuple(d for d in range(len(bc)) if d not in axes)
+        )
         if kept_axes:
             squeeze_views[f"squeeze_{i}"] = _make_strided_view(kept_axes, frozenset())
         out_dtype = node.outputs[i].type.dtype
         cast_needed = np.dtype(acc_dtype) != np.dtype(out_dtype)
-        scalar_output = isinstance(node.outputs[i].type, ScalarType)
         reduce_entries.append(
             (
                 i,

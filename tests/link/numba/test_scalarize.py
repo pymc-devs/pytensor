@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import pytensor.tensor as pt
 from pytensor import In
@@ -183,16 +184,20 @@ def test_fused_elemwise():
     result.assert_graph(expected)
     result.assert_eval(np.array([1.0, 2.0, 3.0]), 2.0, np.array([2, 0]))
 
+
+@pytest.mark.parametrize("shape, axis", [((None,), 0), ((1, None), 1)])
+def test_fused_elemwise_reduction(shape, axis):
     # The fused reduction produces a scalar without needing scalar inputs.
-    x, y = pt.fvectors("x", "y")
-    reduction = (x + y).sum(dtype="float32", acc_dtype="float64")
-    reduced_outputs = ((ps.add, (0,), 0.0, "float64"),)
+    x = pt.tensor("x", shape=shape, dtype="float32")
+    y = x.type("y")
+    reduction = (x + y).sum(axis=axis, dtype="float32", acc_dtype="float64")
+    reduced_outputs = ((ps.add, (axis,), 0.0, "float64"),)
     op = FusedElemwise([x, y], [reduction], reduced_outputs=reduced_outputs)
     output = op(x, y)
-    client = scalar_from_tensor(output)
+    client = scalar_from_tensor(output.squeeze())
     expected = FusedElemwise(
         [x, y],
-        [scalar_from_tensor(reduction)],
+        [scalar_from_tensor(reduction.squeeze())],
         reduced_outputs=reduced_outputs,
     )(x, y)
 
@@ -205,8 +210,8 @@ def test_fused_elemwise():
     )
     result.assert_graph(expected)
     result.assert_eval(
-        np.array([2.0, -1.0, 3.0], dtype="float32"),
-        np.array([1.0, 2.0, 4.0], dtype="float32"),
+        np.array([2.0, -1.0, 3.0], dtype="float32", ndmin=x.ndim),
+        np.array([1.0, 2.0, 4.0], dtype="float32", ndmin=y.ndim),
     )
 
     # Without a scalar client, the fused reduction keeps its tensor output.

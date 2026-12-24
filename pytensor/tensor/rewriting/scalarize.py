@@ -204,7 +204,7 @@ class ScalarizeRewriter(GraphRewriter):
             for i, spec in enumerate(node.op.reduced_outputs)
             if spec is not None
             and not isinstance(node.outputs[i].type, ScalarType)
-            and node.outputs[i].ndim == 0
+            and all(node.outputs[i].type.broadcastable)
             and (
                 scalars
                 or ScalarizeRewriter.has_scalar_consumer(fgraph, node.outputs[i])
