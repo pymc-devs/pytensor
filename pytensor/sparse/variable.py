@@ -3,7 +3,9 @@ from warnings import warn
 import numpy as np
 import scipy.sparse as scipy_sparse
 
+from pytensor.graph.basic import Constant
 from pytensor.sparse.basic import (
+    CSM,
     cast,
     csm_data,
     dense_from_sparse,
@@ -428,6 +430,28 @@ class _sparse_py_operators:
 
 class SparseVariable(_sparse_py_operators, TensorVariable):  # type: ignore[misc]
     format = property(lambda self: self.type.format)
+
+    @property
+    def static_has_canonical_format(self) -> bool | None:
+        """Return whether indices are sorted and unique, or None if unknown."""
+        if isinstance(self, SparseConstant):
+            indices, indptr = self.data.indices, self.data.indptr
+        elif self.owner and isinstance(self.owner.op, CSM):
+            _, indices, indptr, _ = self.owner.inputs
+            if not isinstance(indices, Constant) or not isinstance(indptr, Constant):
+                return None
+            indices, indptr = indices.data, indptr.data
+        else:
+            return None
+
+        # Indices must be strictly increasing within each CSR row or CSC column.
+        indices = indices[: indptr[-1]]
+        increasing = np.empty(len(indices) + 1, dtype=bool)
+        np.greater(indices[1:], indices[:-1], out=increasing[1:-1])
+
+        # Skip comparisons across row or column boundaries marked by indptr.
+        increasing[indptr] = True
+        return bool(increasing.all())
 
     def __str__(self):
         return f"{self.__class__.__name__}{{{self.format},{self.dtype}}}"

@@ -2,7 +2,7 @@ from contextlib import ExitStack
 
 import numpy as np
 import pytest
-from scipy.sparse.csr import csr_matrix
+from scipy.sparse import csr_matrix
 
 import pytensor
 import pytensor.sparse as sparse
@@ -20,6 +20,29 @@ def test_sparse_constant_nan_equality():
 
 
 class TestSparseVariable:
+    @pytest.mark.parametrize("constructor", [sparse.CSR, sparse.CSC])
+    def test_static_has_canonical_format(self, constructor):
+        data, shape = pt.dvector(), pt.ivector()
+        indptr = [0, 0, 2, 2, 3]
+
+        def canonical(indices, pointers=indptr):
+            x = constructor(data, indices, pointers, shape)
+            return x.static_has_canonical_format
+
+        # Only the ordering within each row (CSR) or column (CSC) matters.
+        assert canonical([0, 2, 0]) is True
+        assert canonical([2, 0, 0]) is False
+        assert canonical([0, 0, 1]) is False
+        assert canonical([], [0, 0]) is True
+        assert canonical(pt.ivector()) is None
+        assert canonical([0, 2, 0], pt.ivector()) is None
+
+    def test_static_has_canonical_format_constant(self):
+        x = csr_matrix(([1.0, 2.0], [1, 1], [0, 2]), shape=(1, 2))
+        assert sparse.as_sparse_variable(x).static_has_canonical_format is False
+        assert sparse.csr_matrix().static_has_canonical_format is None
+        assert pytensor.shared(x).static_has_canonical_format is None
+
     @pytest.mark.parametrize(
         "method",
         [
