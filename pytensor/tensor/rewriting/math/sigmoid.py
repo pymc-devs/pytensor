@@ -2,19 +2,21 @@
 
 Let p = sigmoid(x) and q = sigmoid(-x)
 
-| Rewrite | What it does | Phases |
-|---|---|---|
-| local_sigmoid | c * exp(x) / (d * (1 + exp(x))) → c * p / d | Stabilize, specialize |
-| local_sigmoid | c / (d * (1 + exp(x))) → c * q / d | Stabilize, specialize |
-| local_sigmoid_from_reciprocal | reciprocal(1 + exp(x)) → q | Stabilize, specialize |
-| local_1msigmoid | 1 - p → q | Canonicalize, stabilize, specialize |
-| local_1msigmoid_add | 1 + (-p) → q | Canonicalize, stabilize, specialize |
-| local_sigmoid_logit | sigmoid(logit(x)) → x | Canonicalize, stabilize |
-| local_log_sigmoid_to_softplus | log(p) → -softplus(-x) | Stabilize, specialize |
-| local_log1p_neg_sigmoid_to_softplus | log1p(-p) → -softplus(x) | Stabilize, specialize |
-| local_exp_sigmoid | c * exp(x) * q → c * p and c * exp(-x) * p → c * q | Canonicalize, stabilize, specialize |
-| local_sigmoid_ratio | p / q → exp(x) | Stabilize, specialize |
-| local_neg_sigmoid_ratio | q / p → exp(-x) | Stabilize, specialize |
+===================================  ====================================================  ===================================
+Rewrite                              What it does                                          Phases
+===================================  ====================================================  ===================================
+local_sigmoid                        c * exp(x) / (d * (1 + exp(x))) -> c * p / d          Stabilize, specialize
+local_sigmoid                        c / (d * (1 + exp(x))) -> c * q / d                   Stabilize, specialize
+local_sigmoid_from_reciprocal        reciprocal(1 + exp(x)) -> q                           Stabilize, specialize
+local_1msigmoid                      1 - p -> q                                            Canonicalize, stabilize, specialize
+local_1msigmoid_add                  1 + (-p) -> q                                         Canonicalize, stabilize, specialize
+local_sigmoid_logit                  sigmoid(logit(x)) -> x                                Canonicalize, stabilize
+local_log_sigmoid_to_softplus        log(p) -> -softplus(-x)                               Stabilize, specialize
+local_log1p_neg_sigmoid_to_softplus  log1p(-p) -> -softplus(x)                             Stabilize, specialize
+local_exp_sigmoid                    c * exp(x) * q -> c * p and c * exp(-x) * p -> c * q  Canonicalize, stabilize, specialize
+local_sigmoid_ratio                  p / q -> exp(x)                                       Stabilize, specialize
+local_neg_sigmoid_ratio              q / p -> exp(-x)                                      Stabilize, specialize
+===================================  ====================================================  ===================================
 
 The factors c and d are optional. A quotient with a unit numerator and a
 single denominator factor reduces directly to q.
