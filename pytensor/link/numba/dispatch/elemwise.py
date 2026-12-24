@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from functools import cache, singledispatch
+from functools import cache, partial, singledispatch
 from hashlib import sha256
 from itertools import combinations
 from math import comb
@@ -259,12 +259,15 @@ def create_multiaxis_reducer(
     acc_dtype=None,
     out_dtype,
     scalar_out=False,
+    layout="A",
 ):
     r"""Construct a function that reduces multiple axes.
 
-    The generated function reorders the loop axes according to the runtime strides of the input.
+    For a known contiguous layout, partial reductions use a single loop nest
+    in memory order. Otherwise the generated function reorders the loop axes
+    according to the runtime strides of the input.
 
-    For partial reductions, the function branches on which transposed
+    For strided partial reductions, the function branches on which transposed
     positions correspond to reduction axes (C(ndim, n_reduced) branches), with
     each branch having a fixed loop nest and result indexing pattern. An
     un-transpose step restores the result to the original axis order.
@@ -290,6 +293,8 @@ def create_multiaxis_reducer(
         The data type used during accumulation. Defaults to out_dtype if not provided
     out_dtype:
         The data type of the result.
+    layout:
+        Input layout known to Numba ("C", "F" or "A" for arbitrary strides).
 
     Returns
     =======
@@ -502,6 +507,13 @@ def create_multiaxis_reducer(
         CODE_TOKEN.EMPTY_LINE,
     ]
 
+    def compile_reducer():
+        return compile_numba_function_src(
+            build_source_code(code),
+            careduce_fn_name,
+            globals() | {"identity": identity},
+        )
+
     if n_kept == 0:
         # Full reduction: Use scalar accumulation
         # TODO: Consider if worth preserving narrow integer acc_dtype as partial reductions do.
@@ -591,13 +603,28 @@ def create_multiaxis_reducer(
 
     else:
         # Partial reduction
+        if use_bool_view:
+            return_obj = "res.view(np.bool_)"
+        elif complex_to_real:
+            return_obj = f"res.real.astype({out_dtype_str})"
+        elif acc_dtype != out_dtype:
+            return_obj = f"res.astype({out_dtype_str})"
+        else:
+            return_obj = "res"
 
-        # C-contiguous fast path
+        # An F array and its result are C arrays with their axes reversed.
+        # Both transposes are views.
+        if layout == "F":
+            code.append("x = x.T")
+            kept_axes = [ndim - 1 - i for i in reversed(kept_axes)]
+            if n_kept > 1:
+                return_obj += ".T"
+        elif layout != "C":
+            code.extend(["if x.flags.c_contiguous:", CODE_TOKEN.INDENT])
+
         kept_shape_c = tpl(f"s[{i}]" for i in kept_axes)
         code.extend(
             [
-                "if x.flags.c_contiguous:",
-                CODE_TOKEN.INDENT,
                 "s = x.shape",
                 f"res = np.full({kept_shape_c}, identity, dtype={acc_dtype_str})",
             ]
@@ -608,6 +635,9 @@ def create_multiaxis_reducer(
             scalar_op, c_res_idx, "res", f"x[{c_arr_idx}]"
         )
         _emit_loop_nest(code, ndim, c_inplace_lines)
+        if layout in ("C", "F"):
+            code.append(f"return {return_obj}")
+            return compile_reducer()
         code.append(CODE_TOKEN.DEDENT)
 
         # Other layout path: Order strides, and transpose output at end
@@ -748,30 +778,9 @@ def create_multiaxis_reducer(
                 )
 
         code.append(CODE_TOKEN.DEDENT)  # close else branch
-
-        if use_bool_view:
-            return_obj = "res.view(np.bool_)"
-        elif complex_to_real:
-            return_obj = f"res.real.astype({out_dtype_str})"
-        elif acc_dtype != out_dtype:
-            return_obj = f"res.astype({out_dtype_str})"
-        else:
-            return_obj = "res"
         code.append(f"return {return_obj}")
 
-    src = build_source_code(code)
-    careduce_fn = compile_numba_function_src(
-        src,
-        careduce_fn_name,
-        globals()
-        | {
-            "np": np,
-            "identity": identity,
-            "_flat_view": _flat_view,
-            "_is_non_reversed_dense": _is_non_reversed_dense,
-        },
-    )
-    return careduce_fn
+    return compile_reducer()
 
 
 def create_axis_apply_fn(fn, axis, ndim, dtype):
@@ -1250,7 +1259,8 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
     out_dtype = np.dtype(node.outputs[0].type.dtype)
 
     ndim = node.inputs[0].ndim
-    careduce_py_fn = create_multiaxis_reducer(
+    make_reducer = partial(
+        create_multiaxis_reducer,
         op.scalar_op,
         identity=op.scalar_op.identity,
         axes=axes,
@@ -1260,9 +1270,20 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
         out_dtype=out_dtype,
         scalar_out=scalar_out,
     )
-    careduce_fn = numba_basic.numba_njit(careduce_py_fn, boundscheck=False)
+    if len(axes) == ndim:
+        careduce_fn = numba_basic.numba_njit(make_reducer(), boundscheck=False)
+    else:
 
-    cache_version = 9
+        def careduce_fn(x):
+            return make_reducer()(x)
+
+        # A runtime branch would unify the contiguous result with the
+        # dynamically transposed fallback, giving consumers layout "A".
+        @overload(careduce_fn, jit_options=_jit_options())
+        def ov_careduce(x):
+            return make_reducer(layout=x.layout)
+
+    cache_version = 10
     careduce_key = sha256(
         str(
             (
