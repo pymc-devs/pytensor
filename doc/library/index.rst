@@ -20,8 +20,8 @@ Modules
    config
    d3viz/index
    graph/index
-   gradient
    link/index
+   misc/pkl_utils
    printing
    scan
    sparse/index
@@ -51,13 +51,9 @@ Control flow
 ============
 
 .. autofunction:: pytensor.scan(...)
+   :noindex:
 
    Alias for :func:`pytensor.scan.basic.scan`
-
-Convert to Variable
-====================
-
-.. autofunction:: pytensor.as_symbolic(...)
 
 Wrap JAX functions
 ==================

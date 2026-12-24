@@ -15,7 +15,7 @@ Guide
 
 
 The :class:`NanGuardMode` aims to prevent the model from outputting NaNs or Infs. It has
-a number of self-checks, which can help to find out which :class:`Apply` node is
+a number of self-checks, which can help to find out which :class:`~pytensor.graph.basic.Apply` node is
 generating those incorrect outputs. It provides automatic detection of three types
 of abnormal values: NaNs, Infs, and abnormally big values.
 

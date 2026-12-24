@@ -199,7 +199,7 @@ Reference
     doesn't make sense).
 
     If a `SharedVariable` is not given an update expression, but has a
-    :attr:`Variable.default_update` member containing an expression, this expression
+    :attr:`Variable.default_update <pytensor.graph.basic.Variable.default_update>` member containing an expression, this expression
     will be used as the update expression for this variable.  Passing
     ``no_default_updates=True`` to ``function`` disables this behavior
     entirely, passing ``no_default_updates=[sharedvar1, sharedvar2]``

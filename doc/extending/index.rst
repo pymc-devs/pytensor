@@ -6,14 +6,14 @@ Extending PyTensor
 ==================
 
 This advanced tutorial is for users who want to extend PyTensor with new :class:`Type`\s,
-new operations (i.e. :class:`Op`\s), and new graph rewrites. This first page of the
-tutorial mainly focuses on the Python implementation of an :class:`Op` and then
-proposes an overview of the most important methods that define an :class:`Op`.
+new operations (i.e. :class:`~pytensor.graph.op.Op`\s), and new graph rewrites. This first page of the
+tutorial mainly focuses on the Python implementation of an :class:`~pytensor.graph.op.Op` and then
+proposes an overview of the most important methods that define an :class:`~pytensor.graph.op.Op`.
 The second page of the tutorial (:ref:`creating_a_c_op`) provides then
-information on the C implementation of an :class:`Op`. The rest of the tutorial
-goes more in depth on advanced topics related to :class:`Op`\s, such as how to write
-efficient code for an :class:`Op` and how to write an rewrite to speed up the
-execution of an :class:`Op`.
+information on the C implementation of an :class:`~pytensor.graph.op.Op`. The rest of the tutorial
+goes more in depth on advanced topics related to :class:`~pytensor.graph.op.Op`\s, such as how to write
+efficient code for an :class:`~pytensor.graph.op.Op` and how to write an rewrite to speed up the
+execution of an :class:`~pytensor.graph.op.Op`.
 
 Along the way, this tutorial also introduces many aspects of how PyTensor works,
 so it is also good for you if you are interested in getting more under the hood
@@ -23,7 +23,7 @@ with PyTensor itself.
 
     Before tackling this more advanced presentation, it is highly recommended
     to read the introductory :ref:`Tutorial<tutorial>`, especially the sections
-    that introduce the PyTensor graphs, as providing a novel PyTensor :class:`Op` requires a
+    that introduce the PyTensor graphs, as providing a novel PyTensor :class:`~pytensor.graph.op.Op` requires a
     basic understanting of the PyTensor graphs.
 
     See also the :ref:`dev_start_guide` for information regarding the

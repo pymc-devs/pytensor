@@ -62,12 +62,12 @@ from pytensor.tensor.rewriting.scalarize import ScalarCAReduce, ScalarizedElemwi
 def scalar_in_place_fn(
     op: Op, idx: str, res: str, arr: str, *, invariant_acc: bool = False
 ) -> Sequence[CODE_TOKEN | str]:
-    """Return code for an in-place update on an array using a binary scalar :class:`Op`.
+    """Return code for an in-place update on an array using a binary scalar :class:`~pytensor.graph.op.Op`.
 
     Parameters
     ----------
     op
-        The scalar :class:`Op`
+        The scalar :class:`~pytensor.graph.op.Op`
     idx
         The index of `res` that needs to be updated.
     res
@@ -263,7 +263,7 @@ def create_multiaxis_reducer(
     Parameters
     ==========
     scalar_op:
-        The scalar :class:`Op` that performs the desired reduction.
+        The scalar :class:`~pytensor.graph.op.Op` that performs the desired reduction.
     identity:
         The identity value for the reduction.
     axes:
