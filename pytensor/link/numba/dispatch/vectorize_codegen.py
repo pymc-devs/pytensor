@@ -614,7 +614,13 @@ class _PartialReduction:
         data = builder.load(output_ptr)
         data.set_metadata("alias.scope", alias_scope)
         data.set_metadata("noalias", noalias)
-        self.current = self.model.from_data(builder, data)
+        if isinstance(dtype, types.Boolean):
+            # Only the identity and our own 0/1 stores reach this buffer.
+            # Truncating instead of comparing against zero lets LLVM keep
+            # the reduction in i1. Arbitrary input bytes still need the comparison.
+            self.current = builder.trunc(data, ir.IntType(1))
+        else:
+            self.current = self.model.from_data(builder, data)
 
     def write(self, value, value_type):
         """Combine the scalar core result with the loaded value and store it."""
