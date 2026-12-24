@@ -281,3 +281,40 @@ def test_OpFromGraph():
     zv = np.ones((2, 2), dtype=config.floatX) * 5
 
     compare_jax_and_py([x, y, z], [out], [xv, yv, zv])
+
+
+@pytest.mark.parametrize(
+    ("floatX", "env_val", "initial_x64", "expected_x64", "should_warn"),
+    [
+        ("float64", None, False, True, False),
+        ("float32", None, True, False, False),
+        ("float64", "0", False, False, True),
+        ("float32", "1", True, True, True),
+        ("float64", "1", True, True, False),
+    ],
+)
+def test_sync_jax_enable_x64(
+    monkeypatch, floatX, env_val, initial_x64, expected_x64, should_warn
+):
+    import jax
+
+    from pytensor.link.jax.dispatch.basic import _sync_jax_enable_x64
+
+    prev_x64 = bool(jax.config.jax_enable_x64)
+    try:
+        jax.config.update("jax_enable_x64", initial_x64)
+        monkeypatch.setattr(config, "floatX", floatX)
+        if env_val is None:
+            monkeypatch.delenv("JAX_ENABLE_X64", raising=False)
+        else:
+            monkeypatch.setenv("JAX_ENABLE_X64", env_val)
+
+        if should_warn:
+            with pytest.warns(UserWarning, match="JAX_ENABLE_X64"):
+                _sync_jax_enable_x64()
+        else:
+            _sync_jax_enable_x64()
+
+        assert bool(jax.config.jax_enable_x64) is expected_x64
+    finally:
+        jax.config.update("jax_enable_x64", prev_x64)

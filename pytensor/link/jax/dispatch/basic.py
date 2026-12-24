@@ -1,3 +1,4 @@
+import os
 import warnings
 from collections.abc import Callable
 from functools import singledispatch
@@ -17,10 +18,23 @@ from pytensor.link.utils import fgraph_to_python
 from pytensor.raise_op import CheckAndRaise
 
 
-if config.floatX == "float64":
-    jax.config.update("jax_enable_x64", True)
-else:
-    jax.config.update("jax_enable_x64", False)
+def _sync_jax_enable_x64() -> None:
+    """Sync JAX's x64 mode with ``config.floatX`` unless ``JAX_ENABLE_X64`` is set."""
+    enable_x64 = config.floatX == "float64"
+    if "JAX_ENABLE_X64" in os.environ:
+        if bool(jax.config.jax_enable_x64) != enable_x64:
+            warnings.warn(
+                f"Keeping explicit JAX_ENABLE_X64={os.environ['JAX_ENABLE_X64']!r} "
+                f"(jax_enable_x64={jax.config.jax_enable_x64}) instead of updating it "
+                f"to match pytensor.config.floatX={config.floatX!r}.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return
+    jax.config.update("jax_enable_x64", enable_x64)
+
+
+_sync_jax_enable_x64()
 
 
 @singledispatch
