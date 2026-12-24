@@ -3875,6 +3875,8 @@ class AllocDiag(SymbolicOp):
         return tuple(as_tensor_variable(inp) for inp in inputs)
 
     def __init__(self, *, axis1, axis2, offset, **kwargs):
+        if axis1 < 0 or axis2 < 0:
+            raise NotImplementedError("AllocDiag does not support negative axis")
         self.axis1 = axis1
         self.axis2 = axis2
         assert axis2 > axis1
@@ -3920,6 +3922,16 @@ def alloc_diag(diag, offset=0, axis1=0, axis2=1):
     if axis1 > axis2:
         axis1, axis2 = axis2, axis1
     return AllocDiag(axis1=axis1, axis2=axis2, offset=offset)(diag)
+
+
+@_vectorize_node.register(AllocDiag)
+def vectorize_alloc_diag(op: AllocDiag, node, batch_x):
+    [old_x] = node.inputs
+    batch_ndim = batch_x.type.ndim - old_x.type.ndim
+    # op.axis1 and op.axis2 are already normalized and non-negative
+    return AllocDiag(
+        axis1=op.axis1 + batch_ndim, axis2=op.axis2 + batch_ndim, offset=op.offset
+    )(batch_x).owner
 
 
 def diag(v, k=0):
