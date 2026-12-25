@@ -4533,17 +4533,17 @@ def test_vectorize_extract_diag():
 
 
 @pytest.mark.parametrize(
-    "core_shape, offset, axis1, axis2",
+    "core_shape, offset, axis1, axis2, signature",
     [
-        ((3,), 0, 0, 1),
-        ((3,), 1, 0, 1),
-        ((3,), -2, 1, 0),
-        ((2, 3), 0, 1, 2),
-        ((2, 3), 1, 0, 2),
+        ((3,), 0, 0, 1, "(n)->(n,n)"),
+        ((3,), 1, 0, 1, "(n)->(m,m)"),
+        ((3,), -2, 1, 0, "(n)->(m,m)"),
+        ((2, 3), 0, 1, 2, "(a,n)->(a,n,n)"),
+        ((2, 3), 1, 0, 2, "(a,n)->(m,a,m)"),
     ],
 )
 @pytest.mark.parametrize("batch_shape", [(), (4,), (2, 5)])
-def test_vectorize_alloc_diag(core_shape, offset, axis1, axis2, batch_shape):
+def test_vectorize_alloc_diag(core_shape, offset, axis1, axis2, signature, batch_shape):
     x = tensor(shape=core_shape)
     out = ptb.alloc_diag(x, offset=offset, axis1=axis1, axis2=axis2)
 
@@ -4554,10 +4554,9 @@ def test_vectorize_alloc_diag(core_shape, offset, axis1, axis2, batch_shape):
     core_fn = function([x], out)
     batch_fn = function([batch_x], batch_out)
     x_test = np.random.normal(size=batch_x.type.shape).astype(batch_x.type.dtype)
-    expected = np.stack(
-        [core_fn(x_i) for x_i in x_test.reshape(-1, *core_shape)]
-    ).reshape(batch_shape + core_fn(x_test.reshape(-1, *core_shape)[0]).shape)
-    np.testing.assert_allclose(batch_fn(x_test), expected)
+    np.testing.assert_allclose(
+        batch_fn(x_test), np.vectorize(core_fn, signature=signature)(x_test)
+    )
 
 
 @pytest.mark.parametrize(
