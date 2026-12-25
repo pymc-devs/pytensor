@@ -3929,9 +3929,11 @@ def vectorize_alloc_diag(op: AllocDiag, node, batch_x):
     [old_x] = node.inputs
     batch_ndim = batch_x.type.ndim - old_x.type.ndim
     # op.axis1 and op.axis2 are already normalized and non-negative
-    return AllocDiag(
-        axis1=op.axis1 + batch_ndim, axis2=op.axis2 + batch_ndim, offset=op.offset
-    )(batch_x).owner
+    return [
+        AllocDiag(
+            axis1=op.axis1 + batch_ndim, axis2=op.axis2 + batch_ndim, offset=op.offset
+        )(batch_x)
+    ]
 
 
 def diag(v, k=0):
