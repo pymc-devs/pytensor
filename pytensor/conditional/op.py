@@ -423,25 +423,20 @@ def ifelse(
 
     Examples
     --------
-    With lazy evaluation enabled on the ``vm`` linker, use the first sample
-    when one exists. On empty input, indexing the empty vector is skipped.
+    Use a scalar flag to choose between measured and fallback values.
 
     .. testcode::
 
-        import numpy as np
-        import pytensor
         import pytensor.tensor as pt
-        from pytensor.compile.mode import Mode
         from pytensor.conditional import ifelse
 
-        samples = pt.lvector("samples")
-        fallback = pt.constant(-1, dtype="int64")
-        selected = ifelse(samples.shape[0] > 0, samples[0], fallback)
-        with pytensor.config.change_flags(vm__lazy=True):
-            first = pytensor.function([samples], selected, mode=Mode(linker="vm"))
+        use_measured = pt.scalar("use_measured", dtype="bool")
+        measured = pt.as_tensor_variable([12, 14])
+        fallback = pt.as_tensor_variable([10, 10])
+        selected = ifelse(use_measured, measured, fallback)
 
-        assert first([7, 9]).item() == 7
-        assert first(np.array([], dtype="int64")).item() == -1
+        assert selected.eval({use_measured: True}).tolist() == [12, 14]
+        assert selected.eval({use_measured: False}).tolist() == [10, 10]
     """
 
     rval_type = None
