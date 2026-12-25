@@ -27,6 +27,7 @@ from pytensor.scalar import autocast_float, autocast_float_as
 from pytensor.tensor import NoneConst, vectorize
 from pytensor.tensor.basic import (
     Alloc,
+    AllocDiag,
     AllocEmpty,
     ARange,
     Choose,
@@ -3754,6 +3755,16 @@ class TestAllocDiag:
                 )
                 assert np.all(true_grad_input == grad_input)
 
+    def test_negative_axis(self):
+        x = matrix("x", shape=(2, 3))
+        x_test = np.arange(6, dtype=x.type.dtype).reshape((2, 3))
+        np.testing.assert_allclose(
+            ptb.alloc_diag(x, axis1=-2, axis2=-1).eval({x: x_test}),
+            ptb.alloc_diag(x, axis1=1, axis2=2).eval({x: x_test}),
+        )
+        with pytest.raises(ValueError, match="negative axis"):
+            AllocDiag(axis1=-2, axis2=-1, offset=0)
+
     def test_multiple_ops_same_graph(self):
         """Regression test when AllocDiag OFG was given insufficient props, causing incompatible Ops to be merged."""
         v1 = vector("v1", shape=(2,), dtype="float64")
@@ -4518,6 +4529,33 @@ def test_vectorize_extract_diag():
     np.testing.assert_allclose(
         vectorize_pt(x_test),
         vectorize_np(x_test),
+    )
+
+
+@pytest.mark.parametrize(
+    "core_shape, offset, axis1, axis2, signature",
+    [
+        ((3,), 0, 0, 1, "(n)->(n,n)"),
+        ((3,), 1, 0, 1, "(n)->(m,m)"),
+        ((3,), -2, 1, 0, "(n)->(m,m)"),
+        ((2, 3), 0, 1, 2, "(a,n)->(a,n,n)"),
+        ((2, 3), 1, 0, 2, "(a,n)->(m,a,m)"),
+    ],
+)
+@pytest.mark.parametrize("batch_shape", [(), (4,), (2, 5)])
+def test_vectorize_alloc_diag(core_shape, offset, axis1, axis2, signature, batch_shape):
+    x = tensor(shape=core_shape)
+    out = ptb.alloc_diag(x, offset=offset, axis1=axis1, axis2=axis2)
+
+    batch_x = tensor(shape=batch_shape + core_shape)
+    batch_out = vectorize_graph(out, replace={x: batch_x})
+    assert not isinstance(batch_out.owner.op, Blockwise)
+
+    core_fn = function([x], out)
+    batch_fn = function([batch_x], batch_out)
+    x_test = np.random.normal(size=batch_x.type.shape).astype(batch_x.type.dtype)
+    np.testing.assert_allclose(
+        batch_fn(x_test), np.vectorize(core_fn, signature=signature)(x_test)
     )
 
 
