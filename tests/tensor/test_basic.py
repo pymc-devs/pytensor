@@ -3762,7 +3762,7 @@ class TestAllocDiag:
             ptb.alloc_diag(x, axis1=-2, axis2=-1).eval({x: x_test}),
             ptb.alloc_diag(x, axis1=1, axis2=2).eval({x: x_test}),
         )
-        with pytest.raises(NotImplementedError, match="negative axis"):
+        with pytest.raises(ValueError, match="negative axis"):
             AllocDiag(axis1=-2, axis2=-1, offset=0)
 
     def test_multiple_ops_same_graph(self):

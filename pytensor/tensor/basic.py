@@ -3876,7 +3876,7 @@ class AllocDiag(SymbolicOp):
 
     def __init__(self, *, axis1, axis2, offset, **kwargs):
         if axis1 < 0 or axis2 < 0:
-            raise NotImplementedError("AllocDiag does not support negative axis")
+            raise ValueError("AllocDiag does not support negative axis")
         self.axis1 = axis1
         self.axis2 = axis2
         assert axis2 > axis1
