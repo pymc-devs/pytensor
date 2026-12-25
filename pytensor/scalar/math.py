@@ -1338,6 +1338,7 @@ class Log1mexp(UnaryScalarOp):
 
     resolve_dtypes = _resolve_float_dtypes
 
+    propagates_nan = True
     monotonic_decreasing = True
 
     def impl(self, x):

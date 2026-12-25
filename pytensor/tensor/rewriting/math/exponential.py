@@ -571,7 +571,7 @@ def local_nan_safe_useless_switch(fgraph, node):
     """Drop a guard when the live branch already returns NaN outside its domain.
 
     switch(~isnan(x), exp(x), nan) -> exp(x)
-    switch(~isnan(x), log(x), nan) -> log(x)
+    switch(~isnan(x), sqrt(x), nan) -> sqrt(x)
     switch(x >= 0, log(x), nan) -> log(x)
     switch(x >= -1, log1p(x), nan) -> log1p(x)
     switch(c, softmax(switch(c, x, nan)), nan) -> softmax(switch(c, x, nan))
@@ -623,9 +623,9 @@ def local_nan_safe_useless_switch(fgraph, node):
                     ):
                         break
                 inner = arg
-            case Elemwise(
-                ps.UnaryScalarOp(preserves_isnan=True) | ps.Neg() | ps_math.Log1mexp()
-            ), arg if arg.type.kind == "f":
+            case Elemwise(ps.UnaryScalarOp(propagates_nan=True)), arg if (
+                arg.type.kind == "f"
+            ):
                 inner = arg
             case _:
                 return None

@@ -1298,6 +1298,7 @@ class UnaryScalarOp(ScalarOp):
     amd_float64: str | None = None
 
     preserves_zero = False
+    # For real inputs, isnan(f(x)) == isnan(x).
     preserves_isnan = False
     monotonic_increasing = False
     monotonic_decreasing = False
@@ -1306,6 +1307,11 @@ class UnaryScalarOp(ScalarOp):
     # (`sqrt` returns -0.0 for -0.0, so it does not qualify). Consumers must still check
     # the dtype: signed integers wrap on overflow and complex values are unordered.
     non_negative = False
+
+    @property
+    def propagates_nan(self) -> builtins.bool:
+        """True if a NaN input gives NaN, even if other inputs can also give NaN."""
+        return self.preserves_isnan
 
     def c_code_contiguous(self, node, name, inputs, outputs, sub):
         (x,) = inputs
@@ -2904,6 +2910,7 @@ class Neg(UnaryScalarOp):
     resolve_dtypes = _resolve_nonbool_dtypes
 
     preserves_zero = True
+    preserves_isnan = True
     monotonic_decreasing = True
     # We can use numpy.negative here, because even if it gives unexpected
     # results on Boolean arrays, it will be passed other dtypes as PyTensor
@@ -2988,6 +2995,7 @@ class Log(UnaryScalarOp):
 
     resolve_dtypes = _resolve_float_dtypes
 
+    propagates_nan = True
     monotonic_increasing = True
     nfunc_spec = ("log", 1, 1)
     amd_float32 = "amd_vrsa_logf"
@@ -3131,6 +3139,7 @@ class Log1p(UnaryScalarOp):
     resolve_dtypes = _resolve_float_dtypes
 
     preserves_zero = True
+    propagates_nan = True
     monotonic_increasing = True
     """
     log(1+x).
@@ -3345,6 +3354,7 @@ class Sqrt(UnaryScalarOp):
     resolve_dtypes = _resolve_float_dtypes
 
     preserves_zero = True
+    propagates_nan = True
     monotonic_increasing = True
 
     nfunc_spec = ("sqrt", 1, 1)

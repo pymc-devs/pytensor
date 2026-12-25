@@ -980,6 +980,7 @@ class TestNanGuards:
         guarded_log1p = switch(x >= np.array([0.0]), log1p(x), np.array([np.nan]))
         outputs = [
             switch(guard, exp(x), np.nan),
+            switch(guard, pt.sqrt(x), np.nan),
             switch(guard, -softplus(-x), np.nan),
             switch(x >= -1, log(x), np.nan),
             switch(x > -1, log(x), np.nan),
@@ -990,6 +991,7 @@ class TestNanGuards:
         result = RewriteTester([x], outputs, include="stabilize")
         result.assert_graph(
             exp(x),
+            pt.sqrt(x),
             -softplus(-x),
             log(x),
             log(x),
