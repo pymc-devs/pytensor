@@ -10,7 +10,7 @@ from pytensor.tensor.basic import switch
 from pytensor.tensor.elemwise import DimShuffle
 from pytensor.tensor.math import Sum, add, exp, ge, isfinite, le, log, sub, true_div
 from pytensor.tensor.rewriting.basic import broadcast_like_elemwise, register_stabilize
-from pytensor.tensor.rewriting.math.basic import inclusive_scalar_bound
+from pytensor.tensor.rewriting.math.basic import constant_bound
 from pytensor.tensor.special import (
     LogSoftmax,
     LogSumExp,
@@ -164,11 +164,11 @@ def local_softmax_bounds(fgraph, node):
     for client, _ in fgraph.clients[node.out]:
         if client.op not in (ge, le):
             continue
-        bound = inclusive_scalar_bound(client.out)
+        bound = constant_bound(client.out)
         if bound is None:
             continue
-        _, threshold, lower = bound
-        if threshold != (0 if lower else 1):
+        _, threshold, compare, _ = bound
+        if threshold != (0 if compare == ge else 1):
             continue
         if valid is None:
             # A finite maximum allows masked -inf logits. A NaN or infinite maximum

@@ -26,6 +26,7 @@ from pytensor.tensor.math import (
     ge,
     gt,
     invert,
+    isnan,
     isnan_,
     le,
     log,
@@ -52,8 +53,8 @@ from pytensor.tensor.rewriting.basic import (
     register_stabilize,
 )
 from pytensor.tensor.rewriting.math.basic import (
+    constant_bound,
     get_clients_at_depth2,
-    inclusive_scalar_bound,
     mul_div_factors,
     signed_real_var,
     unit_offset,
@@ -73,34 +74,30 @@ from pytensor.tensor.variable import TensorConstant
 def local_exp_bounds(fgraph, node):
     """Compare the exponent directly before exp rounds to zero or one.
 
+    exp(x) < 1 -> x < 0
+    exp(x) >= 0 -> ~isnan(x)
     exp(x) > 0 -> x > -inf
-    exp(x) >= 1 -> x >= 0
-    exp(x) <= 1 -> x <= 0
-
-    ``non_negative_comparison`` handles exp(x) >= 0, exp(x) < 0 and
-    comparisons with negative constants.
+    exp(x) <= 0 -> x == -inf
     """
     [x] = node.inputs
     if x.type.kind == "c":
         return None
 
     replacements = {}
-    for client, index in fgraph.clients[node.out]:
+    for client, _ in fgraph.clients[node.out]:
         if client.op not in (ge, le, gt, lt):
             continue
-        bound = client.inputs[1 - index]
-        if not (isinstance(bound, TensorConstant) and bound.type.kind != "c"):
+        bound = constant_bound(client.out)
+        if bound is None:
             continue
-        comparison = client.op, index
-        if client.op in (ge, le) and bound.unique_value == 1:
-            compare = ge if comparison in ((ge, 0), (le, 1)) else le
+        _, threshold, compare, _ = bound
+        if threshold == 1:
             result = compare(x, constant(0, dtype=x.dtype))
-        elif (
-            comparison in ((gt, 0), (lt, 1))
-            and bound.unique_value == 0
-            and x.type.kind == "f"
-        ):
-            result = gt(x, constant(-np.inf, dtype=x.dtype))
+        elif threshold == 0 and compare in (ge, lt):
+            result = ~isnan(x) if compare == ge else np.array(False)
+        elif threshold == 0 and x.type.kind == "f":
+            compare = eq if compare == le else gt
+            result = compare(x, constant(-np.inf, dtype=x.dtype))
         else:
             continue
         replacements[client.out] = broadcast_like_elemwise(
@@ -616,10 +613,14 @@ def local_nan_safe_useless_switch(fgraph, node):
                 # A NaN propagates to the entire slice, including its original position.
                 inner = arg
             case Elemwise(ps.Log() | ps.Log1p()), arg if arg.type.kind == "f":
-                # Logarithms also return NaN below their domain.
+                # For log(x), x >= 0 and x > -1 only reject inputs that give NaN.
+                # Keep x > 0 because it replaces log(0) = -inf with NaN.
                 cutoff = 0 if inner.owner_op == log else -1
-                match inclusive_scalar_bound(condition):
-                    case x, threshold, True if x is arg and threshold <= cutoff:
+                match constant_bound(condition):
+                    case x, threshold, compare, _ if x is arg and (
+                        (compare == ge and threshold <= cutoff)
+                        or (compare == gt and threshold < cutoff)
+                    ):
                         break
                 inner = arg
             case Elemwise(
