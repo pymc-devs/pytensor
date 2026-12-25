@@ -13,9 +13,11 @@ from pytensor.tensor.math import (
     add,
     and_,
     ge,
+    gt,
     int_div,
     invert,
     le,
+    lt,
     mul,
     neg,
     sub,
@@ -28,7 +30,7 @@ from pytensor.tensor.rewriting.basic import (
     register_specialize,
     register_stabilize,
 )
-from pytensor.tensor.rewriting.math.basic import inclusive_scalar_bound
+from pytensor.tensor.rewriting.math.basic import constant_bound
 from pytensor.tensor.type import values_eq_approx_remove_nan
 from pytensor.tensor.variable import TensorConstant
 
@@ -48,22 +50,22 @@ def switch_with_zero(node):
 
 @register_stabilize
 @register_specialize
-@node_rewriter([ge, le])
+@node_rewriter([ge, le, gt, lt])
 def local_nan_switch_bound(fgraph, node):
     """Compare the live branch of a NaN guard with a scalar bound.
 
     switch(c, x, nan) >= t -> c & (x >= t)
-    switch(c, x, nan) <= t -> c & (x <= t)
+    switch(c, x, nan) < t -> c & (x < t)
     switch(x >= t, x, nan) >= t -> x >= t
     """
     left, right = node.inputs
     if left.owner_op != switch and right.owner_op != switch:
         return None
 
-    bound = inclusive_scalar_bound(node.out)
+    bound = constant_bound(node.out)
     if bound is None:
         return None
-    x, threshold, lower = bound
+    x, threshold, compare, flipped = bound
     mask, y, nan = x.owner.inputs
     if y.dtype != x.dtype:
         return None
@@ -71,10 +73,9 @@ def local_nan_switch_bound(fgraph, node):
         return None
 
     # NaN fails either comparison. Reuse a repeated bound to avoid mask & mask.
-    if inclusive_scalar_bound(mask) == (y, threshold, lower):
+    if constant_bound(mask) == (y, threshold, compare, flipped):
         result = mask
     elif mask.dtype == "bool":
-        compare = ge if lower else le
         result = mask & compare(y, right if x is left else left)
     else:
         return None

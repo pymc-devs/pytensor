@@ -80,13 +80,14 @@ def test_nan_switch_bound():
     x = pt.dvector("x")
     guarded = switch(mask, x, np.nan)
     bound = pt.le(0, guarded)
-    outputs = [bound, switch(bound, guarded, -1)]
+    outputs = [bound, switch(bound, guarded, -1), pt.lt(0, guarded)]
 
     result = RewriteTester([mask, x], outputs, include="stabilize")
-    valid = mask & (x >= np.array([0.0]))
-    result.assert_graph(valid, switch(valid, x, np.array([-1.0])))
+    zero = np.array([0.0])
+    valid = mask & (x >= zero)
+    result.assert_graph(valid, switch(valid, x, np.array([-1.0])), mask & (x > zero))
 
-    result.assert_eval([False, True, True, True], [1.0, -2.0, 3.0, np.nan])
+    result.assert_eval([False, True, True, True, True], [1.0, -2.0, 0.0, 3.0, np.nan])
 
 
 def test_repeated_nan_guard():

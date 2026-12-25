@@ -149,11 +149,13 @@ def test_sigmoid_upper_bound():
     p = pt.sigmoid(x)
     one = np.array([1.0])
     almost_one = np.nextafter(one, 0)
-    outputs = [p >= 0, p <= 1, pt.ge(one, p), p < almost_one, p >= one]
+    outputs = [p >= 0, p <= 1, pt.ge(one, p), p < almost_one, p > one]
 
     result = RewriteTester([x], outputs, include=STABILIZATION_PASSES)
     valid = ~pt.isnan(x)
-    result.assert_graph(valid, valid, valid, p < almost_one, p >= one)
+    result.assert_graph(
+        valid, valid, valid, p < almost_one, pt.alloc(np.array(False), p.shape[0])
+    )
 
     result.assert_eval(np.array([-np.inf, 0, 1000, np.inf, np.nan]))
 
@@ -162,15 +164,21 @@ def test_sigmoid_upper_bound():
 def test_sigmoid_strict_bounds(dtype):
     x = pt.vector("x", dtype=dtype)
     p = pt.sigmoid(x)
-    outputs = [p > 0, pt.lt(0, p), p < 1, pt.gt(1, p)]
+    outputs = [p > 0, pt.lt(0, p), p < 1, pt.gt(1, p), p <= 0, p >= 1]
 
     result = RewriteTester([x], outputs, include=STABILIZATION_PASSES)
-    lower = x > np.array([-np.inf], dtype=dtype)
-    upper = x < np.array([np.inf], dtype=dtype)
-    result.assert_graph(lower, lower, upper, upper, strict_dtype=True)
+    inf = np.array([np.inf], dtype=dtype)
+    lower = x > -inf
+    upper = x < inf
+    result.assert_graph(
+        lower, lower, upper, upper, pt.eq(x, -inf), pt.eq(x, inf), strict_dtype=True
+    )
 
     data = np.array([-np.inf, -1000, 0, 1000, np.inf, np.nan], dtype=dtype)
-    result.assert_allclose([data], [data > -np.inf] * 2 + [data < np.inf] * 2)
+    result.assert_allclose(
+        [data],
+        [data > -np.inf] * 2 + [data < np.inf] * 2 + [data == -np.inf, data == np.inf],
+    )
 
 
 def test_sigmoid_logit():

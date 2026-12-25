@@ -52,14 +52,36 @@ def test_exp_bounds(dtype):
     x = pt.vector("x", dtype=dtype)
     y = exp(x)
     zero = np.zeros(1, dtype=dtype)
-    outputs = [y > zero, pt.lt(zero, y), pt.le(1, y), -y >= -1]
+    outputs = [
+        y > zero,
+        pt.lt(zero, y),
+        y <= zero,
+        pt.le(1, y),
+        -y >= -1,
+        y < 1,
+        pt.lt(1, y),
+    ]
 
     result = RewriteTester([x], outputs, include="stabilize")
-    positive = x > np.array([-np.inf], dtype=dtype)
-    result.assert_graph(positive, positive, x >= zero, x <= zero, strict_dtype=True)
+    neg_inf = np.array([-np.inf], dtype=dtype)
+    positive = x > neg_inf
+    result.assert_graph(
+        positive,
+        positive,
+        pt.eq(x, neg_inf),
+        x >= zero,
+        x <= zero,
+        x < zero,
+        x > zero,
+        strict_dtype=True,
+    )
 
     data = np.array([-np.inf, -1000, -1e-20, 0, 1e-20, np.inf, np.nan], dtype=dtype)
-    result.assert_allclose([data], [data > -np.inf] * 2 + [data >= 0, data <= 0])
+    result.assert_allclose(
+        [data],
+        [data > -np.inf] * 2
+        + [data == -np.inf, data >= 0, data <= 0, data < 0, data > 0],
+    )
 
 
 def test_log_sqrt():
@@ -960,6 +982,7 @@ class TestNanGuards:
             switch(guard, exp(x), np.nan),
             switch(guard, -softplus(-x), np.nan),
             switch(x >= -1, log(x), np.nan),
+            switch(x > -1, log(x), np.nan),
             switch(x >= -1, log1p(x), np.nan),
             guarded_log1p,
             switch(guard, np.array([3.0]), np.array([-np.inf])),
@@ -968,6 +991,7 @@ class TestNanGuards:
         result.assert_graph(
             exp(x),
             -softplus(-x),
+            log(x),
             log(x),
             log1p(x),
             guarded_log1p,

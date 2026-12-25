@@ -9,7 +9,6 @@ Let p = sigmoid(x) and q = sigmoid(-x)
 | local_sigmoid_from_reciprocal | reciprocal(1 + exp(x)) → q | Stabilize, specialize |
 | local_1msigmoid | 1 - p → q | Canonicalize, stabilize, specialize |
 | local_1msigmoid_add | 1 + (-p) → q | Canonicalize, stabilize, specialize |
-| local_sigmoid_bounds | p <= 1 → ~isnan(x) | Stabilize |
 | local_sigmoid_bounds | p > 0 → x > -inf and p < 1 → x < inf | Stabilize |
 | local_sigmoid_logit | sigmoid(logit(x)) → x | Canonicalize, stabilize |
 | local_log_sigmoid_to_softplus | log(p) → -softplus(-x) | Stabilize, specialize |
@@ -48,6 +47,7 @@ from pytensor.graph.rewriting.basic import PatternNodeRewriter, node_rewriter
 from pytensor.tensor.basic import constant
 from pytensor.tensor.math import (
     add,
+    eq,
     exp,
     ge,
     gt,
@@ -72,6 +72,7 @@ from pytensor.tensor.rewriting.basic import (
     register_stabilize,
 )
 from pytensor.tensor.rewriting.math.basic import (
+    constant_bound,
     get_clients_at_depth1,
     get_clients_at_depth2,
     mul_div_factors,
@@ -201,32 +202,39 @@ def local_sigmoid_bounds(fgraph, node):
     """Compare the logit directly before sigmoid rounds to zero or one.
 
     sigmoid(x) <= 1 -> ~isnan(x)
+    sigmoid(x) > 1 -> False
     sigmoid(x) > 0 -> x > -inf
-    sigmoid(x) < 1 -> x < inf
-
-    ``non_negative_comparison`` handles sigmoid(x) >= 0, sigmoid(x) < 0 and
-    comparisons with negative constants.
+    sigmoid(x) >= 1 -> x == inf
     """
     [x] = node.inputs
     if x.type.kind == "c":
         return None
 
     replacements = {}
-    for client, index in fgraph.clients[node.out]:
+    for client, _ in fgraph.clients[node.out]:
         if client.op not in (le, ge, lt, gt):
             continue
-        bound = client.inputs[1 - index]
-        if not (isinstance(bound, TensorConstant) and bound.type.kind != "c"):
+        bound = constant_bound(client.out)
+        if bound is None:
             continue
-        comparison = client.op, index
-        if comparison in ((le, 0), (ge, 1)) and bound.unique_value == 1:
-            result = ~isnan(x)
+        _, threshold, compare, _ = bound
+        if threshold == 0 and compare in (ge, lt):
+            # Only NaN fails p >= 0, and p < 0 is always false.
+            result = ~isnan(x) if compare == ge else np.array(False)
+        elif threshold == 1 and compare in (le, gt):
+            # Only NaN fails p <= 1, and p > 1 is always false.
+            result = ~isnan(x) if compare == le else np.array(False)
         elif x.type.kind != "f":
+            # The remaining comparisons need infinite bounds.
             continue
-        elif comparison in ((gt, 0), (lt, 1)) and bound.unique_value == 0:
-            result = gt(x, constant(-np.inf, dtype=x.dtype))
-        elif comparison in ((lt, 0), (gt, 1)) and bound.unique_value == 1:
-            result = lt(x, constant(np.inf, dtype=x.dtype))
+        elif threshold == 0:
+            # p > 0 or p <= 0. Only -inf maps to zero.
+            compare = eq if compare == le else gt
+            result = compare(x, constant(-np.inf, dtype=x.dtype))
+        elif threshold == 1:
+            # p < 1 or p >= 1. Only +inf maps to one.
+            compare = eq if compare == ge else lt
+            result = compare(x, constant(np.inf, dtype=x.dtype))
         else:
             continue
         replacements[client.out] = broadcast_like_elemwise(
