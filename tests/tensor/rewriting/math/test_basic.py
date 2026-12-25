@@ -33,7 +33,7 @@ from pytensor.graph.rewriting.utils import rewrite_graph
 from pytensor.graph.traversal import ancestors
 from pytensor.printing import debugprint, pprint
 from pytensor.scalar import PolyGamma, Psi, TriGamma
-from pytensor.tensor.basic import Alloc, constant, join, second, switch
+from pytensor.tensor.basic import Alloc, Join, constant, join, second, switch
 from pytensor.tensor.blas import Dot22, Gemv
 from pytensor.tensor.blas.blas_c import CGemv
 from pytensor.tensor.blockwise import Blockwise
@@ -106,6 +106,7 @@ from pytensor.tensor.math import sum as pt_sum
 from pytensor.tensor.rewriting.elemwise import local_dimshuffle_lift
 from pytensor.tensor.rewriting.math.basic import (
     local_add_canonizer,
+    local_careduce_join,
     local_careduce_of_dimshuffle,
     local_div_by_one,
     local_div_to_reciprocal,
@@ -3918,12 +3919,14 @@ class TestReduceJoin:
         topo = f.maker.fgraph.toposort()
         assert not isinstance(topo[-1].op, Elemwise)
 
-        # This case could be rewritten
+        # Join axis is included in reduction axes
+        # Use distinct shared variables, otherwise the Join is rewritten to tile
         A = shared(np.array([1, 2, 3, 4, 5]).reshape(5, 1))
-        f = function([], pt_sum(pt.concatenate((A, A), axis=1), axis=1), mode=self.mode)
+        B = shared(np.array([1, 2, 3, 4, 5]).reshape(5, 1))
+        f = function([], pt_sum(pt.concatenate((A, B), axis=1), axis=1), mode=self.mode)
         np.testing.assert_allclose(f(), [2, 4, 6, 8, 10])
         topo = f.maker.fgraph.toposort()
-        assert not isinstance(topo[-1].op, Elemwise)
+        assert isinstance(topo[-1].op, Elemwise)
 
         A = shared(np.array([1, 2, 3, 4, 5]).reshape(5, 1))
         f = function([], pt_sum(pt.concatenate((A, A), axis=1), axis=0), mode=self.mode)
@@ -3931,20 +3934,22 @@ class TestReduceJoin:
         topo = f.maker.fgraph.toposort()
         assert not isinstance(topo[-1].op, Elemwise)
 
-    def test_not_supported_axis_none(self):
-        # Test that the rewrite does not crash in one case where it
-        # is not applied.  Reported at
-        # https://groups.google.com/d/topic/theano-users/EDgyCU00fFA/discussion
-        vx = matrix()
-        vy = matrix()
-        vz = matrix()
+    def test_careduce_join_list_sum_axis_none(self):
+        """Sum([a, b, c], axis=None) -> Add(Sum(ExpandDims(a)), Sum(ExpandDims(b)), Sum(ExpandDims(c))) with list inputs (via Join)"""
+        vx, vy, vz = matrices("xyz")
+        out = pt_sum([vx, vy, vz], axis=None)
+
+        result = RewriteTester(
+            [vx, vy, vz], [out], include=None, custom_rewrite=local_careduce_join
+        )
+        expected_out = add(add(pt_sum(vx[None]), pt_sum(vy[None])), pt_sum(vz[None]))
+        result.assert_graph(expected_out)
+
         x = np.asarray([[1, 0], [3, 4]], dtype=config.floatX)
         y = np.asarray([[4, 0], [2, 1]], dtype=config.floatX)
         z = np.asarray([[5, 0], [1, 2]], dtype=config.floatX)
-
-        out = pt_sum([vx, vy, vz], axis=None)
-        f = function([vx, vy, vz], out, mode=self.mode)
-        np.testing.assert_allclose(f(x, y, z), np.sum([x, y, z]))
+        result.assert_eval(x, y, z)
+        np.testing.assert_allclose(result.rewr_fn(x, y, z)[0], np.sum([x, y, z]))
 
     def test_not_supported_unequal_shapes(self):
         # Not the same shape along the join axis
@@ -3974,6 +3979,138 @@ class TestReduceJoin:
 
         result = RewriteTester([x], [out])
         result.assert_graph(add(exp(x), log(x)))
+
+    def test_careduce_join_sum_2(self):
+        """Sum(concat(a, b), axis=None) -> Add(Sum(a), Sum(b)) with 2 inputs"""
+        x, y = vectors("xy")
+        out = pt_sum(pt.concatenate([x, y]), axis=None)
+
+        result = RewriteTester(
+            [x, y], [out], include=None, custom_rewrite=local_careduce_join
+        )
+        expected_out = add(pt_sum(x), pt_sum(y))
+        result.assert_graph(expected_out)
+
+        xv = np.random.rand(100).astype(config.floatX)
+        yv = np.random.rand(200).astype(config.floatX)
+        result.assert_eval(xv, yv)
+        np.testing.assert_allclose(
+            result.rewr_fn(xv, yv)[0], np.sum(np.concatenate([xv, yv]))
+        )
+
+    def test_careduce_join_sum_3(self):
+        """Sum(concat(a, b, c), axis=None) with 3 inputs applied via nested Add combine"""
+        x, y, z = vectors("xyz")
+        out = pt_sum(pt.concatenate([x, y, z]), axis=None)
+
+        result = RewriteTester(
+            [x, y, z], [out], include=None, custom_rewrite=local_careduce_join
+        )
+        expected_out = add(add(pt_sum(x), pt_sum(y)), pt_sum(z))
+        result.assert_graph(expected_out)
+
+        xv = np.random.rand(100).astype(config.floatX)
+        yv = np.random.rand(150).astype(config.floatX)
+        zv = np.random.rand(200).astype(config.floatX)
+        result.assert_eval(xv, yv, zv)
+        np.testing.assert_allclose(
+            result.rewr_fn(xv, yv, zv)[0], np.sum(np.concatenate([xv, yv, zv]))
+        )
+
+    def test_careduce_join_max_2(self):
+        """Max(concat(a, b), axis=None) -> Maximum(Max(a), Max(b)) with 2 inputs (binary combine)"""
+        x, y = vectors("xy")
+        out = pt_max(pt.concatenate([x, y]), axis=None)
+
+        result = RewriteTester(
+            [x, y], [out], include=None, custom_rewrite=local_careduce_join
+        )
+        # Max/Min reductions carry initial=True so empty join parts are valid
+        expected_out = maximum(
+            Max(axis=None, initial=True)(x), Max(axis=None, initial=True)(y)
+        )
+        result.assert_graph(expected_out)
+
+        xv = np.random.rand(100).astype(config.floatX)
+        yv = np.random.rand(200).astype(config.floatX)
+        result.assert_eval(xv, yv)
+        np.testing.assert_allclose(
+            result.rewr_fn(xv, yv)[0], np.max(np.concatenate([xv, yv]))
+        )
+
+    def test_careduce_join_max_3(self):
+        """Max(concat(a, b, c), axis=None) applied via nested binary Maximum ops"""
+        x, y, z = vectors("xyz")
+        out = pt_max(pt.concatenate([x, y, z]), axis=None)
+
+        result = RewriteTester(
+            [x, y, z], [out], include=None, custom_rewrite=local_careduce_join
+        )
+        expected_out = maximum(
+            maximum(Max(axis=None, initial=True)(x), Max(axis=None, initial=True)(y)),
+            Max(axis=None, initial=True)(z),
+        )
+        result.assert_graph(expected_out)
+
+        xv = np.random.rand(100).astype(config.floatX)
+        yv = np.random.rand(150).astype(config.floatX)
+        zv = np.random.rand(200).astype(config.floatX)
+        result.assert_eval(xv, yv, zv)
+        np.testing.assert_allclose(
+            result.rewr_fn(xv, yv, zv)[0], np.max(np.concatenate([xv, yv, zv]))
+        )
+
+    def test_careduce_join_sum_specific_axis(self):
+        """Sum(concat(mat_a, mat_b), axis=0) -> Add(Sum(mat_a, axis=0), Sum(mat_b, axis=0))
+
+        join_axis=0 is included in the reduction axes, so the rewrite applies.
+        """
+        x, y = matrices("xy")
+        out = pt_sum(pt.concatenate([x, y], axis=0), axis=0)
+
+        result = RewriteTester(
+            [x, y], [out], include=None, custom_rewrite=local_careduce_join
+        )
+        expected_out = add(pt_sum(x, axis=0), pt_sum(y, axis=0))
+        result.assert_graph(expected_out)
+
+        xv = np.array([[1, 2], [3, 4]], dtype=config.floatX)
+        yv = np.array([[5, 6]], dtype=config.floatX)
+        result.assert_eval(xv, yv)
+        np.testing.assert_allclose(
+            result.rewr_fn(xv, yv)[0], np.sum(np.concatenate([xv, yv]), axis=0)
+        )
+
+    def test_careduce_join_not_applied_axis_excludes_join(self):
+        """Sum(concat(mat_a, mat_b), axis=1) should NOT trigger (axis excludes join axis 0)"""
+        x, y = matrices("xy")
+        out = pt_sum(pt.concatenate([x, y], axis=0), axis=1)
+        f = function([x, y], out, mode=self.mode)
+        topo = f.maker.fgraph.toposort()
+        assert any(isinstance(n.op, Join) for n in topo)
+
+    def test_careduce_join_not_applied_empty_axis(self):
+        """Sum(concat(a, b), axis=[]) should NOT trigger (empty reduction)"""
+        x, y = vectors("xy")
+        out = pt_sum(pt.concatenate([x, y], axis=0), axis=[])
+        f = function([x, y], out, mode=self.mode)
+        topo = f.maker.fgraph.toposort()
+        assert any(isinstance(n.op, Join) for n in topo)
+
+    def test_careduce_join_empty_part_max_min(self):
+        """Max/Min of a Join with an empty part: the initial=True reduction
+        yields the scalar identity and the combine absorbs it."""
+        x, y = vectors("xy")
+        for op, np_op in ((pt_max, np.max), (pt_min, np.min)):
+            out = op(join(0, x, y), axis=None)
+            result = RewriteTester([x, y], [out], custom_rewrite=local_careduce_join)
+            xv = np.array([3.0, 1.0, 2.0], dtype=config.floatX)
+            yv = np.array([5.0, 0.0], dtype=config.floatX)
+            np.testing.assert_allclose(
+                result.rewr_fn(xv, yv)[0], np_op(np.concatenate([xv, yv]))
+            )
+            # An empty join part no longer raises
+            np.testing.assert_allclose(result.rewr_fn(xv, yv[:0])[0], np_op(xv))
 
 
 def test_local_useless_adds():
