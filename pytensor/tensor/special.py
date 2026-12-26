@@ -126,6 +126,11 @@ class LogSumExp(FusibleSymbolicOp):
         out = switch(isinf(x_max), x_max, out)
         return [out.squeeze(axis=self.axis)]
 
+    def pullback(self, inputs, outputs, output_grads):
+        (x,) = inputs
+        (gz,) = output_grads
+        return [expand_dims(gz, self.axis) * softmax(x, axis=self.axis)]
+
 
 def logsumexp(x, axis=None, keepdims=False):
     """Compute the log of the sum of exponentials of input elements.
