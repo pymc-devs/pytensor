@@ -11,9 +11,13 @@ from pytensor.graph.basic import Constant
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import dfs_rewriter
 from pytensor.link.basic import JITLinker
-from pytensor.scan.op import Scan
-from pytensor.scan.rewriting.trace import scan_reduce_trace_prealloc
-from pytensor.scan.utils import until
+from pytensor.scan.op import Scan, ScanInfo
+from pytensor.scan.rewriting.trace import (
+    scan_mit_mot_to_sit_sot,
+    scan_reduce_trace_no_prealloc,
+    scan_reduce_trace_prealloc,
+)
+from pytensor.scan.utils import expand_empty, until
 from pytensor.tensor.math import dot
 from pytensor.tensor.shape import reshape
 from pytensor.tensor.type import (
@@ -31,8 +35,132 @@ from tests.scan.test_basic import asarrayX
 _mode = (
     get_default_mode()
     .including("scan_save_mem", "scan_remove_unused")
-    .excluding("scan_pushout")
+    .excluding("scan_pushout", "scalarize")
 )
+
+
+@pytest.mark.parametrize(
+    "index, needed",
+    [(slice(None, -2, -1), 1), (slice(-1, -4, -1), 3)],
+)
+@pytest.mark.parametrize("prealloc", [False, True])
+def test_reduce_reverse_tail(index, needed, prealloc):
+    initial = pt.dscalar("initial")
+    n_steps = pt.lscalar("n_steps")
+    history = scan(
+        lambda prev: prev + 1,
+        outputs_info=initial,
+        n_steps=n_steps,
+        return_updates=False,
+    )
+    # Slice the full buffer, including the initial state, as Scan.pullback does.
+    raw = history.owner.inputs[0]
+
+    result = utt.RewriteTester(
+        [initial, n_steps],
+        [raw[index]],
+        include=None,
+        custom_rewrite=dfs_rewriter(
+            scan_reduce_trace_prealloc if prealloc else scan_reduce_trace_no_prealloc,
+            ignore_newtrees=True,
+        ),
+    )
+
+    # The buffer only needs to hold the requested tail.
+    [rewritten_scan] = [n for n in result.rewr_fg.toposort() if isinstance(n.op, Scan)]
+    size = max(needed, 1 + prealloc)
+    buffer_size = function(
+        result.rewr_fg.inputs,
+        rewritten_scan.inputs[1].shape[0],
+        on_unused_input="ignore",
+    )
+
+    for steps in (0, 1, 2, 7):
+        assert buffer_size(0.5, steps) == min(size, steps + 1)
+        result.assert_eval(0.5, steps)
+
+
+@pytest.mark.parametrize("shape", [(), (None,)])
+def test_mit_mot_to_sit_sot(shape):
+    n_steps = pt.constant(4, dtype="int64")
+    buffer = pt.tensor("buffer", shape=(5, *shape))
+    initial = pt.tensor("initial", shape=shape)
+    current, future, carried = (initial.type() for _ in range(3))
+    op = Scan(
+        [current, future, carried],
+        [2 * current + future, carried + current],
+        ScanInfo(0, ((0, 1),), ((1,),), (), ((-1,),), 0, 0, 0, False),
+    )
+    initial_buffer = expand_empty(initial[None], n_steps)
+    outputs = op(n_steps, buffer, initial_buffer, return_list=True)
+
+    result = utt.RewriteTester(
+        [buffer, initial],
+        outputs,
+        include=None,
+        custom_rewrite=scan_mit_mot_to_sit_sot,
+    )
+    assert result.rewr_fg.outputs[0].owner_op.info.n_mit_mot == 0
+
+    value = np.full((3,) if shape else (), 0.5, dtype=initial.dtype)
+    entries = np.arange(5 * value.size, dtype=buffer.dtype).reshape(5, *value.shape)
+    result.assert_eval(entries, value)
+
+
+@pytest.mark.parametrize("shape", [(), (None,)])
+def test_mit_mot_zero_suffix(shape):
+    """A loss on the final state needs no sequence of zeros in the backward Scan."""
+    initial = pt.tensor("initial", shape=shape)
+    seed = pt.tensor("seed", shape=shape)
+    n_steps = pt.lscalar("n_steps")
+    history = scan(
+        lambda prev: pt.tanh(prev),
+        outputs_info=initial,
+        n_steps=n_steps,
+        return_updates=False,
+    )
+    gradient = grad((history[-1] * seed).sum(), initial)
+
+    result = utt.RewriteTester(
+        [initial, seed, n_steps],
+        [gradient],
+        include=(
+            "ShapeOpt",
+            "canonicalize",
+            "scan_mit_mot_to_sit_sot",
+            "specialize",
+            "scan_inline_invariant_inputs",
+        ),
+    )
+    # The backward Scan only reads the forward states as a sequence.
+    scans = [n for n in result.rewr_fg.toposort() if isinstance(n.op, Scan)]
+    backward = scans[-1]
+    assert backward.op.info.n_mit_mot == 0
+    assert backward.op.info.n_seqs == 1
+    # Pass only the symbolic length, so inner rewrites can remove the zero addition.
+    assert all(inp.ndim == 0 for inp in backward.op.outer_non_seqs(backward.inputs))
+    value = np.full((3,) if shape else (), 0.5, dtype=initial.dtype)
+    result.assert_eval(value, value, 4)
+
+
+def test_mit_mot_truncated_gradient_unchanged():
+    buffer = pt.dvector("buffer", shape=(5,))
+    current, future = pt.dscalar(), pt.dscalar()
+    op = Scan(
+        [current, future],
+        [2 * current + future],
+        ScanInfo(0, ((0, 1),), ((1,),), (), (), 0, 0, 0, False),
+        truncate_gradient=2,
+    )
+    out = op(pt.constant(4, dtype="int64"), buffer)
+
+    result = utt.RewriteTester(
+        [buffer],
+        [out],
+        include=None,
+        custom_rewrite=scan_mit_mot_to_sit_sot,
+    )
+    result.assert_graph(out)
 
 
 class TestReduceNsteps:
@@ -449,7 +577,9 @@ class TestReduceTrace:
         y = ys[-1]
 
         f = pytensor.function(
-            [n_steps, x0], y, mode=get_default_mode().including("scan")
+            [n_steps, x0],
+            y,
+            mode=get_default_mode().including("scan").excluding("scalarize"),
         )
 
         np.testing.assert_equal(f(n_steps=1000, x0=[1, 1]), 55)
@@ -478,7 +608,9 @@ class TestReduceTrace:
         )
         y = ys[-1]
 
-        f = pytensor.function([xs], y, mode=get_default_mode().including("scan"))
+        f = pytensor.function(
+            [xs], y, mode=get_default_mode().including("scan").excluding("scalarize")
+        )
         np.testing.assert_equal(f(xs=np.arange(100, dtype=config.floatX)), 10)
         np.testing.assert_equal(f(xs=[0]), 1)
         with pytest.raises(IndexError):
@@ -507,7 +639,9 @@ class TestReduceTrace:
         z = zs[-1]
 
         f = pytensor.function(
-            [x0, seq, n_steps], [y, z], mode=get_default_mode().including("scan")
+            [x0, seq, n_steps],
+            [y, z],
+            mode=get_default_mode().including("scan").excluding("scalarize"),
         )
         test_seq = np.zeros(200, dtype=config.floatX)
         np.testing.assert_allclose(f(x0=0, seq=test_seq, n_steps=200), 100)
@@ -579,6 +713,19 @@ class TestReduceTrace:
             assert buffer_size_fn(val_test) == 52
         else:
             assert buffer_size_fn(val_test) == 50
+
+    def test_nit_sot_tail_longer_than_scan(self):
+        xs = vector("xs")
+        _, ys = scan(
+            lambda x, prev: (x + prev, 2 * prev),
+            sequences=xs,
+            outputs_info=[pt.constant(1, dtype=xs.dtype), None],
+            return_updates=False,
+        )
+        fn = function([xs], ys[-3:], mode=self.mode)
+
+        np.testing.assert_array_equal(fn([1, 2]), [2, 4])
+        np.testing.assert_array_equal(fn([1, 2, 3, 4]), [4, 8, 14])
 
     def test_symbolic_stop_not_dropped(self):
         x0 = scalar("x0")

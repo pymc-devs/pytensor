@@ -96,6 +96,25 @@ class TestOp:
             if str(e) != "Error 1":
                 raise
 
+    @pytest.mark.parametrize("attr", ["destroy_map", "view_map"])
+    def test_alias_maps_in_props(self, attr):
+        class Pair(Op):
+            __props__ = ()
+            itypes = otypes = [dvector, dvector]
+
+            def perform(self, node, inputs, outputs):
+                raise NotImplementedError
+
+        plain, first, second = Pair(), Pair(), Pair()
+        setattr(first, attr, {0: [0], 1: [1]})
+        setattr(second, attr, {1: [1], 0: [0]})
+
+        assert first != plain
+        assert hash(first) != hash(plain)
+        assert first == second
+        assert hash(first) == hash(second)
+        assert first._props_dict() == {}
+
     def test_op_no_input(self):
         x = NoInputOp()()
         f = pytensor.function([], x)

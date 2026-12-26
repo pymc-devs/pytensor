@@ -1,8 +1,9 @@
 from hashlib import sha256
-from textwrap import dedent, indent
+from textwrap import dedent
 
 import numpy as np
 
+from pytensor.graph.basic import Constant
 from pytensor.link.numba.cache import compile_numba_function_src
 from pytensor.link.numba.dispatch import basic as numba_basic
 from pytensor.link.numba.dispatch.array_utils import _copyto
@@ -29,39 +30,54 @@ from pytensor.tensor.basic import (
     Split,
     TensorFromScalar,
 )
-from pytensor.tensor.rewriting.scalarize import ScalarizedJoin
+from pytensor.tensor.rewriting.scalarize import ScalarizedAlloc, ScalarizedJoin
 
 
 @register_funcify_default_op_cache_key(AllocEmpty)
-def numba_funcify_AllocEmpty(op, node, **kwargs):
-    shape_var_names = [f"sh{i}" for i in range(len(node.inputs))]
-    shape_var_item_names = [f"{name}_item" for name in shape_var_names]
-    shapes_to_items_src = indent(
-        "\n".join(
-            f"{item_name} = {shape_name}.item()"
-            for item_name, shape_name in zip(
-                shape_var_item_names, shape_var_names, strict=True
-            )
-        ),
-        " " * 4,
-    )
+def numba_funcify_AllocEmpty(
+    op, node, shape_arguments=None, shape_values=None, **kwargs
+):
+    """Generate an empty allocation from tensor or native scalar dimensions.
+
+    Examples
+    --------
+
+    By default, ``empty((m, 2, n))`` takes all three dimensions as 0d tensors.
+
+    .. code-block:: python
+
+        def allocempty(sh0, sh1, sh2):
+            scalar_shape = (sh0[()], sh1[()], sh2[()])
+            return np.empty(scalar_shape, dtype)
+
+    After scalarization, the same allocation takes two native scalar arguments
+    and embeds the constant 2 directly in the shape.
+
+    .. code-block:: python
+
+        def allocempty(sh0, sh1):
+            scalar_shape = (sh0, 2, sh1)
+            return np.empty(scalar_shape, dtype)
+    """
+    if shape_arguments is None:
+        shape_arguments = [f"sh{i}" for i in range(len(node.inputs))]
+    if shape_values is None:
+        shape_values = [f"{name}[()]" for name in shape_arguments]
 
     alloc_def_src = f"""
-def allocempty({", ".join(shape_var_names)}):
-{shapes_to_items_src}
-    scalar_shape = {create_tuple_string(shape_var_item_names)}
+def allocempty({", ".join(shape_arguments)}):
+    scalar_shape = {create_tuple_string(shape_values)}
     return np.empty(scalar_shape, dtype)
     """
 
     alloc_fn = compile_numba_function_src(
         alloc_def_src, "allocempty", globals() | {"np": np, "dtype": np.dtype(op.dtype)}
     )
-
-    return numba_basic.numba_njit(alloc_fn)
+    return numba_basic.numba_njit(alloc_fn), 1
 
 
 @register_funcify_and_cache_key(Alloc)
-def numba_funcify_Alloc(op, node, **kwargs):
+def numba_funcify_Alloc(op, node, shape_arguments=None, shape_values=None, **kwargs):
     r"""Generate one of three fills, chosen by the static shape of the value.
 
     Examples
@@ -72,9 +88,7 @@ def numba_funcify_Alloc(op, node, **kwargs):
     .. code-block:: python
 
         def alloc(val, sh0, sh1):
-            sh0_item = sh0.item()
-            sh1_item = sh1.item()
-            scalar_shape = (sh0_item, sh1_item)
+            scalar_shape = (sh0[()], sh1[()])
             res = np.empty(scalar_shape, dtype=np.float64)
             res[...] = val
             return res
@@ -85,9 +99,7 @@ def numba_funcify_Alloc(op, node, **kwargs):
     .. code-block:: python
 
         def alloc(val, sh0, sh1):
-            sh0_item = sh0.item()
-            sh1_item = sh1.item()
-            scalar_shape = (sh0_item, sh1_item)
+            scalar_shape = (sh0[()], sh1[()])
             res = np.empty(scalar_shape, dtype=np.float64)
             res[...] = val[0, 0]
             return res
@@ -99,17 +111,33 @@ def numba_funcify_Alloc(op, node, **kwargs):
     .. code-block:: python
 
         def alloc(val, sh0, sh1):
-            sh0_item = sh0.item()
-            sh1_item = sh1.item()
-            scalar_shape = (sh0_item, sh1_item)
+            scalar_shape = (sh0[()], sh1[()])
             if val.shape[-2] != scalar_shape[-2]:
                 if val.shape[-2] == 1:
                     raise ValueError(...)  # Runtime broadcasting not allowed
                 raise ValueError(...)  # Could not broadcast into the requested shape
             res = np.empty(scalar_shape, dtype=np.float64)
-            for i0 in range(sh0_item):
-                for i1 in range(sh1_item):
+            for i0 in range(scalar_shape[0]):
+                for i1 in range(scalar_shape[1]):
                     res[i0, i1] = val[i0, 0]
+            return res
+
+    After scalarization, ``alloc(vector(shape=(3,)), m, 2, n)`` takes ``m``
+    and ``n`` as native scalars. The constant 2 goes directly into the shape.
+    The fill loop can use 3 only after checking that ``n`` matches the vector length.
+
+    .. code-block:: python
+
+        def alloc(val, sh0, sh1):
+            scalar_shape = (sh0, 2, sh1)
+            if val.shape[-1] != scalar_shape[-1]:
+                raise ValueError(...)  # Could not broadcast into the requested shape
+            scalar_shape = (sh0, 2, 3)
+            res = np.empty(scalar_shape, dtype=np.float64)
+            for i0 in range(scalar_shape[0]):
+                for i1 in range(scalar_shape[1]):
+                    for i2 in range(scalar_shape[2]):
+                        res[i0, i1, i2] = val[i2]
             return res
 
     """
@@ -118,19 +146,16 @@ def numba_funcify_Alloc(op, node, **kwargs):
     # The dimensions of `val` align with the trailing dimensions of the output
     offset = out_ndim - val.type.ndim
 
-    shape_var_names = [f"sh{i}" for i in range(out_ndim)]
-    shape_var_item_names = [f"{name}_item" for name in shape_var_names]
+    scalarized = shape_arguments is not None
+    if shape_arguments is None:
+        shape_arguments = [f"sh{i}" for i in range(out_ndim)]
+    if shape_values is None:
+        shape_values = [f"{name}[()]" for name in shape_arguments]
 
     code: list[str | CODE_TOKEN] = [
-        f"def alloc(val, {', '.join(shape_var_names)}):",
+        f"def alloc({', '.join(['val', *shape_arguments])}):",
         CODE_TOKEN.INDENT,
-        *(
-            f"{item_name} = {shape_name}.item()"
-            for item_name, shape_name in zip(
-                shape_var_item_names, shape_var_names, strict=True
-            )
-        ),
-        f"scalar_shape = {create_tuple_string(shape_var_item_names)}",
+        f"scalar_shape = {create_tuple_string(shape_values)}",
     ]
 
     mismatch_error_msg = (
@@ -151,6 +176,16 @@ def numba_funcify_Alloc(op, node, **kwargs):
                 f'if val.shape[{-i - 1}] == 1: raise ValueError("{Alloc._runtime_broadcast_error_msg}")'
             )
         code.extend((f'raise ValueError("{mismatch_error_msg}")', CODE_TOKEN.DEDENT))
+
+    # Once the requested shape has passed the broadcast checks, specialize
+    # the fill loop on any additional lengths inferred from the value.
+    if scalarized:
+        checked_shape = [
+            str(dim) if dim is not None else expr
+            for dim, expr in zip(node.outputs[0].type.shape, shape_values, strict=True)
+        ]
+        if checked_shape != shape_values:
+            code.append(f"scalar_shape = {create_tuple_string(checked_shape)}")
 
     code.append(f"res = np.empty(scalar_shape, dtype=np.{val.type.dtype})")
 
@@ -174,9 +209,7 @@ def numba_funcify_Alloc(op, node, **kwargs):
         code.append(f"res[...] = {val_item}")
     else:
         for d in range(out_ndim):
-            code.extend(
-                (f"for i{d} in range({shape_var_item_names[d]}):", CODE_TOKEN.INDENT)
-            )
+            code.extend((f"for i{d} in range(scalar_shape[{d}]):", CODE_TOKEN.INDENT))
         out_idxs = [f"i{d}" for d in range(out_ndim)]
         code.append(f"res[{', '.join(out_idxs)}] = val[{', '.join(val_idxs)}]")
         code.extend([CODE_TOKEN.DEDENT] * out_ndim)
@@ -190,7 +223,7 @@ def numba_funcify_Alloc(op, node, **kwargs):
         write_to_disk=True,
     )
 
-    cache_version = 1
+    cache_version = 2
     # The code branches on whether a dimension of the value is statically 1 (it
     # broadcasts), of unknown size (it needs a runtime broadcast check) or of known
     # size, but never on the concrete sizes.
@@ -202,6 +235,44 @@ def numba_funcify_Alloc(op, node, **kwargs):
     ).hexdigest()
     # The shape checks above make every index in the fill loop in-bounds by construction
     return numba_basic.numba_njit(alloc_fn, boundscheck=False), cache_key
+
+
+@register_funcify_and_cache_key(ScalarizedAlloc)
+def numba_funcify_ScalarizedAlloc(op, node, **kwargs):
+    """Reconstruct the requested shape from the inner allocation's inputs.
+
+    Integers become literals and each ``None`` takes the next scalar argument.
+    For example, ``(None, 2, None)`` generates ``(sh0, 2, sh1)``.
+    """
+    [allocation] = [
+        n for n in op.fgraph.apply_nodes if isinstance(n.op, Alloc | AllocEmpty)
+    ]
+    if isinstance(allocation.op, AllocEmpty):
+        shape_inputs = allocation.inputs
+        value_shape = None
+        funcify = numba_funcify_AllocEmpty
+    else:
+        value, *shape_inputs = allocation.inputs
+        value_shape = value.type.shape
+        funcify = numba_funcify_Alloc
+
+    dtype = node.outputs[0].dtype
+    shape = tuple(
+        dim.data.item() if isinstance(dim, Constant) else None for dim in shape_inputs
+    )
+    names = [f"sh{i}" for i in range(shape.count(None))]
+    dynamic = iter(names)
+    dimensions = [next(dynamic) if dim is None else str(dim) for dim in shape]
+    fn, _ = funcify(
+        allocation.op,
+        allocation,
+        shape_arguments=names,
+        shape_values=dimensions,
+    )
+    key = sha256(
+        str(("ScalarizedAlloc", 2, dtype, shape, value_shape)).encode()
+    ).hexdigest()
+    return fn, key
 
 
 @register_funcify_default_op_cache_key(ARange)

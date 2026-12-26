@@ -1427,6 +1427,9 @@ def local_subtensor_of_adv_subtensor(fgraph, node):
     x[mat_idx][:, j] -> x[mat_idx[:, j]]
     x[iv, jv][i:j] -> x[iv[i:j], jv[i:j]]  (after broadcasting iv and jv)
 
+    For the nested increments produced by differentiating these reads,
+    see local_adv_inc_subtensor_of_inc_subtensor.
+
     Basic indexing never increases the number of entries, so it is always optimistic
     to perform it before the (copying) advanced indexing.
 
@@ -1481,13 +1484,18 @@ def local_subtensor_of_adv_subtensor(fgraph, node):
 @register_specialize
 @node_rewriter([AdvancedIncSubtensor])
 def local_adv_inc_subtensor_of_inc_subtensor(fgraph, node):
-    """Increment directly into the entries written by a nested basic increment.
+    """Accumulate a nested basic increment directly into an advanced-indexed destination.
 
-    z[vec_idx].inc(y[:, i:j].inc(g)) -> z[vec_idx].inc(y)[vec_idx, i:j].inc(g)
-    z[vec_idx].inc(zeros[:, i:j].inc(g)) -> z[vec_idx, i:j].inc(g)
+    .. code::
 
-    This is the counterpart of `local_subtensor_of_adv_subtensor` for the gradient of
-    ``x[vec_idx][:, i:j]``, which shows up as an increment of ``g`` padded with zeros.
+        z[vec_idx].inc(y[:, i:j].inc(g))     -> z[vec_idx].inc(y)[vec_idx, i:j].inc(g)
+        z[vec_idx].inc(zeros[:, i:j].inc(g)) -> z[vec_idx, i:j].inc(g)
+
+    The outer index is advanced and the inner index is basic. For two
+    basic indices, see local_inc_subtensor_of_inc_subtensor.
+
+    This is the gradient counterpart of local_subtensor_of_adv_subtensor.
+    The gradient of x[vec_idx][:, i:j] produces an increment padded with zeros.
     """
     if node.op.set_instead_of_inc:
         return None

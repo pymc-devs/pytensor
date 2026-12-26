@@ -10,7 +10,7 @@ from pytensor.graph.rewriting.basic import in2out
 from pytensor.graph.rewriting.utils import rewrite_graph
 from pytensor.scan.op import Scan
 from pytensor.scan.rewriting import (
-    scan_inline_invariant_constants,
+    scan_inline_invariant_inputs,
     scan_push_out_non_seq,
     scan_remove_unused,
 )
@@ -25,11 +25,11 @@ from tests.unittest_tools import RewriteTester
 
 class TestScanInputAndOutputCleanup:
     """Integration tests for the combined ``scan_input_and_output_cleanup``
-    pass: ``scan_remove_unused`` + ``scan_inline_invariant_constants`` +
+    pass: ``scan_remove_unused`` + ``scan_inline_invariant_inputs`` +
     ``scan_merge_duplicate_inputs``.
     """
 
-    mode = get_default_mode().including("scan")
+    mode = get_default_mode().including("scan").excluding("scalarize")
 
     def test_non_seqs(self):
         """Duplicate + unused non-sequences are collapsed / dropped."""
@@ -694,7 +694,7 @@ def test_alloc_inputs3():
     assert len(scan_node.op.inner_inputs) == 1
 
 
-def test_inline_invariant_alloc():
+def test_inline_invariant_inputs_constant_alloc():
     """Inline constant sequence/non-sequence Allocs and keep them inside Scan."""
     h0 = vector("h0", shape=(3,))
     out = scan(
@@ -712,9 +712,33 @@ def test_inline_invariant_alloc():
         return_updates=False,
     )
     expected = rewrite_graph(expected, include=("canonicalize",))
-    result = RewriteTester([h0], [out], custom_rewrite=scan_inline_invariant_constants)
+    result = RewriteTester([h0], [out], custom_rewrite=scan_inline_invariant_inputs)
     result.assert_graph(expected)
     in2out(scan_push_out_non_seq).rewrite(result.rewr_fg)
     result.assert_graph(expected)
     test_value = np.array([0.0, 1.0, 2.0], dtype=h0.dtype)
     result.assert_eval(test_value)
+
+
+def test_inline_invariant_inputs_symbolic_alloc():
+    initial = vector("initial", shape=(3,))
+    value = pt.scalar("value")
+    varying = matrix("varying", shape=(5, 1))
+    out = scan(
+        lambda x, y, prev: prev + x * y,
+        sequences=[pt.alloc(value, 5, 3), pt.alloc(varying, 5, 3)],
+        outputs_info=initial,
+        n_steps=5,
+        return_updates=False,
+    )
+
+    result = RewriteTester(
+        [initial, value, varying], [out], custom_rewrite=scan_inline_invariant_inputs
+    )
+    [node] = [n for n in result.rewr_fg.toposort() if isinstance(n.op, Scan)]
+    assert node.op.info.n_seqs == 1
+    [fill] = node.op.outer_non_seqs(node.inputs)
+    assert fill.ndim == 0
+    result.assert_eval(
+        np.ones(3, dtype=initial.dtype), 0.5, np.arange(5, dtype=varying.dtype)[:, None]
+    )

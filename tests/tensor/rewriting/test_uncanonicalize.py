@@ -19,6 +19,7 @@ from pytensor.tensor.rewriting.uncanonicalize import (
 from pytensor.tensor.shape import reshape, specify_shape
 from pytensor.tensor.type import dtensor4, iscalar, matrix, tensor, vector
 from tests.link.test_link import make_function
+from tests.unittest_tools import RewriteTester
 
 
 class TestMinMax:
@@ -115,6 +116,23 @@ def test_local_dimshuffle_alloc():
 
     topo = g.toposort()
     assert not all(isinstance(x, DimShuffle) for x in topo)
+
+
+def test_dimshuffle_subtensor_roundtrip():
+    # Reversing inserted singleton axes and squeezing them leaves the input unchanged.
+    x = pt.dscalar("x")
+    y = pt.dmatrix("y")
+    scalar_out = x[None][::-1].squeeze()
+    matrix_out = y[None, :, None, :][::-1, :, ::-1, :].squeeze()
+
+    result = RewriteTester(
+        [x, y],
+        [scalar_out, matrix_out],
+        include=None,
+        custom_rewrite=local_dimshuffle_subtensor,
+    )
+    result.assert_graph(x, y)
+    result.assert_eval(np.array(0.7), np.arange(6.0).reshape(2, 3))
 
 
 def test_local_dimshuffle_subtensor():

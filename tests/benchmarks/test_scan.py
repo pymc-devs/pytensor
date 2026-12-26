@@ -21,7 +21,32 @@ from pytensor.tensor import (
     vertical_stack,
     zeros,
 )
+from pytensor.tensor.rewriting.scalarize import ScalarizedScan
 from pytensor.tensor.subtensor import Subtensor
+
+
+@pytest.mark.parametrize("n_steps", [10, 1000])
+def test_scalar_fibonacci_benchmark_numba(n_steps, benchmark):
+    # Return only the final scalar states so boundary overhead remains visible.
+    initial = scalar("initial", dtype="int32")
+    history, _ = scan(
+        lambda a, b: (a + b, a),
+        outputs_info=[as_tensor(1, dtype="int32"), initial],
+        n_steps=n_steps,
+        return_updates=False,
+    )
+    fn = function([initial], history[-1], mode="NUMBA", trust_input=True)
+    assert any(
+        isinstance(node.op, ScalarizedScan) for node in fn.maker.fgraph.apply_nodes
+    )
+    for seed in (1, 2):
+        a, b = 1, seed
+        for _ in range(n_steps):
+            a, b = a + b, a
+        expected = (a + 2**31) % 2**32 - 2**31
+        np.testing.assert_array_equal(fn(np.array(seed, dtype="int32")), expected)
+
+    benchmark(fn.vm.jit_fn, np.array(1, dtype="int32"))
 
 
 def SEIR_model_logp():
@@ -162,7 +187,9 @@ def _test_vector_taps_benchmark(mode, benchmark):
 
     fn = function(list(test), outs, mode=mode, trust_input=False)
     scan_nodes = [
-        node for node in fn.maker.fgraph.apply_nodes if isinstance(node.op, Scan)
+        node
+        for node in fn.maker.fgraph.apply_nodes
+        if isinstance(node.op, Scan | ScalarizedScan)
     ]
     assert len(scan_nodes) == 1
     res = fn(*test.values())
@@ -296,9 +323,11 @@ def _test_mit_sot_buffer_benchmark(
 
     # Check the buffer size has been optimized
     [scan_node] = [
-        node for node in fn.maker.fgraph.toposort() if isinstance(node.op, Scan)
+        node
+        for node in fn.maker.fgraph.toposort()
+        if isinstance(node.op, Scan | ScalarizedScan)
     ]
-    [mitsot_buffer] = scan_node.op.outer_mitsot(scan_node.inputs)
+    _, mitsot_buffer = scan_node.inputs
     mitsot_buffer_shape = mitsot_buffer.shape.eval(
         {init_x: init_x_val, n_steps: n_steps_val},
         accept_inplace=True,
@@ -621,7 +650,11 @@ def test_scan_grad_subtensor_compile_benchmark(benchmark):
         f"Expected <= 4 Subtensor, got {len(subtensor_nodes)}"
     )
 
-    scan_nodes = [n for n in fn.maker.fgraph.apply_nodes if isinstance(n.op, Scan)]
+    scan_nodes = [
+        n
+        for n in fn.maker.fgraph.apply_nodes
+        if isinstance(n.op, Scan | ScalarizedScan)
+    ]
     assert len(scan_nodes) == 2  # forward Scan + backward grad-of-Scan
 
 

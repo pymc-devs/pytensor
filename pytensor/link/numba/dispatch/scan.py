@@ -14,32 +14,10 @@ from pytensor.link.numba.dispatch.basic import (
 )
 from pytensor.link.numba.dispatch.compile_ops import numba_deepcopy
 from pytensor.link.numba.dispatch.string_codegen import create_tuple_string
+from pytensor.scalar.basic import ScalarType
 from pytensor.scan.op import Scan
-
-
-def idx_to_str(
-    array_name: str,
-    offset: int,
-    size: str | None = None,
-    idx_symbol: str = "i",
-    allow_scalar=False,
-) -> str:
-    assert offset >= 0
-    if offset > 0:
-        indices = f"{idx_symbol} + {offset}"
-    else:
-        indices = idx_symbol
-
-    if size:
-        # TODO FIXME: The `Scan` `Op` should tell us which outputs are computed
-        # in this way.  We shouldn't have to waste run-time efforts in order to
-        # compensate for this poor `Op`/rewrite design and implementation.
-        indices = f"({indices}) % {size}"
-
-    if allow_scalar:
-        return f"{array_name}[{indices}]"
-    else:
-        return f"np.asarray({array_name}[{indices}])"
+from pytensor.tensor.rewriting.scalarize import ScalarizedScan
+from pytensor.tensor.type import TensorType
 
 
 @overload(range)
@@ -47,14 +25,41 @@ def array0d_range(x):
     if isinstance(x, types.Array) and x.ndim == 0:
 
         def range_arr(x):
-            return range(x.item())
+            return range(x[()])
 
         return range_arr
 
 
 @register_funcify_and_cache_key(Scan)
-def numba_funcify_Scan(op: Scan, node, **kwargs):
-    """Generate a Numba implementation of a `Scan` loop."""
+def numba_funcify_Scan(
+    op: Scan, node, scalar_fgraph=None, reversed_sequences=(), **kwargs
+):
+    """Generate a Numba implementation of a `Scan` loop.
+
+    ``ScalarizedScan`` passes the indices of symbolically reversed 1D sequences
+    in ``reversed_sequences``. These are common in gradients. A slice like
+    ``b[::-1]`` can have a strided base, so we check the actual byte stride
+    of each hinted sequence once before entering the loop.
+
+    Examples
+    --------
+    For ``sequences=[a, b[::-1]]`` with a float64 vector ``b``, the generated
+    code looks like this, with ``b_rev`` denoting the reversed view.
+
+    .. code-block:: python
+
+        if b_rev.strides[0] == -8:
+            while i < n_steps:
+                (state,) = scan_inner_func(a[i], b_rev[i], state)
+                i += 1
+        else:
+            while i < n_steps:
+                (state,) = scan_inner_func(a[i], b_rev[i], state)
+                i += 1
+
+    The loop bodies are identical. The stride check lets LLVM specialize
+    the first loop for contiguous reads in reverse order.
+    """
     # Outer untraced_sit_sot outputs whose inner input the baked step fn destroys;
     # when not owned, the codegen copies the outer input on the first iteration.
     destroyed_roots = {
@@ -73,8 +78,9 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
         if inner_inp in destroyed_roots
     }
 
+    inner_fgraph = scalar_fgraph if scalar_fgraph is not None else op.fgraph
     scan_inner_func, inner_func_cache_key = numba_funcify_and_cache_key(
-        op.fgraph, fgraph_name="numba_scan", ofg_memo=kwargs.get("ofg_memo")
+        inner_fgraph, fgraph_name="numba_scan", ofg_memo=kwargs.get("ofg_memo")
     )
 
     outer_in_names_to_vars = {
@@ -128,46 +134,58 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
     # Inner-inputs are ordered as follows:
     # sequences + mit-mot-inputs + mit-sot-inputs + sit-sot-inputs +
     # untraced-sit-sot-inputs + non-sequences.
-    temp_0d_storage_alloc_stmts: list[str] = []
-    inner_in_exprs_scalar: list[str] = []
     inner_in_exprs: list[str] = []
+    scalar_input_stmts: list[str] = []
+    indexed_buffers: dict[str, set[int]] = {}
+
+    def idx_to_str(
+        array_name: str,
+        offset: int,
+        size: str | None = None,
+        allow_scalar=False,
+    ) -> str:
+        assert offset >= 0
+        if size is None:
+            index = f"i + {offset}" if offset else "i"
+        else:
+            indexed_buffers.setdefault(size, set()).add(offset)
+            index = f"{size}_index_{offset}"
+        expr = f"{array_name}[{index}]"
+        return expr if allow_scalar else f"np.asarray({expr})"
 
     def add_inner_in_expr(
         outer_in_name: str,
         tap_offset: int | None,
         storage_size_var: str | None,
-        vector_slice_opt: bool,
     ):
         """Construct an inner-input expression."""
+        outer_in_var = outer_in_names_to_vars[outer_in_name]
         storage_name = outer_in_to_storage_name.get(outer_in_name, outer_in_name)
-        if vector_slice_opt:
-            indexed_inner_in_str_scalar = idx_to_str(
-                storage_name, tap_offset, size=storage_size_var, allow_scalar=True
+        inner_input = inner_fgraph.inputs[len(inner_in_exprs)]
+        scalar_input = isinstance(inner_input.type, ScalarType)
+        indexed_inner_in_str = (
+            storage_name
+            if tap_offset is None
+            else idx_to_str(
+                storage_name,
+                tap_offset,
+                size=storage_size_var,
+                allow_scalar=scalar_input or outer_in_var.ndim != 1,
             )
-            temp_storage = f"{storage_name}_temp_scalar_{tap_offset}"
-            storage_dtype = outer_in_var.type.numpy_dtype.name
-            temp_0d_storage_alloc_stmts.append(
-                f"{temp_storage} = np.empty((), dtype=np.{storage_dtype})"
-            )
-            inner_in_exprs_scalar.append(
-                f"{temp_storage}[()] = {indexed_inner_in_str_scalar}"
-            )
-            indexed_inner_in_str = temp_storage
-        else:
-            indexed_inner_in_str = (
-                storage_name
-                if tap_offset is None
-                else idx_to_str(
-                    storage_name, tap_offset, size=storage_size_var, allow_scalar=True
+        )
+        if scalar_input and isinstance(outer_in_var.type, TensorType):
+            if tap_offset is None:
+                indexed_inner_in_str = f"{outer_in_name}_scalar"
+                scalar_input_stmts.append(
+                    f"{indexed_inner_in_str} = {outer_in_name}.item()"
                 )
-            )
+            elif outer_in_var.ndim > 1:
+                indexed_inner_in_str += ".item()"
         inner_in_exprs.append(indexed_inner_in_str)
 
     for outer_in_name in outer_in_seqs_names:
         # These outer-inputs are indexed without offsets or storage wrap-around
-        outer_in_var = outer_in_names_to_vars[outer_in_name]
-        is_vector = outer_in_var.ndim == 1
-        add_inner_in_expr(outer_in_name, 0, None, vector_slice_opt=is_vector)
+        add_inner_in_expr(outer_in_name, 0, None)
 
     inner_in_names_to_input_taps: dict[str, tuple[int, ...]] = dict(
         zip(
@@ -266,21 +284,25 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
             storage_name = outer_in_to_storage_name[outer_in_name]
 
             is_tapped = outer_in_name not in outer_in_untraced_sit_sot_names
+            scalar_carry = False
             if is_tapped:
                 storage_size_name = f"{outer_in_name}_len"
-                storage_size_stmt = f"{storage_size_name} = {outer_in_name}.shape[0]"
+                # The buffer is allocated outside Scan. Emit known lengths as
+                # literals so LLVM can simplify modulo indexing when it wraps.
+                storage_size = outer_in_var.type.shape[0]
+                if storage_size is None:
+                    storage_size = f"{outer_in_name}.shape[0]"
+                storage_size_stmt = f"{storage_size_name} = {storage_size}"
                 input_taps = inner_in_names_to_input_taps[outer_in_name]
                 max_lookback_inp_tap = -min(0, min(input_taps))
                 assert max_lookback_inp_tap >= 0
 
                 for in_tap in input_taps:
                     tap_offset = max_lookback_inp_tap + in_tap
-                    is_vector = outer_in_var.ndim == 1
                     add_inner_in_expr(
                         outer_in_name,
                         tap_offset,
                         storage_size_name,
-                        vector_slice_opt=is_vector,
                     )
 
                 output_taps = inner_in_names_to_output_taps.get(outer_in_name, [0])
@@ -305,7 +327,11 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
 
             else:
                 storage_size_stmt = ""
-                add_inner_in_expr(outer_in_name, None, None, vector_slice_opt=False)
+                inner_input = inner_fgraph.inputs[len(inner_in_exprs)]
+                scalar_carry = isinstance(inner_input.type, ScalarType) and isinstance(
+                    outer_in_var.type, TensorType
+                )
+                inner_in_exprs.append(storage_name)
                 inner_out_to_outer_in_stmts.append(storage_name)
 
             output_idx = outer_output_names.index(storage_name)
@@ -317,7 +343,9 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
                 # so we make the copy conditional on that actually happening
                 or output_idx in untraced_inputs_destroyed_by_inner_function
             )
-            if needs_copy:
+            if scalar_carry:
+                storage_alloc_stmt = f"{storage_name} = {outer_in_name}.item()"
+            elif needs_copy:
                 storage_alloc_stmt = f"{storage_name} = numba_deepcopy({outer_in_name})"
             else:
                 storage_alloc_stmt = f"{storage_name} = {outer_in_name}"
@@ -365,7 +393,7 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
             storage_alloc_stmts.append(
                 dedent(
                     f"""
-                {storage_size_name} = {outer_in_name}.item()
+                {storage_size_name} = {outer_in_name}[()]
                 {storage_name} = np.empty({storage_shape}, dtype=np.{storage_dtype})
                 """
                 ).strip()
@@ -388,20 +416,17 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
                 )
 
     for name in outer_in_non_seqs_names:
-        add_inner_in_expr(name, None, None, vector_slice_opt=False)
+        add_inner_in_expr(name, None, None)
 
-    if op.info.as_while:
-        # The inner function will return a boolean as the last value
-        inner_out_to_outer_in_stmts.append("cond")
+    assert len(inner_in_exprs) == len(inner_fgraph.inputs)
 
-    assert len(inner_in_exprs) == len(op.fgraph.inputs)
-
-    inner_scalar_in_args_to_temp_storage = "\n".join(inner_in_exprs_scalar)
-    # Break inputs in new lines, just for readability of the source code
-    inner_in_args = f",\n{' ' * 12}".join(inner_in_exprs)
     inner_outputs = create_tuple_string(inner_output_names)
+    if op.info.as_while:
+        inner_out_to_outer_in_stmts.append("cond")
+        if isinstance(inner_fgraph.outputs[-1].type, TensorType):
+            inner_output_names[-1] += "[()]"
+
     input_storage_block = "\n".join(storage_alloc_stmts)
-    input_temp_0d_storage_block = "\n".join(temp_0d_storage_alloc_stmts)
     output_storage_post_processing_block = "\n".join(output_storage_post_proc_stmts)
     inner_out_post_processing_block = "\n".join(inner_out_post_processing_stmts)
 
@@ -410,24 +435,55 @@ def numba_funcify_Scan(op: Scan, node, **kwargs):
         for s, d in zip(inner_out_to_outer_in_stmts, inner_output_names, strict=True)
     )
 
-    scan_op_src = f"""
-def scan({", ".join(outer_in_names)}):
+    no_wrap = ""
+    indices = []
+    if indexed_buffers:
+        conditions = []
+        for size, offsets in indexed_buffers.items():
+            conditions.append(f"n_steps <= {size} - {max(offsets)}")
+            indices.extend(
+                f"{size}_index_{offset} = i + {offset} if no_wrap else (i + {offset}) % {size}"
+                for offset in sorted(offsets)
+            )
+        # A single loop-invariant check lets LLVM generate a separate loop
+        # without modulo operations when every buffer fits the full history.
+        no_wrap = f"    no_wrap = {' and '.join(conditions)}"
 
-{indent(input_storage_block, " " * 4)}
-
-{indent(input_temp_0d_storage_block, " " * 4)}
-
+    index_stmts = "\n".join(indices)
+    inner_in_args = f",\n{' ' * 12}".join(inner_in_exprs)
+    loop_block = f"""\
     i = 0
-    cond = np.array(False)
-    while i < n_steps and not cond.item():
-{indent(inner_scalar_in_args_to_temp_storage, " " * 8)}
-
+    cond = False
+    while i < n_steps and not cond:
+{indent(index_stmts, " " * 8)}
         {inner_outputs} = scan_inner_func(
             {inner_in_args}
         )
 {indent(inner_out_post_processing_block, " " * 8)}
 {indent(inner_out_to_outer_out_stmts, " " * 8)}
         i += 1
+"""
+
+    if reversed_sequences:
+        # Give LLVM a loop with known strides (see the docstring).
+        stride_checks = []
+        for i in reversed_sequences:
+            seq = outer_in_seqs_names[i]
+            itemsize = outer_in_names_to_vars[seq].type.numpy_dtype.itemsize
+            stride_checks.append(f"{seq}.strides[0] == {-itemsize}")
+        loop = indent(loop_block, " " * 4)
+        loop_block = f"    if {' and '.join(stride_checks)}:\n{loop}    else:\n{loop}"
+
+    scalar_input_block = "\n".join(scalar_input_stmts)
+    scan_op_src = f"""
+def scan({", ".join(outer_in_names)}):
+
+{indent(input_storage_block, " " * 4)}
+{indent(scalar_input_block, " " * 4)}
+    n_steps = n_steps[()]
+{no_wrap}
+
+{loop_block}
 
 {indent(output_storage_post_processing_block, " " * 4)}
 
@@ -455,3 +511,15 @@ def scan({", ".join(outer_in_names)}):
         ).hexdigest()
 
     return numba_basic.numba_njit(scan_op_fn, boundscheck=False), scan_cache_key
+
+
+@register_funcify_and_cache_key(ScalarizedScan)
+def numba_funcify_ScalarizedScan(op: ScalarizedScan, node, **kwargs):
+    scan = op.scan_node
+    return numba_funcify_Scan(
+        scan.op,
+        scan,
+        scalar_fgraph=op.scalar_fgraph,
+        reversed_sequences=op.reversed_sequences,
+        **kwargs,
+    )

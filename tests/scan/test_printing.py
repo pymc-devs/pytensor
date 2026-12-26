@@ -571,37 +571,51 @@ def test_debugprint_mitmot():
      │  │  │  │  └─ -1 [id BQ]
      │  │  │  └─ 1 [id BL]
      │  │  └─ -1 [id BV]
-     │  ├─ Alloc [id BW] (outer_in_sit_sot-0)
-     │  │  ├─ 0.0 [id BX]
-     │  │  ├─ Add [id BY]
-     │  │  │  ├─ Sub [id C]
-     │  │  │  │  └─ ···
-     │  │  │  └─ 1 [id BZ]
-     │  │  └─ Subtensor{i} [id CA]
-     │  │     ├─ Shape [id CB]
-     │  │     │  └─ A [id O]
-     │  │     └─ 0 [id CC]
+     │  ├─ SetSubtensor{:stop} [id BW] (outer_in_sit_sot-0)
+     │  │  ├─ AllocEmpty{dtype='float64'} [id BX]
+     │  │  │  ├─ Add [id BY]
+     │  │  │  │  ├─ Sub [id C]
+     │  │  │  │  │  └─ ···
+     │  │  │  │  └─ Subtensor{i} [id BZ]
+     │  │  │  │     ├─ Shape [id CA]
+     │  │  │  │     │  └─ ExpandDims{axis=0} [id CB]
+     │  │  │  │     │     └─ Alloc [id CC]
+     │  │  │  │     │        ├─ 0.0 [id CD]
+     │  │  │  │     │        └─ Subtensor{i} [id CE]
+     │  │  │  │     │           ├─ Shape [id CF]
+     │  │  │  │     │           │  └─ A [id O]
+     │  │  │  │     │           └─ 0 [id CG]
+     │  │  │  │     └─ 0 [id CH]
+     │  │  │  └─ Subtensor{i} [id CI]
+     │  │  │     ├─ Shape [id CA]
+     │  │  │     │  └─ ···
+     │  │  │     └─ 1 [id CJ]
+     │  │  ├─ ExpandDims{axis=0} [id CB]
+     │  │  │  └─ ···
+     │  │  └─ ScalarFromTensor [id CK]
+     │  │     └─ Subtensor{i} [id BZ]
+     │  │        └─ ···
      │  └─ A [id O] (outer_in_non_seqs-0)
-     └─ -1 [id CD]
+     └─ -1 [id CL]
 
     Inner graphs:
 
     Scan{grad_of_scan_fn, while_loop=False, inplace=none} [id B]
-     ← Add [id CE] (inner_out_mit_mot-0-0)
-        ├─ Mul [id CF]
-        │  ├─ i1 [id CG] -> [id BD] (inner_in_mit_mot-0-0)
-        │  └─ i4 [id CH] -> [id O] (inner_in_non_seqs-0)
-        └─ i2 [id CI] -> [id BD] (inner_in_mit_mot-0-1)
-     ← Add [id CJ] (inner_out_sit_sot-0)
-        ├─ Mul [id CK]
-        │  ├─ i1 [id CG] -> [id BD] (inner_in_mit_mot-0-0)
-        │  └─ i0 [id CL] -> [id X] (inner_in_seqs-0)
-        └─ i3 [id CM] -> [id BW] (inner_in_sit_sot-0)
+     ← Add [id CM] (inner_out_mit_mot-0-0)
+        ├─ Mul [id CN]
+        │  ├─ i1 [id CO] -> [id BD] (inner_in_mit_mot-0-0)
+        │  └─ i4 [id CP] -> [id O] (inner_in_non_seqs-0)
+        └─ i2 [id CQ] -> [id BD] (inner_in_mit_mot-0-1)
+     ← Add [id CR] (inner_out_sit_sot-0)
+        ├─ Mul [id CS]
+        │  ├─ i1 [id CO] -> [id BD] (inner_in_mit_mot-0-0)
+        │  └─ i0 [id CT] -> [id X] (inner_in_seqs-0)
+        └─ i3 [id CU] -> [id BW] (inner_in_sit_sot-0)
 
     Scan{scan_fn, while_loop=False, inplace=none} [id F]
-     ← Mul [id CN] (inner_out_sit_sot-0)
-        ├─ i0 [id CL] -> [id H] (inner_in_sit_sot-0)
-        └─ i1 [id CG] -> [id O] (inner_in_non_seqs-0)
+     ← Mul [id CV] (inner_out_sit_sot-0)
+        ├─ i0 [id CT] -> [id H] (inner_in_sit_sot-0)
+        └─ i1 [id CO] -> [id O] (inner_in_non_seqs-0)
     """
 
     for truth, out in zip(expected_output.split("\n"), lines, strict=True):

@@ -147,9 +147,10 @@ that influence how the computation is performed. It must be a hashable tuple.
 Usually these are set in :meth:`__init__`. If you don't have any properties
 that influence the computation, then you will want to set this attribute to the empty tuple ``()``.
 
-:attr:`__props__` enables the  automatic generation of appropriate :meth:`__eq__` and :meth:`__hash__`.
-According to this default, :meth:`__eq__`, two :class:`Op`\s will be equal if they have the same values for all
-the properties listed in :attr:`__props__`. Similarly, they will have the same hash.
+:attr:`__props__` enables automatic generation of :meth:`__eq__` and :meth:`__hash__`.
+Two instances of the same :class:`Op` class compare equal when their declared properties,
+:attr:`destroy_map` and :attr:`view_map` match. Both maps participate automatically.
+Keep these values fixed once the :class:`Op` is used in a graph.
 
 When PyTensor sees two nodes with equal :class:`Op`\s and the same set of inputs,
 it will assume the outputs are equivalent and merge the nodes to avoid redundant computation.

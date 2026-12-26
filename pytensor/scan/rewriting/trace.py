@@ -12,6 +12,8 @@ needs:
   ``n_steps`` to the smallest range any client actually reads.
 * :func:`scan_sit_sot_to_untraced` — convert sit_sot states whose
   history is unused into the cheaper ``untraced_sit_sot`` form.
+* :func:`scan_mit_mot_to_sit_sot` — separate incoming gradients from the
+  accumulated gradient so trace reduction can discard unused history.
 
 Subtensor chains rooted at scan outputs (e.g. ``raw_out[init_l:][-k]``)
 are folded by ``local_subtensor_merge_integer`` running in canonicalize
@@ -28,7 +30,7 @@ from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.graph.traversal import apply_depends_on
 from pytensor.scan.op import Scan
-from pytensor.scan.utils import expand_empty
+from pytensor.scan.utils import ScanArgs, expand_empty
 from pytensor.tensor.basic import (
     AllocEmpty,
     atleast_Nd,
@@ -134,6 +136,77 @@ def _is_default_scan_buffer(final_buffer: TensorVariable, taps: int) -> bool:
         # the buffer, to check for potential broadcasting in other dimensions.
         init_value_ = atleast_Nd(init_value, n=init_buffer.ndim)
         return not broadcasted_by(init_value_.squeeze(0), init_buffer[0])
+
+
+@node_rewriter([Scan])
+def scan_mit_mot_to_sit_sot(fgraph, node):
+    """Express a single-tap gradient recurrence as a sit_sot.
+
+    For taps ``(0, 1) -> (1,)``, carry the accumulated gradient and read
+    incoming gradients from a sequence. This preserves the full output
+    history for clients such as higher-order gradients. When only the
+    final value is needed, ``scan_reduce_trace`` can trim the history.
+
+    We assume the buffer has ``n_steps + 1`` entries. This rewrite runs before
+    ``scan_reduce_nsteps``, and ``scan_reduce_trace`` skips mit_mot buffers.
+
+    ``Scan.pullback`` copies ``truncate_gradient`` from the forward Scan to
+    the backward Scan. Skip these cases because truncation can shorten
+    the backward loop while leaving the gradient buffer at its full length.
+    """
+    op = node.op
+    if not op.info.n_mit_mot or op.info.as_while or op.truncate_gradient != -1:
+        return None
+    convertible = [
+        k
+        for k, (taps, out_taps) in enumerate(
+            zip(op.info.mit_mot_in_slices, op.info.mit_mot_out_slices, strict=True)
+        )
+        if taps == (0, 1) and out_taps == (1,)
+    ]
+    if not convertible:
+        return None
+
+    # The new Scan constructor needs a thawed inner graph.
+    args = ScanArgs.from_node(node, clone=True)
+    for k in convertible:
+        accumulated_grad, incoming_grad = args.inner_in_mit_mot[k]
+        buffer = args.outer_in_mit_mot[k]
+        seed = buffer[0]
+        # Step i reads tap 1 before writing to it, so it always sees the
+        # original buffer[i + 1]. For [g0, g1, g2], g0 seeds the carry
+        # and Scan binds incoming_grad to g1 on step 0, then g2 on step 1.
+        args.inner_in_seqs.append(incoming_grad)
+        args.outer_in_seqs.append(buffer[1:])
+        args.inner_in_sit_sot.append(accumulated_grad)
+        args.inner_out_sit_sot.append(args.inner_out_mit_mot[k][0])
+        args.outer_in_sit_sot.append(expand_empty(seed[None], args.n_steps))
+        args.outer_out_sit_sot.append(args.outer_out_mit_mot[k])
+
+    for k in reversed(convertible):
+        for field in (
+            "inner_in_mit_mot",
+            "inner_out_mit_mot",
+            "outer_in_mit_mot",
+            "outer_out_mit_mot",
+            "mit_mot_in_slices",
+            "mit_mot_out_slices",
+        ):
+            values = list(getattr(args, field))
+            del values[k]
+            setattr(args, field, values)
+    new_op = Scan(
+        args.inner_inputs,
+        args.inner_outputs,
+        args.info,
+        mode=op.mode,
+        profile=op.profile,
+        truncate_gradient=op.truncate_gradient,
+        name=op.name,
+        allow_gc=op.allow_gc,
+    )
+    new_outputs = new_op(*args.outer_inputs, return_list=True)
+    return dict(zip(args.outer_outputs, new_outputs, strict=True))
 
 
 @node_rewriter([Scan])
@@ -525,6 +598,35 @@ def _translate_positive_to_negative(s0, raw_length_const, init_l_i):
     return k - raw_length_const, raw_length_const - k
 
 
+def _slice_tail_length(index: slice) -> int | None:
+    """Return how many trailing entries suffice for the slice, or ``None`` to keep all.
+
+    * ``x[-3:]`` keeps 3 entries, including the start at ``-3``.
+    * ``x[:-4:-1]`` also keeps 3 entries because the stop at ``-4`` is excluded.
+    * ``x[-2:-6:-2]`` reads only ``-2`` and ``-4``. We conservatively keep all
+      5 entries after ``-6``, regardless of stride.
+    * ``x[::-1]`` needs the entire buffer, so we return ``None``.
+    """
+    step = 1 if index.step is None else _maybe_constant_int(index.step)
+    if step is None or step == 0:
+        return None
+
+    # Shortening the buffer preserves a start relative to the end.
+    start: int | None
+    if index.start is None:
+        start = 0 if step > 0 else -1
+    else:
+        start = _maybe_constant_int(index.start)
+    if start is None or start >= 0:
+        return None
+
+    if step > 0:
+        return -start
+
+    stop = None if index.stop is None else _maybe_constant_int(index.stop)
+    return -stop - 1 if stop is not None and stop < -1 else None
+
+
 def _n_steps_static_min(n_steps) -> int | None:
     """Largest statically-known lower bound on ``n_steps``, or ``None`` if no
     static info is available.
@@ -709,27 +811,7 @@ def scan_reduce_trace_rewrite(
                 new_first, needed = translated
                 slices[i][k_cl] = (new_first, *this_slice[1:])  # type: ignore[index]
             elif isinstance(s0, slice):
-                start = s0.start
-                if isinstance(start, Constant):
-                    start = start.data
-                # ``[:]``, ``[0:]`` and ``[init_l:]`` access the buffer
-                # from its natural start; trimming would require a roll
-                # to realign the circular buffer, more expensive than
-                # keeping everything.
-                if start in (0, None, init_l[i]):
-                    store_steps[i] = 0
-                    break
-                # Only forward ``[-k:...]`` has an obvious buffer-size
-                # answer (``k``). Reverse / non-positive steps walk back
-                # to index 0 and would need the full buffer.
-                s_step = None if s0.step is None else _maybe_constant_int(s0.step)
-                forward = s0.step is None or (s_step is not None and s_step > 0)
-                s_start = None if s0.start is None else _maybe_constant_int(s0.start)
-                needed = (
-                    abs(s_start)
-                    if forward and s_start is not None and s_start < 0
-                    else None
-                )
+                needed = _slice_tail_length(s0)
             else:
                 idx = _maybe_constant_int(s0)
                 needed = abs(idx) if (idx is not None and idx < 0) else None
@@ -814,7 +896,7 @@ def scan_reduce_trace_rewrite(
                         + op_info.n_untraced_sit_sot
                     )
                     if nw_inputs[pos] == node.inputs[0]:
-                        nw_inputs[pos] = pt.as_tensor_variable(val)
+                        nw_inputs[pos] = minimum(val, n_steps)
                     replaced_outs.append(op_info.n_mit_mot + idx)
                 else:
                     continue

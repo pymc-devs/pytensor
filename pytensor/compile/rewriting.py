@@ -28,15 +28,16 @@ from pytensor.link.pytorch.linker import PytorchLinker
 from pytensor.link.vm import VMLinker
 
 
-def rewrite_inner_graph(fgraph, match, rewrite):
+def rewrite_inner_graph(fgraph, match, rewrite, *, exclude_for_direct=()):
     """Bake the inner graphs of the ``match``-ing nodes for the active backend.
 
     An inner-graph op is matched directly or as the ``core_op`` of a `Blockwise`
     (so an `OpFromGraph`/`Scan`/`Minimize` wrapped in a `Blockwise` still gets its
     inner graph optimized for the backend). Nodes are grouped by ``(inner op, core
     input types)`` -- the inplace/aliasing contract a ``rewrite`` bakes depends
-    only on the (un-batched, core-level) buffer shapes, which those types capture
-    -- so each distinct inner graph is prepared once and shared. For each group
+    only on the (un-batched, core-level) buffer shapes, which those types capture.
+    ``exclude_for_direct`` defers rewrites to a later pass that can only see
+    direct nodes. Blockwise cores still run them here. For each group
     ``rewrite(linker, op, node, inner, mode=...)`` mutates the unfrozen ``inner``
     graph in place (optimize + features + boundary deepcopies), deriving its own
     optimizer from ``mode`` -- ``mode.optimizer`` to bake inplace, or
@@ -79,32 +80,25 @@ def rewrite_inner_graph(fgraph, match, rewrite):
     for node in fgraph.apply_nodes:
         if (meta := unwrap(node)) is not None:
             inner_op, inner_node, _ = meta
-            # Ops sharing a frozen inner graph but with different destroy/view maps
-            # bake differently (the maps decide which taps may be destroyed and which
-            # boundary deepcopies are needed), so they must group separately.
-            # The node input types are not redundant with the op's hash/eq either:
-            # they can be more specific than the op's nominal types (e.g. static
-            # shapes), and per-node contracts like Scan's destroyability depend on them.
-            key = (
-                inner_op,
-                tuple(i.type for i in inner_node.inputs),
-                tuple((o, tuple(v)) for o, v in sorted(inner_op.destroy_map.items())),
-                tuple((o, tuple(v)) for o, v in sorted(inner_op.view_map.items())),
-            )
+            # Core input types can be more specific than the Op's nominal types,
+            # e.g. a static buffer length can change which Scan taps are destroyable.
+            exclude = exclude_for_direct if node is inner_node else ()
+            key = (inner_op, tuple(i.type for i in inner_node.inputs), exclude)
             groups[key].append(node)
             node_meta[node] = meta
     if not groups:
         return
 
     node_to_new_op: dict = {}
-    for nodes in groups.values():
+    for (_, _, exclude), nodes in groups.items():
         rep_node = nodes[0]
         inner_op, inner_node, _ = node_meta[rep_node]
         inner = inner_op.fgraph.unfreeze()
         # Expose the compile mode to nested inner-graph rewrites (mirrors ``FunctionMaker``)
         inner._compile_mode = mode
         try:
-            rewrite(linker, inner_op, inner_node, inner, mode=mode)
+            inner_mode = mode.excluding(*exclude) if exclude else mode
+            rewrite(linker, inner_op, inner_node, inner, mode=inner_mode)
         finally:
             del inner._compile_mode
         new_inner_op = inner_op.clone_with_inner_graph(inner)

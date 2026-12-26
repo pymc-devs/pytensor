@@ -12,6 +12,7 @@ Questions and notes about scan that should be answered :
 import os
 import pickle
 import shutil
+from copy import copy
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -367,7 +368,12 @@ class TestScan:
         n_steps = iscalar("nsteps")
         output = scan(f_pow2, [], state, [], n_steps=n_steps, return_updates=False)
 
-        f = function([state, n_steps], output, allow_input_downcast=True)
+        f = function(
+            [state, n_steps],
+            output,
+            allow_input_downcast=True,
+            mode=get_default_mode().excluding("scalarize"),
+        )
 
         scan_node = [
             node for node in f.maker.fgraph.toposort() if isinstance(node.op, Scan)
@@ -812,6 +818,22 @@ class TestScan:
         assert scan1.owner.op == scan2.owner.op
         assert hash(scan1.owner.op) == hash(scan2.owner.op)
 
+    @pytest.mark.parametrize("attr", ["destroy_map", "view_map"])
+    def test_frozen_scan_alias_maps(self, attr):
+        x = vector()
+        out = scan(lambda v: v + 1, x, return_updates=False)
+        op = out.owner.op
+        other = copy(op)
+        setattr(other, attr, {0: [1]})
+
+        assert op != other
+        assert hash(op) != hash(other)
+
+        inputs = [i.type() for i in out.owner.inputs]
+        original = FunctionGraph(inputs, [op(*inputs)]).freeze()
+        changed = FunctionGraph(inputs, [other(*inputs)]).freeze()
+        assert original != changed
+
     def test_hash_equality_after_inner_optimization(self):
         """Regression test for #1601: the frozen inner graph keeps a `Scan` `Op`'s
         equality in sync with its hash even after compilation optimizes it."""
@@ -831,7 +853,9 @@ class TestScan:
 
         # Compilation optimizes both inner graphs to the identity; the ops must then
         # be equal *and* hash equal.
-        fn = function([x0], [xs, ys], mode=get_default_mode().excluding("scan"))
+        fn = function(
+            [x0], [xs, ys], mode=get_default_mode().excluding("scan", "scalarize")
+        )
         op1, op2 = (
             node.op for node in fn.maker.fgraph.apply_nodes if isinstance(node.op, Scan)
         )
@@ -1088,7 +1112,9 @@ class TestScan:
             return_updates=False,
         )
 
-        f = function([x], [o1.shape[0], o2.shape[0]], mode=mode_with_opt)
+        f = function(
+            [x], [o1.shape[0], o2.shape[0]], mode=mode_with_opt.excluding("scalarize")
+        )
 
         vx = np.ones((30,), dtype=config.floatX)
         o1, o2 = f(vx)
@@ -3475,7 +3501,9 @@ class TestExamples:
         )
 
         f = function([x], [o1, o2], mode=mode_with_opt)
-        f_shape = function([x], [o1.shape[0], o2.shape[0]], mode=mode_with_opt)
+        f_shape = function(
+            [x], [o1.shape[0], o2.shape[0]], mode=mode_with_opt.excluding("scalarize")
+        )
 
         vx = np.ones((10,), dtype=config.floatX)
 
@@ -3517,7 +3545,11 @@ class TestExamples:
         )
         go1 = grad(o1.mean(), wrt=x)
         f = function(
-            [x], go1, updates=updates, allow_input_downcast=True, mode=mode_with_opt
+            [x],
+            go1,
+            updates=updates,
+            allow_input_downcast=True,
+            mode=mode_with_opt.excluding("scalarize"),
         )
         assert np.allclose(f([1, 2, 3]), 2.0 / 3)
 
@@ -3594,7 +3626,11 @@ class TestExamples:
             return_updates=False,
         )
 
-        f = function([seq, sitsot_init, mitsot_init], out[2].shape)
+        f = function(
+            [seq, sitsot_init, mitsot_init],
+            out[2].shape,
+            mode=get_default_mode().excluding("scalarize"),
+        )
         assert not any(isinstance(x.op, Scan) for x in f.maker.fgraph.toposort())
 
     def test_multiple_inputs_multiple_outputs(self):
@@ -4169,7 +4205,11 @@ class ScanCompatibilityTests:
 
         # This fails if Scan's infer_shape() is unable to remove the Scan
         # node from the graph.
-        f_infershape = function([seq, init], out_seq_tm4[1].shape)
+        f_infershape = function(
+            [seq, init],
+            out_seq_tm4[1].shape,
+            mode=get_default_mode().excluding("scalarize"),
+        )
         scan_nodes_infershape = scan_nodes_from_fct(f_infershape)
         assert len(scan_nodes_infershape) == 0
 

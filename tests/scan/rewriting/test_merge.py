@@ -16,11 +16,15 @@ from pytensor.tensor.type import scalar, vector
 from tests import unittest_tools as utt
 
 
-mode = get_mode(config.mode)
+mode = get_mode(config.mode).excluding("scalarize")
 
 
 class TestScanMerge:
-    mode = get_default_mode().including("scan").excluding("scan_pushout_seqs_ops")
+    mode = (
+        get_default_mode()
+        .including("scan")
+        .excluding("scan_pushout_seqs_ops", "scalarize")
+    )
 
     @staticmethod
     def count_scans(fn):

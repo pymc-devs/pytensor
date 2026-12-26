@@ -20,7 +20,11 @@ from tests.scan.test_basic import asarrayX
 
 
 class TestScanInplaceOptimizer:
-    mode = get_default_mode().including("scan_make_inplace", "inplace")
+    mode = (
+        get_default_mode()
+        .including("scan_make_inplace", "inplace")
+        .excluding("scalarize")
+    )
 
     def test_no_inplace(self):
         """Make sure the rewrite doesn't make unnecessary replacements."""
@@ -54,12 +58,14 @@ class TestScanInplaceOptimizer:
 
         _ = ScanInplaceOptimizer().apply(fgraph)
 
-        # The graphs shouldn't change; only the `Op.destroy_map`s
-        assert equal_computations([scan_out], fgraph.outputs)
-
-        fgraph_op = fgraph.outputs[0].owner.inputs[0].owner.op
-        assert fgraph_op.destroy_map == {0: [1]}
-        assert not scan_out.owner.inputs[0].owner.op.destroy_map
+        # The step graph stays the same, but the inplace Scan is a distinct Op.
+        original = scan_out.owner.inputs[0].owner
+        inplace = fgraph.outputs[0].owner.inputs[0].owner
+        assert equal_computations(original.inputs, inplace.inputs)
+        assert original.op.fgraph == inplace.op.fgraph
+        assert original.op != inplace.op
+        assert not original.op.destroy_map
+        assert inplace.op.destroy_map == {0: [1]}
 
     @utt.assertFailure_fast
     def test_simple_rnn(self):
@@ -212,7 +218,12 @@ class TestScanInplaceOptimizer:
             return_updates=False,
         )
 
-        f = function([], xs[-1], updates={rng: final_rng})
+        f = function(
+            [],
+            xs[-1],
+            updates={rng: final_rng},
+            mode=get_default_mode().excluding("scalarize"),
+        )
         [scan_node] = [n for n in f.maker.fgraph.toposort() if isinstance(n.op, Scan)]
         op = scan_node.op
 

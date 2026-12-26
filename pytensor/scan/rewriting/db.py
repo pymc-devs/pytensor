@@ -10,16 +10,19 @@ from pytensor.compile import optdb
 from pytensor.compile.rewriting import rewrite_inner_graph
 from pytensor.graph.rewriting.basic import (
     EquilibriumGraphRewriter,
+    WalkingGraphRewriter,
     dfs_rewriter,
+    get_active_mode,
     graph_rewriter,
 )
 from pytensor.graph.rewriting.db import EquilibriumDB, SequenceDB
+from pytensor.link.numba.linker import NumbaLinker
 from pytensor.scan.op import Scan
 from pytensor.scan.rewriting.constant_folding import scan_constant_folding
 from pytensor.scan.rewriting.inner_graph import rewrite_scan_inner_graph
 from pytensor.scan.rewriting.inplace import ScanInplaceOptimizer
 from pytensor.scan.rewriting.io import (
-    scan_inline_invariant_constants,
+    scan_inline_invariant_inputs,
     scan_merge_duplicate_inputs,
     scan_remove_unused,
 )
@@ -31,6 +34,7 @@ from pytensor.scan.rewriting.push_out import (
     scan_push_out_seq,
 )
 from pytensor.scan.rewriting.trace import (
+    scan_mit_mot_to_sit_sot,
     scan_reduce_nsteps,
     scan_reduce_trace_no_prealloc,
     scan_reduce_trace_prealloc,
@@ -46,6 +50,24 @@ class ScanEquilibriumGraphRewriter(EquilibriumGraphRewriter):
         if not any(isinstance(node.op, Scan) for node in fgraph.apply_nodes):
             return
         super().apply(fgraph=fgraph, start_from=start_from)
+
+
+class ScanDFSRewriter(WalkingGraphRewriter):
+    """Skip standalone DFS passes when the graph contains no Scan."""
+
+    def __init__(self, node_rewriter):
+        super().__init__(
+            node_rewriter,
+            order="dfs",
+            ignore_newtrees=True,
+            failure_callback=self.warn_inplace,
+        )
+        self.__name__ = node_rewriter.__name__
+
+    def apply(self, fgraph, start_from=None):
+        if not any(isinstance(node.op, Scan) for node in fgraph.apply_nodes):
+            return
+        return super().apply(fgraph, start_from=start_from)
 
 
 # An equilibrium pass is used because later Scan rewrites in the sequence
@@ -65,15 +87,22 @@ optdb.register("scan_eqopt2", scan_eqopt2, "fast_run", "scan", position=1.6)
 # Before scan_reduce_{nsteps,trace} so they don't process outputs that will be pruned
 optdb.register(
     "scan_remove_unused_top",
-    dfs_rewriter(scan_remove_unused, ignore_newtrees=True),
+    ScanDFSRewriter(scan_remove_unused),
     "fast_run",
     "scan",
     "scan_remove_unused",
     position=1.605,
 )
 optdb.register(
+    "scan_mit_mot_to_sit_sot",
+    ScanDFSRewriter(scan_mit_mot_to_sit_sot),
+    "fast_run",
+    "scan",
+    position=1.608,
+)
+optdb.register(
     "scan_reduce_nsteps",
-    dfs_rewriter(scan_reduce_nsteps, ignore_newtrees=True),
+    ScanDFSRewriter(scan_reduce_nsteps),
     "fast_run",
     "scan",
     "scan_save_mem",
@@ -81,7 +110,7 @@ optdb.register(
 )
 optdb.register(
     "scan_reduce_trace_prealloc",
-    dfs_rewriter(scan_reduce_trace_prealloc, ignore_newtrees=True),
+    ScanDFSRewriter(scan_reduce_trace_prealloc),
     "fast_run",
     "scan",
     "scan_save_mem",  # backcompat
@@ -90,7 +119,7 @@ optdb.register(
 )
 optdb.register(
     "scan_reduce_trace_no_prealloc",
-    dfs_rewriter(scan_reduce_trace_no_prealloc, ignore_newtrees=True),
+    ScanDFSRewriter(scan_reduce_trace_no_prealloc),
     "numba",
     "llvm",
     "jax",
@@ -101,7 +130,7 @@ optdb.register(
 )
 optdb.register(
     "scan_sit_sot_to_untraced",
-    dfs_rewriter(scan_sit_sot_to_untraced, ignore_newtrees=True),
+    ScanDFSRewriter(scan_sit_sot_to_untraced),
     "fast_run",
     "scan",
     position=1.62,
@@ -122,11 +151,11 @@ scan_seqopt1.register(
     "scan_input_and_output_cleanup0",
     dfs_rewriter(
         scan_remove_unused,
-        scan_inline_invariant_constants,
+        scan_inline_invariant_inputs,
         scan_merge_duplicate_inputs,
     ),
     "scan_remove_unused",
-    "scan_inline_invariant_constants",
+    "scan_inline_invariant_inputs",
     "scan_merge_duplicate_inputs",
     "fast_run",
     "scan",
@@ -188,9 +217,19 @@ scan_eqopt2.register(
 )
 
 
+# Specialization can expose an invariant Alloc in a sequence introduced
+# by scan_mit_mot_to_sit_sot, after the last Scan cleanup pass.
+optdb.register(
+    "scan_inline_invariant_inputs",
+    ScanDFSRewriter(scan_inline_invariant_inputs),
+    "fast_run",
+    "scan",
+    position=2.8,
+)
+
 optdb.register(
     "scan_constant_folding",
-    dfs_rewriter(scan_constant_folding, ignore_newtrees=True),
+    ScanDFSRewriter(scan_constant_folding),
     "fast_run",
     "fast_compile",
     "scan",
@@ -204,11 +243,11 @@ scan_eqopt2.register(
     "scan_input_and_output_cleanup1",
     dfs_rewriter(
         scan_remove_unused,
-        scan_inline_invariant_constants,
+        scan_inline_invariant_inputs,
         scan_merge_duplicate_inputs,
     ),
     "scan_remove_unused",
-    "scan_inline_invariant_constants",
+    "scan_inline_invariant_inputs",
     "scan_merge_duplicate_inputs",
     "fast_run",
     "scan",
@@ -225,11 +264,11 @@ scan_eqopt2.register(
     "scan_input_and_output_cleanup2",
     dfs_rewriter(
         scan_remove_unused,
-        scan_inline_invariant_constants,
+        scan_inline_invariant_inputs,
         scan_merge_duplicate_inputs,
     ),
     "scan_remove_unused",
-    "scan_inline_invariant_constants",
+    "scan_inline_invariant_inputs",
     "scan_merge_duplicate_inputs",
     "fast_run",
     "scan",
@@ -247,11 +286,11 @@ scan_eqopt2.register(
     "scan_input_and_output_cleanup3",
     dfs_rewriter(
         scan_remove_unused,
-        scan_inline_invariant_constants,
+        scan_inline_invariant_inputs,
         scan_merge_duplicate_inputs,
     ),
     "scan_remove_unused",
-    "scan_inline_invariant_constants",
+    "scan_inline_invariant_inputs",
     "scan_merge_duplicate_inputs",
     "fast_run",
     "scan",
@@ -270,8 +309,14 @@ scan_eqopt2.register(
 # backend-specific ``Blockwise``.
 @graph_rewriter
 def scan_inner_graph(fgraph):
+    # Scalarize once the step inputs and outputs are exposed as scalars.
+    # An earlier pass can hide Ops inside partially scalarized wrappers.
+    numba = isinstance(get_active_mode(fgraph).linker, NumbaLinker)
     rewrite_inner_graph(
-        fgraph, lambda op: isinstance(op, Scan), rewrite_scan_inner_graph
+        fgraph,
+        lambda op: isinstance(op, Scan),
+        rewrite_scan_inner_graph,
+        exclude_for_direct=("scalarize",) if numba else (),
     )
 
 
