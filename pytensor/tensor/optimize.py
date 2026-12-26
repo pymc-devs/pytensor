@@ -9,7 +9,7 @@ import numpy as np
 import pytensor.scalar as ps
 from pytensor.compile.inner_function import HasInnerFunction
 from pytensor.gradient import DisconnectedType, grad, jacobian
-from pytensor.graph.basic import Apply, Constant
+from pytensor.graph.basic import Apply
 from pytensor.graph.fg import FrozenFunctionGraph, FunctionGraph
 from pytensor.graph.null_type import NullType
 from pytensor.graph.op import (
@@ -19,11 +19,7 @@ from pytensor.graph.op import (
     io_connection_pattern,
 )
 from pytensor.graph.replace import graph_replace
-from pytensor.graph.traversal import (
-    ancestors,
-    graph_inputs,
-    truncated_graph_inputs,
-)
+from pytensor.graph.traversal import additional_graph_inputs, ancestors
 from pytensor.scalar import ScalarType, ScalarVariable
 from pytensor.tensor import TensorLike, as_tensor_variable
 from pytensor.tensor.basic import (
@@ -161,29 +157,6 @@ class LRUCache1:
         self.grad_calls = 0
         self.value_and_grad_calls = 0
         self.hess_calls = 0
-
-
-def _find_optimization_parameters(
-    objective: TensorVariable, x: TensorVariable
-) -> list[Variable]:
-    """
-    Find the parameters of the optimization problem that are not the variable `x`.
-
-    This is used to determine the additional arguments that need to be passed to the objective function.
-    """
-
-    def _depends_only_on_constants(var: Variable) -> bool:
-        if isinstance(var, Constant):
-            return True
-        if var.owner is None:
-            return False
-        return all(isinstance(v, Constant) for v in graph_inputs([var]))
-
-    return [
-        arg
-        for arg in truncated_graph_inputs([objective], [x])
-        if (arg is not x and not _depends_only_on_constants(arg))
-    ]
 
 
 def _tensorize_scalar_parameters(
@@ -778,7 +751,7 @@ def minimize_scalar(
     """
     if isinstance(method, str):
         method = method.lower()
-    args = _find_optimization_parameters(objective, x)
+    args = additional_graph_inputs([objective], [x])
     objective, args, outer_args = _tensorize_scalar_parameters(objective, args)
     optimizer_kwargs, bound_kwargs, bound_inputs = _symbolic_bounds(
         x=x, optimizer_kwargs=optimizer_kwargs, bracket=bracket, bounds=bounds
@@ -993,7 +966,7 @@ def minimize(
     objective = as_tensor_variable(objective)
 
     packed_input, packed_shapes, objective = pack_inputs_of_objective(objective, x)
-    args = _find_optimization_parameters(objective, packed_input)
+    args = additional_graph_inputs([objective], [packed_input])
     objective, args, outer_args = _tensorize_scalar_parameters(objective, args)
 
     minimize_op = MinimizeOp(
@@ -1161,7 +1134,7 @@ def root_scalar(
         Boolean indicating whether the root-finding was successful. If True, the solution is a root of the equation
     """
     method = method.lower()
-    args = _find_optimization_parameters(equation, variable)
+    args = additional_graph_inputs([equation], [variable])
     equation, args, outer_args = _tensorize_scalar_parameters(equation, args)
     optimizer_kwargs, bound_kwargs, bound_inputs = _symbolic_bounds(
         x=variable, optimizer_kwargs=optimizer_kwargs, bracket=bracket
@@ -1347,7 +1320,7 @@ def root(
     packed_variables, packed_shapes, equations = pack_inputs_of_objective(
         equations, variables
     )
-    args = _find_optimization_parameters(equations, packed_variables)
+    args = additional_graph_inputs([equations], [packed_variables])
     equations, args, outer_args = _tensorize_scalar_parameters(equations, args)
 
     root_op = RootOp(

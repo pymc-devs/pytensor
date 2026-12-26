@@ -28,10 +28,10 @@ Here is the code to compute this gradient:
 >>> y = x ** 2
 >>> gy = pt.grad(y, x)
 >>> pp(gy)  # print out the gradient prior to optimization
-'((fill((x ** TensorConstant{2}), TensorConstant{1.0}) * TensorConstant{2}) * (x ** (TensorConstant{2} - TensorConstant{1})))'
+'((fill((x ** 2.0), 1.0) * 2.0) * (x ** (2.0 - 1.0)))'
 >>> f = pytensor.function([x], gy)
->>> f(4)
-array(8.0)
+>>> float(f(4))
+8.0
 >>> numpy.allclose(f(94.2), 188.4)
 True
 
@@ -44,7 +44,7 @@ the correct symbolic gradient.
     PyTensor's rewrites simplify the symbolic gradient expression.  You can see
     this by digging inside the internal properties of the compiled function.
 
-    .. testcode::
+    .. code-block:: python
 
         pp(f.maker.fgraph.outputs[0])
         '(2.0 * x)'
@@ -69,8 +69,8 @@ logistic is: :math:`ds(x)/dx = s(x) \cdot (1 - s(x))`.
 >>> gs = pt.grad(s, x)
 >>> dlogistic = pytensor.function([x], gs)
 >>> dlogistic([[0, 1], [-1, -2]])
-array([[ 0.25      ,  0.19661193],
-       [ 0.19661193,  0.10499359]])
+array([[0.25      , 0.19661193],
+       [0.19661193, 0.10499359]])
 
 In general, for any **scalar** expression ``s``, ``pt.grad(s, w)`` provides
 the PyTensor expression for computing :math:`\frac{\partial s}{\partial w}`. In
@@ -101,44 +101,31 @@ PyTensor implements the :func:`pytensor.gradient.jacobian` macro that does all
 that is needed to compute the Jacobian. The following text explains how
 to do it manually.
 
-Using Scan
-----------
+Computing one row at a time
+---------------------------
 
-In order to manually compute the Jacobian of some function ``y`` with
-respect to some parameter ``x`` we can use `scan`.
-In this case, we loop over the entries in ``y`` and compute the gradient of
-``y[i]`` with respect to ``x``.
-
-.. note::
-
-    `scan` is a generic op in PyTensor that allows writing in a symbolic
-    manner all kinds of recurrent equations. While creating
-    symbolic loops (and optimizing them for performance) is a hard task,
-    efforts are being made to improving the performance of `scan`.
+Each row of the Jacobian is the gradient of one element of ``y`` with
+respect to ``x``. The rows are independent, so we can use
+:func:`pytensor.looping.map` to compute and stack them.
 
 >>> import pytensor
 >>> import pytensor.tensor as pt
->>> x = pt.dvector('x')
+>>> x = pt.dvector("x")
 >>> y = x ** 2
->>> J, updates = pytensor.scan(lambda i, y, x : pt.grad(y[i], x), sequences=pt.arange(y.shape[0]), non_sequences=[y, x])
->>> f = pytensor.function([x], J, updates=updates)
+
+>>> def jacobian_row(i):
+...     return pt.grad(y[i], x)
+
+>>> J = pytensor.looping.map(jacobian_row, pt.arange(y.shape[0]))
+>>> f = pytensor.function([x], J)
 >>> f([4, 4])
-array([[ 8.,  0.],
-       [ 0.,  8.]])
+array([[8., 0.],
+       [0., 8.]])
 
-This code generates a sequence of integers from ``0`` to
-``y.shape[0]`` using `pt.arange`. Then it loops through this sequence, and
-at each step, computes the gradient of element ``y[i]`` with respect to
-``x``. `scan` automatically concatenates all these rows, generating a
-matrix which corresponds to the Jacobian.
-
-.. note::
-    There are some pitfalls to be aware of regarding `pt.grad`. One of them is that you
-    cannot re-write the above expression of the Jacobian as
-    ``pytensor.scan(lambda y_i,x: pt.grad(y_i,x), sequences=y, non_sequences=x)``,
-    even though from the documentation of scan this
-    seems possible. The reason is that ``y_i`` will not be a function of
-    ``x`` anymore, while ``y[i]`` still is.
+Why iterate over indices? Inside the step, ``y[i]`` is still an expression
+that depends on ``x``. If you passed ``xs=y``, the step would receive a
+placeholder for one element. Differentiating that placeholder with
+respect to ``x`` would lose the connection to the original graph.
 
 
 Using automatic vectorization
@@ -235,9 +222,9 @@ you need to do something similar to this:
 >>> x = pt.dvector('x')
 >>> y = pt.dot(x, W)
 >>> JV = pytensor.gradient.pushforward(y, W, V)
->>> f = pytensor.function([W, V, x], JV)
->>> f([[1, 1], [1, 1]], [[2, 2], [2, 2]], [0,1])
-array([ 2.,  2.])
+>>> f = pytensor.function([V, x], JV)
+>>> f([[2, 2], [2, 2]], [0, 1])
+array([2., 2.])
 
 By default, the pushforward is implemented as a double application of the pullback
 (see `reference <https://j-towns.github.io/2017/06/12/A-new-trick.html>`_).
@@ -246,13 +233,13 @@ However, PyTensor may sometimes fail to prune dead branches or fuse common expre
 such as Scan and OpFromGraph, that would be more easily avoidable in a direct implentation of the pushforward.
 
 When this is a concern, it is possible to force `pushforward` to use the specialized `Op.pushforward` methods by passing
-`use_op_pushforward=True`. Note that this will fail if the graph contains `Op`s that don't implement this method.
+`use_op_pushforward=True`. Note that this will fail if the graph contains Ops that don't implement this method.
 
 
 >>> JV = pytensor.gradient.pushforward(y, W, V, use_op_pushforward=True)
 >>> f = pytensor.function([W, V, x], JV)
 >>> f([[1, 1], [1, 1]], [[2, 2], [2, 2]], [0,1])
-array([ 2.,  2.])
+array([2., 2.])
 
 
 Pullback (vector-Jacobian product)
@@ -270,8 +257,8 @@ f(x)}{\partial x}`. The pullback is also supported for generic tensors
 >>> VJ = pytensor.gradient.pullback(y, W, v)
 >>> f = pytensor.function([v,x], VJ)
 >>> f([2, 2], [0, 1])
-array([[ 0.,  0.],
-       [ 2.,  2.]])
+array([[0., 0.],
+       [2., 2.]])
 
 .. note::
 
@@ -301,7 +288,7 @@ Hence, we suggest profiling the methods before using either one of the two:
 >>> vH = pt.grad(pt.sum(gy * v), x)
 >>> f = pytensor.function([x, v], vH)
 >>> f([4, 4], [2, 2])
-array([ 4.,  4.])
+array([4., 4.])
 
 
 or, making use of the pushforward:
@@ -313,7 +300,7 @@ or, making use of the pushforward:
 >>> Hv = pytensor.gradient.pushforward(gy, x, v)
 >>> f = pytensor.function([x, v], Hv)
 >>> f([4, 4], [2, 2])
-array([ 4.,  4.])
+array([4., 4.])
 
 There is a builtin helper that uses the first method
 
@@ -323,7 +310,7 @@ There is a builtin helper that uses the first method
 >>> Hv = pytensor.gradient.hessian_vector_product(y, x, v)
 >>> f = pytensor.function([x, v], Hv)
 >>> f([4, 4], [2, 2])
-array([ 4.,  4.])
+array([4., 4.])
 
 
 Final Pointers

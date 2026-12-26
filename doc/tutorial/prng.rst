@@ -432,58 +432,46 @@ An alternative approach is to define separate rng variables for each Random Vari
 Random variables in inner graphs
 ================================
 
-Scan
-----
+.. _looping_rng:
 
-Scan works very similar to a function (that is called repeatedly inside an outer scope).
+Random draws in a loop
+----------------------
 
-This means that random variables will always return the same output unless the RNG state is threaded across iterations.
-If we use an RNG as a non-sequence (i.e. the same value is passed to every iteration), every step sees the same state
-and produces the same draw:
+A random draw consumes a generator state and returns a new one. If every
+iteration starts from the same state, every iteration returns the same
+sample. Here the step captures ``rng`` and discards the next state.
 
 >>> rng = pt.random.shared_rng(seed=123, name="rng")
 
->>> def constant_step(rng):
-...     _, x = rng.normal()
-...     return x
+>>> def repeat(_, x):
+...     _, sample = rng.normal()
+...     return None, sample
 
->>> draws = pytensor.scan(
-...     fn=constant_step,
-...     outputs_info=[None],
-...     non_sequences=[rng],
-...     n_steps=5,
-...     strict=True,
-...     return_updates=False,
-... )
-
+>>> _, draws = pytensor.loop(repeat, init=None, length=3)
 >>> f = pytensor.function([], draws)
->>> f(), f()
-(array([-0.98912135, -0.98912135, -0.98912135, -0.98912135, -0.98912135]), array([-0.98912135, -0.98912135, -0.98912135, -0.98912135, -0.98912135]))
+>>> f()
+array([-0.98912135, -0.98912135, -0.98912135])
 
-To get different draws at each step, the RNG should be passed as a recurrent state via ``outputs_info``.
-The step function receives the current RNG, uses it for draws, and returns the updated RNG alongside the output.
-The final RNG state can then be used to build the update dictionary for the outer function.
+To advance the generator between steps, put it in the carry and
+return the next state in the first position. Collect the samples in
+the second position.
 
->>> rng = pt.random.shared_rng(np.random.default_rng(123))
+>>> def draw(state, _):
+...     next_state, sample = state.normal()
+...     return next_state, sample
 
->>> def random_step(rng):
-...     next_rng, x = rng.normal()
-...     return x, next_rng
+>>> final_rng, draws = pytensor.loop(draw, init=rng, length=3)
 
->>> draws, final_rng = pytensor.scan(
-...     fn=random_step,
-...     outputs_info=[None, rng],
-...     n_steps=5,
-...     return_updates=False,
-... )
+To advance it between calls, update the shared generator with the
+final carry. The second call continues where the first one stopped.
 
 >>> f = pytensor.function([], draws, updates={rng: final_rng})
->>> f(), f()
-(array([-0.98912135, -0.36778665,  1.28792526,  0.19397442,  0.9202309 ]), array([ 0.57710379, -0.63646365,  0.54195222, -0.31659545, -0.32238912]))
+>>> f()
+array([-0.98912135, -0.36778665,  1.28792526])
+>>> f()
+array([0.19397442, 0.9202309 , 0.57710379])
 
-.. note::
-
-    Due to a current limitation, only the last RNG state is returned by Scan. This is unlike TensorVariables in outputs_info for which all intermediate states are returned.
+See :ref:`lib_looping` for more on the carry and collected outputs.
 
 
 OpFromGraph
@@ -529,8 +517,8 @@ NumPy random generators can be natively used with the Numba backend.
  ├─ [] [id B] <Vector(int64, shape=(0,))>
  ├─ randomstate_rng [id C] <RandomGeneratorType>
  ├─ NoneConst{None} [id D] <NoneTypeT>
- ├─ 0.0 [id E] <Scalar(float32, shape=())>
- └─ 1.0 [id F] <Scalar(float32, shape=())>
+ ├─ 0.0 [id E] <Scalar(float64, shape=())>
+ └─ 1.0 [id F] <Scalar(float64, shape=())>
 [normal_rv{"(),()->()"}].0 [id A] <RandomGeneratorType> 0
  └─ ···
 <BLANKLINE>
@@ -538,10 +526,10 @@ Inner graphs:
 <BLANKLINE>
 [normal_rv{"(),()->()"}] [id A]
  ← normal_rv{"(),()->()"}.0 [id G] <RandomGeneratorType>
-    ├─ *1-<RandomGeneratorType> [id H] <RandomGeneratorType>
-    ├─ *2-<NoneTypeT> [id I] <NoneTypeT>
-    ├─ *3-<Scalar(float32, shape=())> [id J] <Scalar(float32, shape=())>
-    └─ *4-<Scalar(float32, shape=())> [id K] <Scalar(float32, shape=())>
+    ├─ i1 [id H] <RandomGeneratorType>
+    ├─ i2 [id I] <NoneTypeT>
+    ├─ i3 [id J] <Scalar(float64, shape=())>
+    └─ i4 [id K] <Scalar(float64, shape=())>
  ← normal_rv{"(),()->()"}.1 [id G] <Scalar(float64, shape=())>
     └─ ···
 
@@ -570,31 +558,31 @@ In general, update rules are still respected, but they won't update/rely on the 
 uniform_rv{"(),()->()"}.1 [id A] <Scalar(float64, shape=())> 0
  ├─ RNG(Generator(PCG64)) [id B] <RandomGeneratorType>
  ├─ NoneConst{None} [id C] <NoneTypeT>
- ├─ 0.0 [id D] <Scalar(float32, shape=())>
- └─ 1.0 [id E] <Scalar(float32, shape=())>
+ ├─ 0.0 [id D] <Scalar(float64, shape=())>
+ └─ 1.0 [id E] <Scalar(float64, shape=())>
 uniform_rv{"(),()->()"}.0 [id A] <RandomGeneratorType> 0
  └─ ···
 
->>> print(jax_fn(), jax_fn())
-[Array(0.89545652, dtype=float64)] [Array(0.38045988, dtype=float64)]
+Resetting the original NumPy generator leaves the compiled JAX function's
+stream of draws unchanged. In particular, it does not replay the first draw.
 
->>> rng.set_value(np.random.default_rng(123))  # No effect on the jax evaluation
->>> print(jax_fn(), jax_fn())
-[Array(0.98049127, dtype=float64)] [Array(0.39260106, dtype=float64)]
+>>> first, = jax_fn()
+>>> rng.set_value(np.random.default_rng(123))
+>>> second, = jax_fn()
+>>> bool(first != second)
+True
 
->>> [jax_rng] = jax_fn.input_storage[0].storage
->>> jax_rng  # doctest: +NORMALIZE_WHITESPACE
-{'bit_generator': Array(1, dtype=int64, weak_type=True),
- 'has_uint32': Array(0, dtype=int64, weak_type=True),
- 'jax_state': Array([4091271363, 1319784711], dtype=uint32),
- 'state': {'inc': Array(651939783, dtype=uint32),
-  'state': Array(1542324465, dtype=uint32)},
- 'uinteger': Array(0, dtype=int64, weak_type=True)}
+To replay a draw, reset the JAX key stored in the compiled function.
+The exact numbers depend on the JAX version and configuration.
 
 >>> [jax_rng] = jax_fn.input_storage[0].storage
 >>> jax_rng["jax_state"] = jax.random.PRNGKey(0)
->>> print(jax_fn(), jax_fn())
-[Array(0.08062437, dtype=float64)] [Array(0.67119299, dtype=float64)]
+>>> draw, = jax_fn()
+>>> [jax_rng] = jax_fn.input_storage[0].storage
+>>> jax_rng["jax_state"] = jax.random.PRNGKey(0)
+>>> replay, = jax_fn()
+>>> bool(draw == replay)
+True
 
 PyTensor could provide shared JAX-like RNGs and allow RandomVariables to accept them,
 but that would break the spirit of one graph `->` multiple backends.

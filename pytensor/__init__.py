@@ -34,6 +34,7 @@ import pytensor.ifelse
 from pytensor.conditional import ifelse
 from pytensor.scan.basic import scan
 from pytensor.scan.views import map
+from pytensor.looping import loop
 from pytensor.compile.builders import OpFromGraph
 import pytensor.compile.rewriting  # register OpFromGraph rewrites in optdb
 from pytensor.link.jax.ops import wrap_jax

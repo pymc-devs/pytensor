@@ -27,9 +27,8 @@ of using ``scan`` over `for` loops in python (among others) are:
 * there exist a bunch of optimizations that help re-write your loop
   such that less memory is used and that it runs faster
 
-The Scan Op should typically be used by calling any of the following
-functions: ``scan()``, ``map()``, ``reduce()``, ``foldl()``,
-``foldr()``.
+Use :func:`pytensor.loop` to build a Scan Op. The legacy ``scan``, ``map``,
+``reduce``, ``foldl``, ``foldr`` and ``filter`` helpers are deprecated.
 
 """
 

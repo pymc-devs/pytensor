@@ -1,13 +1,9 @@
-"""This module provides a convenient constructor for the `Scan` `Op`."""
+"""Deprecated helpers for building loops. Use :func:`pytensor.loop` instead."""
 
-import logging
-
-from pytensor.scan import scan
+from pytensor.scan.basic import _deprecated_scan, _scan
 
 
-_logger = logging.getLogger("pytensor.scan.views")
-
-
+@_deprecated_scan("pytensor.map", replacement="pytensor.looping.map")
 def map(
     fn,
     sequences,
@@ -19,6 +15,11 @@ def map(
     return_updates=True,
 ):
     """Construct a `Scan` `Op` that functions like `map`.
+
+    .. warning::
+
+        This function is deprecated. Use :func:`pytensor.looping.map` for
+        independent slices or :func:`pytensor.loop` for recurrent state.
 
     Parameters
     ----------
@@ -42,7 +43,7 @@ def map(
         See ``scan``.
 
     """
-    return scan(
+    return _scan(
         fn=fn,
         sequences=sequences,
         outputs_info=[],
@@ -55,6 +56,7 @@ def map(
     )
 
 
+@_deprecated_scan("pytensor.scan.reduce")
 def reduce(
     fn,
     sequences,
@@ -91,7 +93,7 @@ def reduce(
         See ``scan``.
 
     """
-    rval = scan(
+    rval = _scan(
         fn=fn,
         sequences=sequences,
         outputs_info=outputs_info,
@@ -114,6 +116,10 @@ def reduce(
             return rval[-1]
 
 
+_reduce = reduce.__wrapped__
+
+
+@_deprecated_scan("pytensor.scan.foldl")
 def foldl(
     fn,
     sequences,
@@ -145,7 +151,7 @@ def foldl(
         See ``scan``.
 
     """
-    return reduce(
+    return _reduce(
         fn=fn,
         sequences=sequences,
         outputs_info=outputs_info,
@@ -157,6 +163,7 @@ def foldl(
     )
 
 
+@_deprecated_scan("pytensor.scan.foldr")
 def foldr(
     fn,
     sequences,
@@ -188,7 +195,7 @@ def foldr(
         See ``scan``.
 
     """
-    return reduce(
+    return _reduce(
         fn=fn,
         sequences=sequences,
         outputs_info=outputs_info,
@@ -200,6 +207,7 @@ def foldr(
     )
 
 
+@_deprecated_scan("pytensor.scan.views.filter")
 def filter(
     fn,
     sequences,
@@ -231,7 +239,7 @@ def filter(
     each mask will be applied to its corresponding sequence. If it returns a single mask,
     that mask will be broadcast to all sequences.
     """
-    mask, _ = scan(
+    mask, _ = _scan(
         fn=fn,
         sequences=sequences,
         outputs_info=None,

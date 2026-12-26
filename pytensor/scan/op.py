@@ -879,7 +879,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         truncate_gradient: int = -1,
         name: str | None = None,
         profile: str | bool | None = None,
-        allow_gc: bool = True,
+        allow_gc: bool | None = None,
         strict: bool = True,
     ):
         r"""
@@ -963,7 +963,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         self.truncate_gradient = truncate_gradient
         self.name = name
         self.profile = profile
-        self.allow_gc = allow_gc
+        self.allow_gc = config.scan__allow_gc if allow_gc is None else allow_gc
         self.strict = strict
         self.mode = mode
 
@@ -3568,12 +3568,9 @@ def profile_printer(
         for (fgraph, node), v in apply_time.items():
             if isinstance(node.op, Scan) and not node.op.fn.profile:
                 print(
-                    "  One scan node do not have its inner profile enabled. "
-                    "If you enable PyTensor profiler with "
-                    "'pytensor.function(..., profile=True)', you must manually"
-                    " enable the profiling for each scan too: "
-                    "'pytensor.scan(...,profile=True)'."
-                    " Or use PyTensor flag 'profile=True'.",
+                    "  Inner profiling is disabled for this Scan. "
+                    "Set pytensor.config.profile = True before compiling "
+                    "to profile the inner graphs of all loops.",
                     file=file,
                 )
             elif isinstance(node.op, Scan) and node.op.fn.profile:
