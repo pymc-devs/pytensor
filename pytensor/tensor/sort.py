@@ -243,15 +243,14 @@ def argsort(
 
     Examples
     --------
-    Use the indices to reorder readings by their timestamps.
+    Find the indices that put the values in ascending order.
 
     .. testcode::
 
         import pytensor.tensor as pt
 
-        time_order = pt.argsort([30, 10, 20])
-        readings = pt.as_tensor_variable([8, 3, 2])
-        assert readings[time_order].eval().tolist() == [3, 2, 8]
+        indices = pt.argsort([30, 10, 20])
+        assert indices.eval().tolist() == [1, 2, 0]
     """
     kind = _parse_sort_args(kind, order, stable)
     a = as_tensor_variable(a)
