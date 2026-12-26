@@ -594,8 +594,14 @@ which types can represent their values. See :attr:`config.cast_policy`.
        :noindex:
     .. method:: sort(self, axis=-1, kind='quicksort', order=None)
        :noindex:
+
+       See :func:`sort`.
+
     .. method:: argsort(self, axis=-1, kind='quicksort', order=None)
        :noindex:
+
+       See :func:`argsort`.
+
     .. method:: clip(self, a_min, a_max) with a_min <= a_max
     .. method:: conf()
     .. method:: repeat(repeats, axis=None)
@@ -676,6 +682,13 @@ dimensions, see :meth:`_tensor_py_operators.dimshuffle`.
         equal to both.
 
 .. autofunction:: roll
+
+Sorting
+=======
+
+.. autofunction:: sort
+
+.. autofunction:: argsort
 
 Creating Tensors
 ================
