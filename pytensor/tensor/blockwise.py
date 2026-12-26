@@ -215,6 +215,9 @@ class Blockwise(COp):
                 )
 
         self.core_op = core_op
+        self._output_type_depends_on_input_value = (
+            core_op._output_type_depends_on_input_value
+        )
         self.signature = signature
         self.name = name
         self.inputs_sig, self.outputs_sig = _parse_gufunc_signature(signature)
@@ -239,9 +242,11 @@ class Blockwise(COp):
         """The variables the core op is applied to for the batched `inputs`, and
         the new variables among them that stand for the batched ones.
 
-        Each input becomes a new variable of its core type. With
-        `propagate_unbatched_core_inputs`, an input whose batch axes are all
-        broadcastable is used itself, without them, instead. For example, with
+        By default each input becomes a new variable of its core type. If the
+        output type depends on input values, scalar inputs shared across all
+        batches are passed through with their batch axes removed. With
+        `propagate_unbatched_core_inputs`, this applies to every input whose
+        batch axes are all broadcastable. For example, with
         signature "(m),(m)->()", inputs of shapes (5, 3) and (1, 3) give a new
         variable of shape (3,) and the second input squeezed to shape (3,).
 
@@ -259,9 +264,10 @@ class Blockwise(COp):
             inp_ndim = inp.type.ndim
             batch_ndim = inp_ndim - len(sig)
             core_shape = inp.type.shape[batch_ndim:]
-            if propagate_unbatched_core_inputs and all(
-                inp.type.broadcastable[:batch_ndim]
-            ):
+            if (
+                propagate_unbatched_core_inputs
+                or (not sig and self._output_type_depends_on_input_value)
+            ) and all(inp.type.broadcastable[:batch_ndim]):
                 core_inputs.append(_squeeze_left(inp, batch_ndim))
             else:
                 dummy_inp = tensor(dtype=inp.type.dtype, shape=core_shape)

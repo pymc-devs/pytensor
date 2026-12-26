@@ -5,12 +5,17 @@ import numpy as np
 from numpy import convolve as numpy_convolve
 
 from pytensor.gradient import disconnected_type
-from pytensor.graph import Apply, Constant
+from pytensor.graph import Apply, Variable
 from pytensor.graph.op import Op
 from pytensor.link.c.op import COp
 from pytensor.scalar import as_scalar
 from pytensor.scalar.basic import upcast
-from pytensor.tensor.basic import as_tensor_variable, join, zeros
+from pytensor.tensor.basic import (
+    as_tensor_variable,
+    get_scalar_constant_value,
+    join,
+    zeros,
+)
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.math import maximum, minimum, switch
 from pytensor.tensor.pad import pad
@@ -29,6 +34,7 @@ if TYPE_CHECKING:
 
 
 class AbstractConvolveNd:
+    _output_type_depends_on_input_value = True
     __props__ = ()
     ndim: int
 
@@ -53,13 +59,10 @@ class AbstractConvolveNd:
         if not full_mode.dtype == "bool":
             raise ValueError("Convolution full_mode flag must be a boolean type")
 
-        match full_mode:
-            case Constant():
-                static_mode = "full" if full_mode.data else "valid"
-            case _:
-                static_mode = None
-
-        if static_mode is None:
+        static_full_mode = get_scalar_constant_value(
+            full_mode, elemwise=False, raise_not_constant=False
+        )
+        if isinstance(static_full_mode, Variable):
             out_shape = (None,) * ndim
         else:
             out_shape = []
@@ -67,7 +70,7 @@ class AbstractConvolveNd:
             for n, k in zip(in1.type.shape, in2.type.shape):
                 if n is None or k is None:
                     out_shape.append(None)
-                elif static_mode == "full":
+                elif static_full_mode:
                     out_shape.append(
                         n + k - 1,
                     )

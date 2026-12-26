@@ -45,32 +45,40 @@ def test_convolve1d_benchmark_numba(batch, convolve_mode, benchmark):
     )
 
 
-def _test_convolve1d_grad_benchmark(mode, convolve_mode, benchmark):
-    # Use None core shape so PyTensor doesn't know which mode to use until runtime.
-    larger = matrix("larger", shape=(8, None))
-    smaller = matrix("smaller", shape=(8, None))
-    grad_wrt_smaller = grad(
-        convolve1d(larger, smaller, mode=convolve_mode).sum(), wrt=smaller
+def _test_convolve1d_grad_benchmark(mode, convolve_mode, order, benchmark):
+    n_channels, n_dates, n_lags = 8, 156, 12
+    # Keep both core lengths dynamic so the valid pullback must choose its mode at runtime.
+    signal = matrix("signal", shape=(n_channels, None))
+    kernel = matrix("kernel", shape=(n_channels, None))
+    convolved = convolve1d(signal, kernel, mode=convolve_mode)
+    # Squaring makes the upstream gradient depend on the forward convolution.
+    loss = (convolved**2).sum()
+    fn = function(
+        [signal, kernel], [loss, grad(loss, kernel)], trust_input=True, mode=mode
     )
 
-    fn = function([larger, smaller], grad_wrt_smaller, trust_input=True, mode=mode)
-
-    rng = np.random.default_rng([119, mode == "full"])
-    test_larger = rng.normal(size=(8, 1024)).astype(larger.type.dtype)
-    test_smaller = rng.normal(size=(8, 16)).astype(smaller.type.dtype)
-    fn(test_larger, test_smaller)  # JIT compile for JIT backends
-    benchmark(fn, test_larger, test_smaller)
+    # Mimic left-padded adstock inputs. Date-major data gives strided channel rows.
+    rng = np.random.default_rng([119, convolve_mode == "full"])
+    test_signal = rng.normal(size=(n_channels, n_dates + n_lags - 1)).astype(
+        signal.dtype, order=order
+    )
+    test_signal[:, : n_lags - 1] = 0
+    test_kernel = rng.normal(size=(n_channels, n_lags)).astype(kernel.dtype)
+    fn(test_signal, test_kernel)  # JIT compile for JIT backends
+    benchmark(fn, test_signal, test_kernel)
 
 
 @pytest.mark.parametrize("convolve_mode", ["full", "valid"])
-def test_convolve1d_grad_benchmark_c(convolve_mode, benchmark):
+@pytest.mark.parametrize("order", ["C", "F"], ids=["contiguous", "strided"])
+def test_convolve1d_grad_benchmark_c(convolve_mode, order, benchmark):
     _test_convolve1d_grad_benchmark(
-        mode="CVM", convolve_mode=convolve_mode, benchmark=benchmark
+        mode="CVM", convolve_mode=convolve_mode, order=order, benchmark=benchmark
     )
 
 
 @pytest.mark.parametrize("convolve_mode", ["full", "valid"])
-def test_convolve1d_grad_benchmark_numba(convolve_mode, benchmark):
+@pytest.mark.parametrize("order", ["C", "F"], ids=["contiguous", "strided"])
+def test_convolve1d_grad_benchmark_numba(convolve_mode, order, benchmark):
     _test_convolve1d_grad_benchmark(
-        mode="NUMBA", convolve_mode=convolve_mode, benchmark=benchmark
+        mode="NUMBA", convolve_mode=convolve_mode, order=order, benchmark=benchmark
     )
