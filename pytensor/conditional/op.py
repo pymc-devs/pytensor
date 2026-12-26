@@ -392,37 +392,49 @@ def ifelse(
     else_branch: Any | Sequence[Any],
     name: str | None = None,
 ) -> Variable | Sequence[Variable]:
-    """Construct a graph for an ``if`` statement.
+    """Select an entire branch using a scalar condition.
+
+    Both branches are built symbolically. Whether evaluation skips work on the
+    unselected branch depends on the compilation mode; see :ref:`tutconditions`.
 
     Parameters
     ----------
-    condition
-        `condition` should be a tensor scalar representing the condition.
-        If it evaluates to ``0`` it corresponds to ``False``, anything else
-        stands for ``True``.
-
-    then_branch
-        A single variable or a list of variables that the
-        function should return as the output if `condition` evaluates to
-        true. The number of variables should match those in the
-        `else_branch`, as well as the dtypes and numbers of dimensions of each
-        tensor.
-
-    else_branch
-        A single variable or a list of variables that the function should
-        return as the output if `condition` evaluates to false. The number of
-        variables should match those in `then_branch`, as well as the dtypes
-        and numbers of dimensions of each tensor.
+    condition : tensor_like
+        Scalar condition. Zero selects ``else_branch``; nonzero selects
+        ``then_branch``.
+    then_branch, else_branch : value or list or tuple of values
+        Values to return for the true and false cases, respectively. Each value
+        must be symbolic or convertible to a symbolic variable. Both branches
+        must provide the same number of values. Corresponding tensors must have
+        the same dtype and number of dimensions, but their sizes can differ.
+    name : str, optional
+        Name shown for the conditional in graph displays.
 
     Returns
     -------
-        A sequence of variables or a single variable, depending on the
-        nature of `then_branch` and `else_branch`.  More exactly, if
-        `then_branch` and `else_branch` is are single variables, then
-        the return variable will also be a single variable; otherwise, it will
-        be a sequence. The value returned correspond to either the values in
-        the `then_branch` or in the `else_branch` depending on the value of
-        `condition`.
+    selected : Variable or list of Variable or tuple of Variable
+        Values from the selected branch. Return a list if ``then_branch`` is
+        a plain list, a tuple if it is a tuple or a list subclass, and a
+        single variable otherwise.
+
+    See Also
+    --------
+    pytensor.tensor.switch : Select elementwise between two tensors.
+
+    Examples
+    --------
+    Use a scalar flag to choose between the means of two sets of readings.
+
+    .. testcode::
+
+        import pytensor.tensor as pt
+        from pytensor.conditional import ifelse
+
+        use_recent = pt.scalar("use_recent", dtype="bool")
+        selected = ifelse(use_recent, pt.mean([12, 14]), pt.mean([8, 12]))
+
+        assert selected.eval({use_recent: True}).item() == 13.0
+        assert selected.eval({use_recent: False}).item() == 10.0
     """
 
     rval_type = None
