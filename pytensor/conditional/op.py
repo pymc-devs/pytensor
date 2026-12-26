@@ -423,20 +423,18 @@ def ifelse(
 
     Examples
     --------
-    Use a scalar flag to choose between measured and fallback values.
+    Use a scalar flag to choose between the means of two sets of readings.
 
     .. testcode::
 
         import pytensor.tensor as pt
         from pytensor.conditional import ifelse
 
-        use_measured = pt.scalar("use_measured", dtype="bool")
-        measured = pt.as_tensor_variable([12, 14])
-        fallback = pt.as_tensor_variable([10, 10])
-        selected = ifelse(use_measured, measured, fallback)
+        use_recent = pt.scalar("use_recent", dtype="bool")
+        selected = ifelse(use_recent, pt.mean([12, 14]), pt.mean([8, 12]))
 
-        assert selected.eval({use_measured: True}).tolist() == [12, 14]
-        assert selected.eval({use_measured: False}).tolist() == [10, 10]
+        assert selected.eval({use_recent: True}).item() == 13.0
+        assert selected.eval({use_recent: False}).item() == 10.0
     """
 
     rval_type = None
