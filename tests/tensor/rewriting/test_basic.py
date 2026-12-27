@@ -65,6 +65,7 @@ from pytensor.tensor.rewriting.basic import (
     assert_op,
     local_alloc_sink_dimshuffle,
     local_merge_alloc,
+    local_switch_factor_elemwise,
     local_useless_alloc,
     local_useless_elemwise,
     topo_constant_folding,
@@ -109,7 +110,7 @@ from pytensor.tensor.type import (
     vector,
 )
 from tests import unittest_tools as utt
-from tests.unittest_tools import assert_equal_computations
+from tests.unittest_tools import RewriteTester, assert_equal_computations
 
 
 rewrite_mode = config.mode
@@ -1138,6 +1139,105 @@ class TestLocalMergeSwitchSameCond:
         s3 = pt.switch(c, u, v)
         g = rewrite(FunctionGraph([*mats, u, v], [op(s1, s2, s3)]))
         assert debugprint(g, file="str").count("Switch") == 1
+
+
+def test_switch_factor_elemwise():
+    include = (
+        "canonicalize",
+        "stabilize",
+        "specialize",
+        "local_switch_factor_elemwise",
+    )
+    condition = pt.vector("condition", dtype="bool")
+    left = pt.dvector("left")
+    right = pt.dvector("right")
+    scale = pt.dvector("scale", shape=(1,))
+    outputs = [
+        pt.switch(condition, -softplus(left), -softplus(right)),
+        pt.switch(condition, scale * left, scale * right),
+    ]
+    result = RewriteTester([condition, left, right, scale], outputs, include=include)
+    selected = pt.switch(condition, left, right)
+    result.assert_graph(-softplus(selected), scale * selected, strict_dtype=True)
+    result.assert_eval(
+        [True, False, True, False],
+        [-1000.0, np.nan, np.inf, np.nan],
+        [np.nan, 40.0, np.nan, -40.0],
+        [2.0],
+    )
+
+    x = pt.fvector("x")
+    y = pt.fvector("y")
+    z = pt.dvector("z")
+    left, right = softplus(x), softplus(y)
+    shared_branch = pt.switch(condition, left, right)
+    mixed_input_dtypes = pt.switch(condition, exp(x), exp(z))
+    two_differing_inputs = pt.switch(condition, x - y, y - x)
+    unchanged = [
+        shared_branch,
+        right,  # The right branch is also used as a graph output.
+        mixed_input_dtypes,
+        two_differing_inputs,
+    ]
+    result = RewriteTester(
+        [condition, x, y, z],
+        unchanged,
+        include=None,
+        custom_rewrite=local_switch_factor_elemwise,
+    )
+    result.assert_graph(*unchanged, strict_dtype=True)
+
+    # Specialization moves each exp inside its Alloc, and the switch broadcasts
+    # the scalar results. Factoring would evaluate exp once per mask element.
+    mask = pt.vector("mask", dtype="bool", shape=(8,))
+    a, b = pt.dscalars("a", "b")
+    allocated = pt.switch(mask, exp(pt.alloc(a, 8)), exp(pt.alloc(b, 8)))
+    result = RewriteTester([mask, a, b], [allocated], include=include)
+    result.assert_graph(pt.switch(mask, exp(a[None]), exp(b[None])), strict_dtype=True)
+    result.assert_eval([True, False] * 4, 1.5, -0.5)
+
+
+def test_switch_factor_elemwise_triangular_logp_and_gradient():
+    value, mode = pt.dvectors("value", "mode")
+    zero, one, two = (np.array([constant], dtype="float64") for constant in (0, 1, 2))
+    valid = (value >= zero) & (value <= one)
+    lower = value < mode
+    left = two * value / mode
+    right = two * (one - value) / (one - mode)
+    logp = pt.switch(
+        valid, pt.switch(lower, log(left), log(right)), np.array([-np.inf])
+    )
+
+    # Differentiate the piecewise logs before factoring. The mode gradient
+    # can cancel the distance that vanishes at each endpoint.
+    grad = pytensor.grad(logp.sum(), mode)
+    result = RewriteTester(
+        [value, mode],
+        [logp, grad],
+        include=(
+            "canonicalize",
+            "stabilize",
+            "specialize",
+            "local_switch_factor_elemwise",
+        ),
+    )
+    expected_logp = pt.switch(
+        valid, log(pt.switch(lower, left, right)), np.array([-np.inf])
+    )
+    left_grad = pt.switch(valid, pt.reciprocal(mode), zero)
+    right_grad = pt.switch(valid, pt.reciprocal(one - mode), zero)
+    expected_grad = pt.switch(lower, zero, right_grad) - pt.switch(
+        lower, left_grad, zero
+    )
+    result.assert_graph(expected_logp, expected_grad, strict_dtype=True)
+    np.testing.assert_allclose(
+        result.rewr_fn([-0.1, 0, 0.2, 0.6, 1, 1.1], [0.4] * 6),
+        [
+            [-np.inf, -np.inf, 0, np.log(4 / 3), -np.inf, -np.inf],
+            [0, -2.5, -2.5, 5 / 3, 5 / 3, 0],
+        ],
+        atol=0,
+    )
 
 
 class TestLocalOptAlloc:
