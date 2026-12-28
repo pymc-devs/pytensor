@@ -13,9 +13,10 @@ from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import (
     copy_stack_trace,
     dfs_rewriter,
-    in2out,
+    graph_rewriter,
     node_rewriter,
 )
+from pytensor.graph.traversal import apply_ancestors
 from pytensor.raise_op import Assert
 from pytensor.scalar import Add, ScalarConstant, ScalarMinimum, Sub
 from pytensor.scalar import constant as scalar_constant
@@ -2055,85 +2056,117 @@ def merge_two_slices(fgraph, slice1, len1, slice2, len2, allow_symbolic_refs=Tru
         return slice(start, stop, step)
 
 
+@graph_rewriter
+def serialize_increments(fgraph, inc_node=None):
+    """Turn a sum of indexed increments into a chain of updates.
+
+    (x + a[i].inc(u)) + b[j].inc(v)
+    -> add(x, a, b)[i].inc(u)[j].inc(v)
+
+    When an expression reads many entries of a vector as separate scalars,
+    autodiff can accumulate their gradients in a long chain of binary Adds.
+    Each contribution increments one entry of a zero vector.
+
+    Rewriting one Add at a time moves earlier increments through
+    every subsequent Add, requiring quadratically many graph replacements.
+    The graph pass follows consumers to the last compatible Add and replaces
+    the whole sum once.
+
+    When `inc_node` is provided, restrict the search to the sum consuming
+    the given increment.
+    """
+    seen = set()
+
+    def last_add(inc):
+        """Follow single-use outputs to the last Add that can absorb this increment."""
+        if inc.op.set_instead_of_inc:
+            return None
+
+        out = inc.outputs[0]
+        while len(clients := fgraph.clients[out]) == 1:
+            client, _ = clients[0]
+            if not (client.op == add and out.type.is_super(client.outputs[0].type)):
+                break
+            if client in seen:
+                return None
+            seen.add(client)
+            out = client.outputs[0]
+
+        return out.owner if out.owner is not inc else None
+
+    def serialize_sum(node):
+        out = node.outputs[0]
+        # Walk right to left so reversing the updates also restores the order
+        # of any existing chain of increments (innermost first).
+        stack = list(node.inputs)
+        bases = []
+        increments = []
+        while stack:
+            var = stack.pop()
+            op = var.owner_op
+            if (
+                op == add
+                and var.type.is_super(out.type)
+                and len(fgraph.clients[var]) == 1
+            ):
+                stack.extend(var.owner.inputs)
+            elif (
+                isinstance(op, IncSubtensor | AdvancedIncSubtensor)
+                and not op.set_instead_of_inc
+                and var.type.is_super(out.type)
+                and len(fgraph.clients[var]) == 1
+            ):
+                increments.append(var.owner)
+                stack.append(var.owner.inputs[0])
+            else:
+                bases.append(var)
+
+        assert increments
+        tip = variadic_add(*reversed(bases))
+        # Flattening can change pairwise promotion. All absorbed Adds already
+        # had the output dtype, so promote their inputs explicitly in that case.
+        if tip.dtype != out.dtype:
+            tip = variadic_add(*(cast(base, out.dtype) for base in reversed(bases)))
+        copy_stack_trace(out, tip)
+        for inc in reversed(increments):
+            tip = inc.op(tip, *inc.inputs[1:])
+            copy_stack_trace([out, inc.outputs[0]], tip)
+        return tip
+
+    if inc_node is not None:
+        last = last_add(inc_node)
+        if last is None:
+            return None
+        return {last.outputs[0]: serialize_sum(last)}
+
+    sums = set()
+    for node in fgraph.apply_nodes:
+        if isinstance(node.op, (IncSubtensor, AdvancedIncSubtensor)):
+            last = last_add(node)
+            if last is not None:
+                sums.add(last)
+
+    if not sums:
+        return None
+
+    # Process consumers before producers. An increment can itself have a
+    # sum as its base, in which case both sums can be serialized together.
+    for node in [n for n in apply_ancestors(fgraph.outputs) if n in sums]:
+        if node in fgraph.apply_nodes:
+            tip = serialize_sum(node)
+            fgraph.replace(node.outputs[0], tip, reason="serialize_increments")
+
+
 @register_canonicalize
-@node_rewriter([add])
+@node_rewriter([IncSubtensor, AdvancedIncSubtensor])
 def local_IncSubtensor_serialize(fgraph, node):
-    """
-    When using Subtensor, gradient graphs can be ugly.
-
-    If we ask for grad(f(a[0]), a), we are going to get something like
-
-        IncSubtensor(Elemwise{second}(a, 0), g(f(a[0])), [0])
-
-    This might be ugly, but at least it's as fast as you could want.
-    If we ask for grad(f(a[0], a[1], a[2]), a), it's much worse...
-
-        Elemwise{Add}
-            IncSubtensor(Elemwise{second}(a, 0), g(f(a[0])), [0])
-            IncSubtensor(Elemwise{second}(a, 0), g(f(a[1])), [1])
-            IncSubtensor(Elemwise{second}(a, 0), g(f(a[2])), [2])
-
-    This is much worse because this time we have to produce 3 matrices
-    the size of 'a', just so we can add them together.
-
-    This Op rearranges IncSubtensor's that all work on the same
-    initial argument (here, Elemwise{second}(a,0)) into a chain.  The
-    advantage of the chain structure is that each one can be optimized
-    later in the pipeline to operate inplace.
-
-    Ideally, the op will do something like this:
-
-    #
-    #  add(x, incsubtensor(b, c), incsubtensor(b, d))
-    #  -> incsubtensor(incsubtensor(add(x,b,b), c), d)
-
-    """
-
-    def movable(i):
-        # Return True iff this is a incsubtensor that we can move
-        return (
-            i.owner
-            and isinstance(
-                i.owner.op,
-                IncSubtensor | AdvancedIncSubtensor,
-            )
-            and i.type.is_super(o_type)
-            and len(fgraph.clients[i]) == 1
-            and not i.owner.op.set_instead_of_inc
-        )
-
-    o_type = node.outputs[0].type
-
-    movable_inputs = [i for i in node.inputs if movable(i)]
-
-    if movable_inputs:
-        new_inputs = [i for i in node.inputs if not movable(i)] + [
-            mi.owner.inputs[0] for mi in movable_inputs
-        ]
-        new_add = variadic_add(*new_inputs)
-        # Copy over stacktrace from original output, as an error
-        # (e.g. an index error) in this add operation should
-        # correspond to an error in the original add operation.
-        copy_stack_trace(node.outputs[0], new_add)
-
-        # stack up the new incsubtensors
-        tip = new_add
-        for mi in movable_inputs:
-            assert o_type.is_super(tip.type)
-            tip = mi.owner.op(tip, *mi.owner.inputs[1:])
-            # Copy over stacktrace from outputs of the original
-            # "movable" operation to the new operation.
-            copy_stack_trace(node.outputs + mi.owner.outputs, tip)
-
-        return [tip]
+    """Catch increments exposed during canonicalization."""
+    return serialize_increments(fgraph, inc_node=node)
 
 
-# We register it in a WalkingGraphRewriter inside the canonizer EQ optimizer.
-# Otherwise in some cases it was making the EQ optimizer use 45. In
-# the WalkingGraphRewriter, the EQ only use 5 passes.
 compile.optdb.register(
     "pre_local_IncSubtensor_serialize",
-    in2out(local_IncSubtensor_serialize),
+    serialize_increments,
     "fast_run",
     # Just before canonizer
     position=0.99,
