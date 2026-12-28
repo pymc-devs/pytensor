@@ -372,13 +372,22 @@ class FunctionGraph(AbstractFunctionGraph):
         import_missing : bool
             Add missing inputs instead of raising an exception.
         """
-        # We import the nodes in topological order. We only are interested in
-        # new nodes, so we use all nodes we know of as inputs to interrupt the toposort
         self_variables = self.variables
         self_clients = self.clients
         self_apply_nodes = self.apply_nodes
         self_inputs = self.inputs
-        for node in toposort(apply_node.outputs, blockers=self_variables):
+
+        new_nodes: Iterable[Apply]
+        # Fast path for the common case of importing a single node.
+        if all(inp.owner is None or inp in self_variables for inp in apply_node.inputs):
+            if apply_node in self_apply_nodes or not apply_node.outputs:
+                # Preserve the slow path's no-op behavior.
+                return None
+            new_nodes = (apply_node,)
+        else:
+            new_nodes = toposort(apply_node.outputs, blockers=self_variables)
+
+        for node in new_nodes:
             if check:
                 for var in node.inputs:
                     if (
