@@ -23,7 +23,7 @@ from pytensor.graph.rewriting.basic import dfs_rewriter
 from pytensor.graph.rewriting.utils import rewrite_graph
 from pytensor.graph.traversal import ancestors
 from pytensor.scan.basic import scan
-from pytensor.scan.op import Scan
+from pytensor.scan.op import Scan, ScanInfo
 from pytensor.scan.rewriting.push_out import scan_push_out_non_seq
 from pytensor.scan.utils import until
 from pytensor.tensor.elemwise import Elemwise
@@ -220,6 +220,35 @@ def test_traced_output_drops_false():
     out = scan(lambda mat: mat, non_sequences=[m], n_steps=0, return_updates=False)
     _, af = make_fgraph(out, inputs=[x])
     assert af.get(out, DIAGONAL) == FactState.UNKNOWN
+
+
+def test_nit_sot_buffer_longer_than_n_steps_is_unknown():
+    """The rows past ``n_steps`` are never written, so the buffer as a whole does not
+    have the facts of the steps."""
+    info = ScanInfo(
+        n_seqs=0,
+        mit_mot_in_slices=(),
+        mit_mot_out_slices=(),
+        mit_sot_in_slices=(),
+        sit_sot_in_slices=(),
+        n_nit_sot=1,
+        n_untraced_sit_sot=0,
+        n_non_seqs=1,
+        as_while=False,
+    )
+    inner_x = pt.matrix("inner_x", shape=(3, 3))
+    scan_op = Scan(inputs=[inner_x], outputs=[inner_x.T], info=info)
+
+    x = pt.matrix("x", shape=(3, 3))
+    n_steps = pt.lscalar("n_steps")
+    nit_sot_size = pt.lscalar("nit_sot_size")
+    pd_x = assume(x, positive_definite=True)
+    exact = scan_op(n_steps, n_steps, pd_x)
+    padded = scan_op(n_steps, nit_sot_size, pd_x)
+    _, af = make_fgraph(exact, padded, inputs=[x, n_steps, nit_sot_size])
+
+    assert af.get(exact, POSITIVE_DEFINITE) == FactState.TRUE
+    assert af.get(padded, POSITIVE_DEFINITE) == FactState.UNKNOWN
 
 
 def test_stacking_drops_whole_tensor_property():

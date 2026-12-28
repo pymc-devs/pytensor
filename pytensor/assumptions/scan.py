@@ -76,6 +76,7 @@ class _ScanOutputFacts(Sequence):
         "_inner_out_from_outer_out",
         "_inner_seqs",
         "_key",
+        "_maybe_padded",
         "_node",
         "_op",
         "_outer_input_of",
@@ -117,6 +118,20 @@ class _ScanOutputFacts(Sequence):
             for inner_iidx in inner_iidxs:
                 self._recurrence_of[inner_inputs[inner_iidx]] = outer_oidx
 
+        # A nit-sot buffer longer than the step count ends in rows the loop never
+        # writes, as `Scan.pullback` emits under ``truncate_gradient``. Sizes count as
+        # equal only when they are the same variable.
+        n_steps = node.inputs[0]
+        self._maybe_padded = {
+            outer_out
+            for outer_out, size in zip(
+                op.outer_nitsot_outs(node.outputs),
+                op.outer_nitsot(node.inputs),
+                strict=True,
+            )
+            if size is not n_steps
+        }
+
     def __len__(self):
         return len(self._node.outputs)
 
@@ -129,6 +144,8 @@ class _ScanOutputFacts(Sequence):
         return state
 
     def _infer_output(self, outer_oidx):
+        if self._node.outputs[outer_oidx] in self._maybe_padded:
+            return FactState.UNKNOWN
         if len(self._inner_out_from_outer_out.get(outer_oidx, ())) != 1:
             return FactState.UNKNOWN
 
