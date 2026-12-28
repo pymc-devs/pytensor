@@ -214,10 +214,15 @@ def push_assumptions_into_scan(fgraph, node):
         for inner_iidx in inner_iidxs:
             source_of[inner_inputs[inner_iidx]] = node.outputs[outer_oidx]
 
+    inner_clients = scan_op.fgraph.clients
     new_facts = {}
     for inner_inp, source in source_of.items():
+        # A marker on an input the body does not use is dead code, and would be
+        # pushed again on every pass.
+        if inner_inp not in inner_clients:
+            continue
         # A stated key is not pushed again, which is what ends the rewrite.
-        stated = _keys_stated_on(inner_inp, scan_op.fgraph.clients)
+        stated = _keys_stated_on(inner_inp, inner_clients)
         facts = {
             key: FactState.TRUE
             for key in _SCAN_KEYS

@@ -399,6 +399,29 @@ def test_outer_assumption_pushed_into_scan_inner_graph():
     rewrite.assert_graph(expected)
 
 
+def test_push_in_skips_inner_input_the_step_does_not_use():
+    Xs = pt.tensor("Xs", shape=(4, 3, 3))
+    unused = pt.matrix("unused", shape=(3, 3))
+    seq = assume(Xs, positive_definite=True)
+    out = scan(
+        lambda Xt, _: pt.linalg.inv(Xt),
+        sequences=[seq],
+        non_sequences=[assume(unused, symmetric=True)],
+        return_updates=False,
+    )
+    rewrite = RewriteTester(
+        [Xs, unused], [out], include=None, custom_rewrite=push_assumptions_into_scan
+    )
+
+    expected = scan(
+        lambda Xt, _: pt.linalg.inv(assume(Xt, positive_definite=True, symmetric=True)),
+        sequences=[seq],
+        non_sequences=[assume(unused, symmetric=True)],
+        return_updates=False,
+    )
+    rewrite.assert_graph(expected)
+
+
 def test_push_in_does_not_refire_on_its_own_output():
     """An inner input that already carries pushed facts is left alone, so the
     rewrite reaches a fixed point instead of nesting assertions forever."""
