@@ -54,7 +54,7 @@ Control flow
 
    Alias for :func:`pytensor.scan.basic.scan`
 
-.. autofunction:: pytensor.conditional.ifelse
+.. autofunction:: pytensor.ifelse
 
 Convert to Variable
 ====================

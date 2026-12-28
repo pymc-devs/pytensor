@@ -423,18 +423,19 @@ def ifelse(
 
     Examples
     --------
-    Use a scalar flag to choose between the means of two sets of readings.
+    Return zero once converged, and the mean of ``x`` otherwise.
 
     .. testcode::
 
+        import pytensor
         import pytensor.tensor as pt
-        from pytensor.conditional import ifelse
 
-        use_recent = pt.scalar("use_recent", dtype="bool")
-        selected = ifelse(use_recent, pt.mean([12, 14]), pt.mean([8, 12]))
+        converged = pt.scalar("converged", dtype="bool")
+        x = pt.vector("x")
+        y = pytensor.ifelse(converged, pt.zeros_like(pt.mean(x)), pt.mean(x))
 
-        assert selected.eval({use_recent: True}).item() == 13.0
-        assert selected.eval({use_recent: False}).item() == 10.0
+        assert y.eval({converged: True, x: [1, 2, 6]}).item() == 0.0
+        assert y.eval({converged: False, x: [1, 2, 6]}).item() == 3.0
     """
 
     rval_type = None
