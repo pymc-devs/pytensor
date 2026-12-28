@@ -664,6 +664,26 @@ def test_non_sequence_assumption_on_invariant_body_removes_scan():
     rewrite.assert_graph(rewrite_graph(expected, include=("canonicalize",)))
 
 
+def test_non_sequence_fact_chooses_the_hoisted_decomposition():
+    """The solve of a non-sequence is split and its factorization hoisted inside the
+    push-out equilibrium, so the fact has to be in the loop body before that runs."""
+    X = pt.matrix("X", shape=(3, 3))
+    Ps = pt.tensor("Ps", shape=(4, 3, 3))
+    out = scan(
+        lambda P, X: pt.linalg.solve(X, P),
+        sequences=[Ps],
+        non_sequences=[assume(X, positive_definite=True)],
+        return_updates=False,
+    )
+    rewritten = rewrite_graph(out, include=("fast_run",), exclude=("fusion", "inplace"))
+    [scan_var] = [v for v in ancestors([rewritten]) if isinstance(v.owner_op, Scan)]
+
+    assert any(
+        isinstance(getattr(non_seq.owner_op, "core_op", non_seq.owner_op), Cholesky)
+        for non_seq in scan_var.owner_op.outer_non_seqs(scan_var.owner.inputs)
+    )
+
+
 def test_sequence_assumption_does_not_block_push_out():
     """The assertion pushed onto a sequence must not stop an elementwise body from
     being vectorized outside the loop."""

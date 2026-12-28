@@ -10,10 +10,10 @@ from pytensor.assumptions.core import (
     register_assumption,
 )
 from pytensor.assumptions.specify import SpecifyAssumptions
+from pytensor.compile import optdb
 from pytensor.graph.basic import Constant
 from pytensor.graph.rewriting.basic import copy_stack_trace, dfs_rewriter, node_rewriter
 from pytensor.scan.op import Scan
-from pytensor.scan.rewriting import scan_seqopt1
 from pytensor.tensor.basic import Alloc, AllocEmpty
 from pytensor.tensor.subtensor import IncSubtensor
 
@@ -333,10 +333,19 @@ def push_assumptions_into_scan(fgraph, node):
     return new_outs
 
 
-scan_seqopt1.register(
-    push_assumptions_into_scan.__name__,
-    dfs_rewriter(push_assumptions_into_scan, ignore_newtrees=True),
-    "fast_run",
-    "scan",
-    position=1,
-)
+# Twice around the `scan_eqopt1` equilibrium at 0.05, and not inside it: each query
+# here walks the outer graph, so repeating it on every equilibrium pass costs compile
+# time for nothing. Before, so rewrites in the equilibrium that read the loop body's
+# facts see them, such as the split of a non-sequence solve choosing its
+# decomposition. After, because the push-out rewrites drop markers from the sequences
+# they rebuild. Both before ShapeOpt at 0.1, like `scan_eqopt1`, so no ShapeFeature
+# tracks the replaced Scans.
+for _name, _position in (("before_push_out", 0.049), ("after_push_out", 0.051)):
+    optdb.register(
+        f"{push_assumptions_into_scan.__name__}_{_name}",
+        dfs_rewriter(push_assumptions_into_scan, ignore_newtrees=True),
+        push_assumptions_into_scan.__name__,
+        "fast_run",
+        "scan",
+        position=_position,
+    )
