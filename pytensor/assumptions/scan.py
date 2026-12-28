@@ -10,10 +10,11 @@ from pytensor.assumptions.core import (
     register_assumption,
 )
 from pytensor.assumptions.specify import SpecifyAssumptions
+from pytensor.graph.basic import Constant
 from pytensor.graph.rewriting.basic import copy_stack_trace, dfs_rewriter, node_rewriter
 from pytensor.scan.op import Scan
 from pytensor.scan.rewriting import scan_seqopt1
-from pytensor.tensor.basic import AllocEmpty
+from pytensor.tensor.basic import Alloc, AllocEmpty
 from pytensor.tensor.subtensor import IncSubtensor
 
 
@@ -31,12 +32,18 @@ def _recurrent_init_fact(buffer_var, key, feature, buffer_fact):
     fact of the written ``init`` instead. For a buffer of any other shape, fall back
     to *buffer_fact*, the buffer's own fact, when it is TRUE: TRUE on the buffer holds
     for its initial rows, while FALSE only says some row lacks the property.
+
+    A zero-filled buffer is UNKNOWN. It is how `Scan.pullback` starts a gradient
+    accumulator, and zeros have every structural property, so each key would seed an
+    induction over a gradient body that does not keep it.
     """
     match buffer_var.owner_op_and_inputs:
         case (IncSubtensor(set_instead_of_inc=True), base, init, *_) if isinstance(
             base.owner_op, AllocEmpty
         ):
             return feature.get(init, key)
+        case (Alloc(), Constant(data=fill), *_) if not fill.any():
+            return FactState.UNKNOWN
     return buffer_fact if buffer_fact is FactState.TRUE else FactState.UNKNOWN
 
 

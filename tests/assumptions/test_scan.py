@@ -284,6 +284,19 @@ def test_unrecognized_buffer_passes_only_true(declared, expected):
     assert af.get(out, DIAGONAL) is expected
 
 
+def test_zero_filled_buffer_does_not_seed_a_recurrence():
+    """Zeros are diagonal, and so is every state of an identity body, but a zero-filled
+    buffer is a gradient accumulator and is not worth an induction."""
+    x = pt.matrix("init", shape=(3, 3))
+    traced = scan(lambda prev: prev, outputs_info=[x], n_steps=5, return_updates=False)
+    [node] = [v.owner for v in ancestors([traced]) if isinstance(v.owner_op, Scan)]
+
+    n_steps, _ = node.inputs
+    out = node.op.make_node(n_steps, pt.zeros((6, 3, 3))).outputs[0]
+    _, af = make_fgraph(out)
+    assert af.get(out, DIAGONAL) is FactState.UNKNOWN
+
+
 def test_mit_sot_multi_tap_recurrence_forwards_property():
     """2-tap recurrence: ``p1 + p2`` needs *both* taps diagonal, pinning that the
     delegate seeds both from the multi-tap init buffer."""
