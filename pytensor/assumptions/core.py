@@ -1,5 +1,5 @@
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import IntFlag, auto
 from typing import Any
@@ -448,7 +448,7 @@ def infer_assumption_for_node(
     fgraph: AbstractFunctionGraph,
     node: Apply,
     input_states: list[FactState],
-) -> list[FactState]:
+) -> Sequence[FactState]:
     """Determine the *key* fact for every output of *node*.
 
     Walks the Op's MRO for the most specific :func:`register_assumption` rule and
@@ -462,14 +462,17 @@ def infer_assumption_for_node(
             break
 
     n_outputs = len(node.outputs)
-    for fn in rules:
+    last = len(rules) - 1
+    for position, fn in enumerate(rules):
         output_states = fn(key, op, feature, fgraph, node, input_states)
         if len(output_states) != n_outputs:
             raise ValueError(
                 f"an assumption rule returned {len(output_states)} states for "
                 f"{n_outputs} outputs on node {node!r}"
             )
-        if any(s is not FactState.UNKNOWN for s in output_states):
+        # The last rule's answer stands whatever it holds. Returning it unread lets
+        # a rule infer each output only when that output is asked for.
+        if position == last or any(s is not FactState.UNKNOWN for s in output_states):
             return output_states
 
     return [FactState.UNKNOWN] * n_outputs

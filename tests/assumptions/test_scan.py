@@ -201,7 +201,7 @@ def test_contradiction_in_body_fails_the_push_like_any_rewrite_query():
     p0 = pt.matrix("p0", shape=(3, 3))
     out = scan(
         lambda p: assume(assume(p, orthogonal=True), orthogonal=False) * 2.0,
-        outputs_info=[p0],
+        outputs_info=[assume(p0, orthogonal=True)],
         n_steps=5,
         return_updates=False,
     )

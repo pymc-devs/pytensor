@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 from pytensor.assumptions.core import (
     MATRIX_KEYS,
     UNIT_MAGNITUDE,
@@ -43,13 +45,13 @@ def scan_delegate(key, op, feature, fgraph, node, input_states):
     memo_key = (node, key)
     out_states = feature.rule_memo.get(memo_key)
     if out_states is None:
-        out_states = _infer_scan_outputs(key, op, feature, node, input_states)
+        out_states = _ScanOutputFacts(key, op, feature, node, input_states)
         feature.rule_memo[memo_key] = out_states
     return out_states
 
 
-def _infer_scan_outputs(key, op, feature, node, input_states):
-    """Infer *key* for a :class:`Scan`'s outer outputs from its inner graph.
+class _ScanOutputFacts(Sequence):
+    """The *key* facts of a :class:`Scan`'s outer outputs, each inferred when first read.
 
     A sequence or non-sequence inner input takes, for any key registered with
     :func:`register_scan_assumption`, the fact of the outer input feeding it, read only
@@ -62,45 +64,116 @@ def _infer_scan_outputs(key, op, feature, node, input_states):
     with the other recurrences seeded the same way. Recurrences that fail are demoted
     to UNKNOWN and the body is re-inferred until the remaining seeds are consistent.
     Multi-output recurrences (``mit-mot``) stay UNKNOWN.
+
+    The inner graph is inferred only for an output that can hold a fact. A recurrence
+    whose initial value is UNKNOWN cannot: its buffer holds that initial value.
     """
-    mappings = op.get_oinp_iinp_iout_oout_mappings()
-    inner_inputs = op.inner_inputs
-    inner_outputs = op.inner_outputs
 
-    inner_seqs = set(op.inner_seqs(inner_inputs))
-    outer_input_of = {
-        inner_input: node.inputs[mappings["outer_inp_from_inner_inp"][inner_idx]]
-        for inner_idx, inner_input in enumerate(inner_inputs)
-    }
+    __slots__ = (
+        "_converged_inference",
+        "_feature",
+        "_init_facts",
+        "_inner_out_from_outer_out",
+        "_inner_seqs",
+        "_key",
+        "_node",
+        "_op",
+        "_outer_input_of",
+        "_recurrence_of",
+        "_states",
+    )
 
-    # Recurrences keyed by outer output. Their outer input is the state buffer,
-    # whose own fact is UNKNOWN, so the seed comes from the initial value.
-    init_facts = {}
-    recurrence_of = {}
-    for outer_oidx, inner_iidxs in mappings["inner_inp_from_outer_out"].items():
-        if not inner_iidxs:
-            continue
-        outer_iidx = mappings["outer_inp_from_outer_out"][outer_oidx]
-        if len(mappings["inner_out_from_outer_out"][outer_oidx]) == 1:
-            init_facts[outer_oidx] = _recurrent_init_fact(
-                node.inputs[outer_iidx], key, feature, input_states[outer_iidx]
-            )
-        else:
-            init_facts[outer_oidx] = FactState.UNKNOWN
-        for inner_iidx in inner_iidxs:
-            recurrence_of[inner_inputs[inner_iidx]] = outer_oidx
+    def __init__(self, key, op, feature, node, input_states):
+        self._key = key
+        self._op = op
+        self._feature = feature
+        self._node = node
+        self._states = {}
+        self._converged_inference = None
 
-    def inner_output_fact(inner_inference, outer_oidx):
-        [inner_oidx] = mappings["inner_out_from_outer_out"][outer_oidx]
-        return inner_inference.get(inner_outputs[inner_oidx], key)
+        mappings = op.get_oinp_iinp_iout_oout_mappings()
+        inner_inputs = op.inner_inputs
+        self._inner_out_from_outer_out = mappings["inner_out_from_outer_out"]
+        self._inner_seqs = set(op.inner_seqs(inner_inputs))
+        self._outer_input_of = {
+            inner_input: node.inputs[mappings["outer_inp_from_inner_inp"][inner_idx]]
+            for inner_idx, inner_input in enumerate(inner_inputs)
+        }
 
-    seeded = {
-        outer_oidx
-        for outer_oidx, init_fact in init_facts.items()
-        if init_fact is not FactState.UNKNOWN
-    }
+        # Recurrences keyed by outer output. Their outer input is the state buffer,
+        # whose own fact is UNKNOWN, so the seed comes from the initial value.
+        self._init_facts = {}
+        self._recurrence_of = {}
+        for outer_oidx, inner_iidxs in mappings["inner_inp_from_outer_out"].items():
+            if not inner_iidxs:
+                continue
+            outer_iidx = mappings["outer_inp_from_outer_out"][outer_oidx]
+            if len(self._inner_out_from_outer_out[outer_oidx]) == 1:
+                self._init_facts[outer_oidx] = _recurrent_init_fact(
+                    node.inputs[outer_iidx], key, feature, input_states[outer_iidx]
+                )
+            else:
+                self._init_facts[outer_oidx] = FactState.UNKNOWN
+            for inner_iidx in inner_iidxs:
+                self._recurrence_of[inner_inputs[inner_iidx]] = outer_oidx
 
-    def inner_inference_for(seeds):
+    def __len__(self):
+        return len(self._node.outputs)
+
+    def __getitem__(self, outer_oidx):
+        if not 0 <= outer_oidx < len(self):
+            raise IndexError(outer_oidx)
+        state = self._states.get(outer_oidx)
+        if state is None:
+            state = self._states[outer_oidx] = self._infer_output(outer_oidx)
+        return state
+
+    def _infer_output(self, outer_oidx):
+        if len(self._inner_out_from_outer_out.get(outer_oidx, ())) != 1:
+            return FactState.UNKNOWN
+
+        # A recurrent output's buffer holds the initial value too, so its fact must
+        # agree with the initial value's. A traced output keeps TRUE only.
+        required_fact = self._init_facts.get(outer_oidx, FactState.TRUE)
+        if required_fact is FactState.UNKNOWN:
+            return FactState.UNKNOWN
+
+        if self._converged_inference is None:
+            self._converged_inference = self._converge_seeds()
+        fact = self._inner_output_fact(self._converged_inference, outer_oidx)
+        return fact if fact is required_fact else FactState.UNKNOWN
+
+    def _inner_output_fact(self, inner_inference, outer_oidx):
+        [inner_oidx] = self._inner_out_from_outer_out[outer_oidx]
+        return inner_inference.get(self._op.inner_outputs[inner_oidx], self._key)
+
+    def _converge_seeds(self):
+        """Return the inner inference whose recurrence seeds the loop body reproduces."""
+        seeded = {
+            outer_oidx
+            for outer_oidx, init_fact in self._init_facts.items()
+            if init_fact is not FactState.UNKNOWN
+        }
+        while True:
+            inner_inference = self._inner_inference_for(frozenset(seeded))
+            broken = {
+                outer_oidx
+                for outer_oidx in seeded
+                if self._inner_output_fact(inner_inference, outer_oidx)
+                is not self._init_facts[outer_oidx]
+            }
+            if not broken:
+                return inner_inference
+            seeded -= broken
+
+    def _inner_inference_for(self, seeds):
+        key = self._key
+        feature = self._feature
+        init_facts = self._init_facts
+        recurrence_of = self._recurrence_of
+        outer_input_of = self._outer_input_of
+        inner_seqs = self._inner_seqs
+
         def leaf_fact(inner_input, leaf_key):
             if inner_input in recurrence_of:
                 outer_oidx = recurrence_of[inner_input]
@@ -115,39 +188,16 @@ def _infer_scan_outputs(key, op, feature, node, input_states):
             return state
 
         if seeds:
-            return AssumptionInference(op.fgraph, leaf_fact=leaf_fact)
+            return AssumptionInference(self._op.fgraph, leaf_fact=leaf_fact)
 
         # With no seeds the leaves do not depend on *key*, so every key shares one
         # inference. Without that, nested Scans multiply the keys asked at each depth.
-        memo_key = (node, None)
+        memo_key = (self._node, None)
         inference = feature.rule_memo.get(memo_key)
         if inference is None:
-            inference = AssumptionInference(op.fgraph, leaf_fact=leaf_fact)
+            inference = AssumptionInference(self._op.fgraph, leaf_fact=leaf_fact)
             feature.rule_memo[memo_key] = inference
         return inference
-
-    while True:
-        inner_inference = inner_inference_for(frozenset(seeded))
-        broken = {
-            outer_oidx
-            for outer_oidx in seeded
-            if inner_output_fact(inner_inference, outer_oidx)
-            is not init_facts[outer_oidx]
-        }
-        if not broken:
-            break
-        seeded -= broken
-
-    out_states = [FactState.UNKNOWN] * len(node.outputs)
-    for outer_oidx in range(len(node.outputs)):
-        if len(mappings["inner_out_from_outer_out"].get(outer_oidx, [])) != 1:
-            continue
-        fact = inner_output_fact(inner_inference, outer_oidx)
-        # A recurrent output's buffer holds the initial value too, so its fact must
-        # agree with the initial value's. A traced output keeps TRUE only.
-        if fact is init_facts.get(outer_oidx, FactState.TRUE):
-            out_states[outer_oidx] = fact
-    return out_states
 
 
 def register_scan_assumption(key: AssumptionKey) -> None:
