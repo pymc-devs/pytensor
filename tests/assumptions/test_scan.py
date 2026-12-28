@@ -616,12 +616,12 @@ def test_sequence_assumption_does_not_block_push_out():
 
 
 def test_hoisted_sequence_work_keeps_fact_for_inner_rewrites():
-    """``2 * s`` is hoisted out of the loop, and the new sequence takes the fact, so
+    """``s + s`` is hoisted out of the loop, and the new sequence takes the fact, so
     ``inv`` of it can still specialize inside the loop body."""
     Xs = pt.tensor("Xs", shape=(4, 3, 3))
     y = pt.matrix("y", shape=(3, 3))
     out = scan(
-        lambda s, y: pt.linalg.inv(2.0 * s) @ y,
+        lambda s, y: pt.linalg.inv(s + s) @ y,
         sequences=[assume(Xs, positive_definite=True)],
         non_sequences=[y],
         return_updates=False,
