@@ -105,6 +105,23 @@ def test_replaced_shared_rng_storage_order(noise_first):
     assert mu.get_value() != 1
 
 
+def test_xtensor_shared_rng_jax():
+    import pytensor.xtensor.random as pxr
+
+    xrng = pxr.shared_rng(seed=1)
+    next_xrng, x = pxr.normal(0, 1, rng=xrng, return_next_rng=True)
+    fn = compile_random_function([], [x], updates={xrng: next_xrng}, mode="JAX")
+    assert all(
+        storage.type == fgraph_input.type
+        for storage, fgraph_input in zip(
+            fn.input_storage, fn.maker.fgraph.inputs, strict=True
+        )
+    )
+    v1 = fn()
+    v2 = fn()
+    assert not np.array_equal(v1, v2)
+
+
 def test_replaced_shared_rng_storage_ordering_equality():
     """Test case described in issue #314.
 

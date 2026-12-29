@@ -2,7 +2,7 @@ import warnings
 
 from numpy.random import Generator
 
-from pytensor.compile.sharedvalue import SharedVariable, shared
+from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.link.basic import JITLinker
 
 
@@ -53,7 +53,12 @@ class JAXLinker(JITLinker):
                 UserWarning,
             )
             new_shared_rng_inputs = [
-                shared(inp.get_value(borrow=False)) for inp in shared_rng_inputs
+                type(inp)(
+                    type=inp.type,
+                    value=inp.get_value(borrow=False),
+                    strict=False,
+                )
+                for inp in shared_rng_inputs
             ]
 
             fgraph.replace_all(
