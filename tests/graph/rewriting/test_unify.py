@@ -283,6 +283,32 @@ def test_match_variadic_preserves_input_order_under_commutative_backtrack():
     assert n2["rest"] == (c, a)
 
 
+def test_match_variadic_retries_both_products():
+    # Match (exp(arg) * num_rest) / ((1 + exp(arg)) * den_rest). The first
+    # candidate on each side binds a different argument, so the matcher must
+    # look past both to find x, the only argument shared by the products.
+    x, y, z, c = pt.scalars("x", "y", "z", "c")
+    exp_x, exp_y, exp_z = pt.exp(x), pt.exp(y), pt.exp(z)
+    pattern = convert_strs_to_vars(
+        (
+            pt.true_div,
+            (pt.mul, (pt.exp, "arg"), Asterisk("numerator_rest")),
+            (pt.mul, (pt.add, 1, (pt.exp, "arg")), Asterisk("denominator_rest")),
+        )
+    )
+    other_denominator = 1 + exp_z
+    quotient = pt.mul(exp_y, c, exp_x) / pt.mul(other_denominator, 1 + exp_x)
+    bindings = match_pattern(pattern, quotient.owner)
+    assert bindings is not None
+    by_name = {binding.token: value for binding, value in bindings.items()}
+    assert by_name["arg"] is x
+    assert by_name["numerator_rest"] == (exp_y, c)
+    assert by_name["denominator_rest"] == (other_denominator,)
+
+    no_match = pt.mul(exp_y, c) / pt.mul(other_denominator, 1 + exp_x)
+    assert match_pattern(pattern, no_match.owner) is None
+
+
 def test_reify_variadic():
     a = pt.vector("a")
     b = pt.vector("b")
