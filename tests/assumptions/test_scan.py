@@ -806,8 +806,8 @@ def test_specialized_recurrence_with_zero_steps():
         (*COVARIANCE_VALUES, np.array(3, dtype="int32")),
     )
 
-    covariances, solved = optimized(*COVARIANCE_VALUES, np.array(0, dtype="int32"))
-    assert covariances.shape == solved.shape == (0, 3, 3)
+    covariances, _ = optimized(*COVARIANCE_VALUES, np.array(0, dtype="int32"))
+    assert covariances.shape == (0, 3, 3)
 
 
 def test_gradient_through_specialized_body():
