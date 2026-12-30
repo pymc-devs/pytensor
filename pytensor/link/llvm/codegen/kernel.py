@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from pytensor.graph.basic import Apply
 from pytensor.link.llvm.codegen.array import Array, Slot
 from pytensor.link.llvm.codegen.context import Codegen
-from pytensor.link.llvm.codegen.errors import ExceptionTable
+from pytensor.link.llvm.codegen.errors import ExceptionClasses
 from pytensor.link.llvm.codegen.kernel_module import (
     KERNEL,
     NODE,
@@ -39,7 +39,6 @@ from pytensor.link.llvm.types import ScalarRepr, TensorRepr
 
 if TYPE_CHECKING:
     from pytensor.link.llvm.planning.plan import Step
-    from pytensor.link.llvm.planning.planner import Planner
     from pytensor.link.llvm.program import Stats
 
 
@@ -74,10 +73,12 @@ def build_kernel_wrapper(
     fn = unit.module.function(name, kernel_params(), ir.i32, exported=True)
     check_layouts = unit.options.check_layouts
     b = fn.builder()
-    ctx, args, n_inputs, n_outputs, config = fn.params
+    # (generated code has no config: what it links to is in its module)
+    ctx, args, n_inputs, n_outputs, _ = fn.params
+    ptarray_size = b.target.ptarray_size
 
     def arg(k: int) -> ir.Value:
-        return b.gep_bytes(args, k * runtime.PTARRAY_SIZE)
+        return b.gep_bytes(args, k * ptarray_size)
 
     def field(p: ir.Value, name: str) -> ir.Value:
         return b.load(ir.ptr, ptarray_field(b, p, name))
@@ -106,7 +107,7 @@ def build_kernel_wrapper(
         )
 
     if check_layouts:
-        cg = Codegen(b, ctx, config, unit, name=name)
+        cg = Codegen(b, ctx, unit, name=name, origin="call")
         cg.check(
             b.and_(
                 b.eq(n_inputs, b.i32(len(signature.inputs))),
@@ -155,7 +156,7 @@ def build_kernel_wrapper(
                 _check_layout(cg, arg(k), representation, k)
 
     n_in = len(signature.inputs)
-    call_args: list[ir.Value] = [ctx, config]
+    call_args: list[ir.Value] = [ctx]
     call_args += [
         read(k, representation) for k, representation in enumerate(input_tensors)
     ]
@@ -234,17 +235,13 @@ class CompiledNode:
     def address(self) -> int:
         return self.unit.address
 
-    @property
-    def config(self) -> int:
-        return self.unit.config
-
 
 def build_own_module(
     step: Step,
-    planner: Planner,
     options: CodegenOptions,
-    exceptions: ExceptionTable,
+    exceptions: ExceptionClasses,
     stats: Stats | None = None,
+    symbol_prefix: str | None = None,
 ) -> KernelModule:
     """Build the module of a step the planner compiles on its own (`Step.own_module`): its
     node function, from the step's signature, exported as `NODE` and wrapped as a
@@ -254,15 +251,21 @@ def build_own_module(
     functions directly, with the parameters of the step's signature, and links them
     with it. The kernel is for callers outside generated code; a node function with
     ScalarType inputs or outputs has none (they don't cross the kernel ABI). For example, an Elemwise of the program without a Rust kernel becomes a
-    module `node_Elemwise` specialized for its inputs' layouts. Their error codes go
-    into the program's `exceptions`, what their code generation counts into `stats`."""
+    module `node_Elemwise` specialized for its inputs' layouts. The exception classes
+    of their error sites go into the program's `exceptions`, what their code
+    generation counts into `stats`. `symbol_prefix`: what its symbols are named from,
+    the hash of its key if the disk cache stores it (cache.py)."""
     if not step.own_module:
         raise TypeError(f"{step.description} isn't compiled on its own")
     node = step.node
     unit = KernelModule.new(
-        f"node_{type(node.op).__name__}", planner, options, exceptions, stats
+        f"node_{type(node.op).__name__}",
+        options,
+        exceptions,
+        stats,
+        symbol_prefix,
     )
-    function = node_function(unit, NODE, node, step.signature, exported=True)
+    function = node_function(unit, NODE, step, exported=True)
     unit.signature = step.signature
     unit.description = step.description
     unit.module.label = "ptl:" + " ".join(step.description.split())[:160]
@@ -283,13 +286,10 @@ def compile_node(
 ) -> CompiledNode:
     """Compile one node as a kernel (for tests and one-node units).
     `provided`: layouts of the memory the caller will provide (default: as declared)."""
-    from pytensor.link.llvm.planning.planner import Planner
-    from pytensor.link.llvm.program import Options, Stats
+    from pytensor.link.llvm.program import Options
 
     options = Options(fastmath=fastmath)
-    unit = KernelModule.new(
-        f"node_{type(node.op).__name__}", Planner(options, Stats()), options.codegen
-    )
+    unit = KernelModule.new(f"node_{type(node.op).__name__}", options.codegen)
     node_function = build_node_function(unit, node, "node", provided=provided)
     build_kernel_wrapper(unit, node_function)
     link([unit], opt_level)

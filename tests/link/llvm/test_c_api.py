@@ -133,6 +133,12 @@ class Api(ctypes.Structure):
             "buffer_decref",
             "seed",
             "set_parallel",
+            "error_kind",
+            "error_flags",
+            "error_exception",
+            "error_origin",
+            "error_path_len",
+            "error_frame",
         ]
     ]
 
@@ -164,7 +170,7 @@ def _model():
 
 def test_api_table_and_introspection():
     a = api()
-    assert a.abi_version == pytensor_llvm.ABI_VERSION and a.api_version == 3
+    assert a.abi_version == pytensor_llvm.ABI_VERSION and a.api_version == 5
     f, _ = _model()
     fn = f.maker.linker.program.c_function()
     n_in = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p)(a.n_inputs)
@@ -228,13 +234,23 @@ def test_c_errors_are_reported(harness):
     out_np = np.empty(3)
     outs, _keep = as_ptarrays([out_np])
     err = ctypes.create_string_buffer(512)
-    assert harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512) != 0
-    assert b"mismatch" in err.value
-    # wrong provided output shape
+    rt = pytensor_llvm.runtime
+    # a failure of the computation: its site, and the step it failed in
+    rc = harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512)
+    assert rc == rt.ERR_VALUE, err.value
+    assert err.value.startswith(
+        b"ValueError in Add path 0/-1 | ValueError in Add: shape mismatch"
+    )
+    assert err.value.endswith(b" (at step 0)")
+    # wrong provided output shape: the arguments
     ins, _keep = as_ptarrays([np.zeros(3), np.zeros(3)])
     outs, _keep2 = as_ptarrays([np.empty(5)])
-    assert harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512) != 0
-    assert b"provided output" in err.value
+    rc = harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512)
+    assert rc == rt.ERR_ARGUMENT, err.value
+    assert err.value.startswith(
+        b"ValueError in call path | ValueError in call: invalid arguments"
+    )
+    assert b"provided output" in err.value and b"(at " not in err.value
     ctypes.CFUNCTYPE(None, ctypes.c_void_p)(a.function_decref)(fn)
 
 
@@ -284,7 +300,8 @@ def test_c_boundary_checks(harness):
     ins, _k1 = as_ptarrays([xv])
     outs, _k2 = as_ptarrays([xv])
     rc, msg = run(ins, outs)
-    assert rc != 0 and b"overlaps the memory of input 0" in msg
+    assert rc == pytensor_llvm.runtime.ERR_ARGUMENT
+    assert b"overlaps the memory of input 0" in msg
     # misaligned data, negative length, NULL data, wrong ndim, wrong dtype
     raw = np.zeros(7 * 8 + 1, dtype=np.uint8)
     bad = [
@@ -303,7 +320,10 @@ def test_c_boundary_checks(harness):
         outs, _k = as_ptarrays([np.empty(6)])
         corrupt(ins[0])
         rc, msg = run(ins, outs)
-        assert rc != 0 and expected in msg, (expected, msg)
+        assert rc == pytensor_llvm.runtime.ERR_ARGUMENT and expected in msg, (
+            expected,
+            msg,
+        )
     # the same for outputs, provided or not
     for provided in (True, False):
         ins, _k = as_ptarrays([xv])
@@ -312,7 +332,8 @@ def test_c_boundary_checks(harness):
             outs[0].data = None
         outs[0].dtype = DTYPE_CODES["int64"]
         rc, msg = run(ins, outs)
-        assert rc != 0 and b"output 0: expected dtype float64" in msg, msg
+        assert rc == pytensor_llvm.runtime.ERR_ARGUMENT
+        assert b"output 0: expected dtype float64" in msg, msg
     # still works afterwards
     ins, _k1 = as_ptarrays([xv])
     out = np.empty(6)
@@ -339,3 +360,41 @@ def test_provided_output_with_other_strides(harness, static):
     )
     np.testing.assert_allclose(out, np.exp(xv) + 1)
     ctypes.CFUNCTYPE(None, ctypes.c_void_p)(a.function_decref)(fn)
+
+
+def test_function_from_its_signature(harness):
+    """An exported package makes its function from the program's kernel and saved
+    `FunctionSignature` (`ptl_function_new`), and the function calls `release` when
+    the last reference goes; if the function can't be made, right away."""
+    f, vals = _model()
+    program = f.maker.linker.program
+    release_type = ctypes.CFUNCTYPE(None)
+    new = ctypes.CDLL(pytensor_llvm.pytensor_llvm.__file__).ptl_function_new
+    new.restype = ctypes.c_void_p
+    new.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        release_type,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    released = []
+    release = release_type(lambda: released.append(True))
+    signature = program.function_signature
+    err = ctypes.create_string_buffer(512)
+    fn = new(program.address, signature, len(signature), release, err, 512)
+    assert fn is not None, err.value
+    a = api()
+    ins, _keep = as_ptarrays(vals)
+    outs_np = [np.empty_like(r) for r in f(*vals)]
+    outs, _keep2 = as_ptarrays(outs_np)
+    assert harness.pt_run_once(ctypes.addressof(a), fn, ins, outs, err, 512) == 0
+    for got, want in zip(outs_np, f(*vals), strict=True):
+        np.testing.assert_allclose(got, want)
+    assert not released
+    ctypes.CFUNCTYPE(None, ctypes.c_void_p)(a.function_decref)(fn)
+    assert released == [True]
+    assert new(program.address, b"\xff", 1, release, err, 512) is None
+    assert err.value.startswith(b"invalid function signature")
+    assert released == [True, True]

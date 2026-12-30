@@ -276,6 +276,25 @@ def test_nested_ofg_kinds():
     compare([z], outer(z), [rng.random(5)])
 
 
+def test_external_constants_leave_inner_graphs():
+    """A large constant read in a Scan's body, inside an OpFromGraph, moves out of
+    both inner graphs: the program reads it where numpy keeps it, and passes it on."""
+    data = np.linspace(0, 1, 1000)
+    v0 = pt.vector("v0", shape=(1000,))
+    rows = pytensor.scan(
+        lambda v: pt.exp(-v) * pt.constant(data),
+        outputs_info=[v0],
+        n_steps=2,
+        return_updates=False,
+    )
+    wrapped = OpFromGraph([v0], [rows[-1]])
+    x = pt.vector("x", shape=(1000,))
+    f = compare([x], wrapped(x), [rng.random(1000)])
+    dump = f.maker.linker.program.dump()
+    assert len(re.findall(r"float64\[1000\] +external", dump)) == 1
+    assert not re.search(r"float64\[1000\] +constant", dump)
+
+
 def test_numba_fallback_inside_compiled_unit():
     x = pt.vector("x")
     # cumsum has no native implementation yet: called from the unit via the trampoline

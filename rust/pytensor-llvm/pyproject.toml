@@ -24,6 +24,8 @@ cache-keys = [
     { file = "Cargo.toml" },
     { file = "Cargo.lock" },
     { file = "src/**/*.rs" },
-    { file = "include/*.h" },
+    { file = "runtime/Cargo.toml" },
+    { file = "runtime/src/**/*.rs" },
+    { file = "runtime/include/*.h" },
     { file = "python/**/*" },
 ]

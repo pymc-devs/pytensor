@@ -1,5 +1,6 @@
 """Ops on the LLVM path, against PyTensor's reference implementation."""
 
+import itertools
 import re
 
 import numpy as np
@@ -33,7 +34,7 @@ from pytensor.tensor.linalg import (
 from pytensor.tensor.linalg.solvers.triangular import SolveTriangular
 
 
-pytest.importorskip("pytensor_llvm")
+pytensor_llvm = pytest.importorskip("pytensor_llvm")
 
 LLVM = get_mode("LLVM")
 NO_FALLBACK = LLVM.clone(link_kwargs={"numba_fallback": False})
@@ -65,8 +66,8 @@ def test_dump_lists_values_and_steps():
     x = pt.matrix("x")
     f = compare([x], pt.exp(x).sum(axis=1) + x[:, 0], [rng.random((3, 4))])
     text = f.maker.linker.program.dump()
-    assert text.startswith("program: 1 inputs, 1 outputs")
-    assert "input 0" in text and "steps:" in text and "outputs:" in text
+    assert re.search(r"^program\(%0\) -> \(%\d+ \w+\) \{$", text, re.M), text
+    assert "input 0" in text and "steps:" in text
 
 
 @pytest.mark.parametrize(
@@ -223,16 +224,22 @@ class SmallError(ValueError):
 
 
 def test_assert_raises_its_exception_type():
-    # AssertionError is a fixed kind; SmallError one of the program's own classes (a
-    # ValueError, which must not be raised as such)
+    # AssertionError is a fixed kind; SmallError a ValueError the site names by its
+    # qualified name, recoverable as the function was compiled to treat it
     x = pt.vector("x")
     positive = Assert("x must be positive")(x, pt.all(x > 0))
     small = CheckAndRaise(SmallError, "x must be small")(x, pt.all(x < 10))
-    f = compare([x], [positive * 2, small * 2], [np.ones(3)])
-    with pytest.raises(AssertionError, match="x must be positive"):
+    mode = NO_FALLBACK.clone(link_kwargs={"recoverable_exceptions": (SmallError,)})
+    f = compare([x], [positive * 2, small * 2], [np.ones(3)], mode=mode)
+    with pytest.raises(AssertionError, match="x must be positive") as e:
         f(-np.ones(3))
-    with pytest.raises(SmallError, match="x must be small"):
+    assert not e.value.llvm_error.recoverable
+    with pytest.raises(SmallError, match="x must be small") as e:
         f(np.full(3, 20.0))
+    info = e.value.llvm_error
+    assert info.recoverable and info.kind == pytensor_llvm.runtime.ERR_VALUE
+    node = f.maker.linker.program.path_nodes(info.path)[-1]
+    assert isinstance(node.op, CheckAndRaise) and info.origin == str(node.op)
 
 
 def test_constants_keep_their_memory_order():
@@ -244,7 +251,7 @@ def test_constants_keep_their_memory_order():
     # the units reading them)
     outs = [a @ v[:5], b @ v, b * x, b[1:, ::2] * x[0, 0], c * x[0, 0], a, b]
     f = compare([v, x], outs, [rng.normal(size=6), rng.normal(size=(5, 6))])
-    dump = f.maker.linker.program.dump()
+    dump = f.maker.linker.program.dump(inner=False)
     layouts = dict(re.findall(r"(\[\d+, \d+\]) +constant +(.+?)$", dump, re.M))
     # the transpose keeps the matrix's memory order: both are the same bytes, which
     # the link table keeps once
@@ -393,28 +400,42 @@ def test_linalg(dtype):
     f = pytensor.function([a], [solve(a, a[0]), det(a), *slogdet(a)], mode=NO_FALLBACK)
     x, d, sign, logdet = f(singular)
     assert np.isnan(x).all() and d == 0 and sign == 0 and logdet == -np.inf
-    with pytest.raises(Exception, match="singular matrix"):
-        pytensor.function([a], inv(a), mode=NO_FALLBACK)(singular)
+    # in a batch: recoverable, and the error says which matrix of the batch
+    batch = pt.tensor3("batch", dtype=dtype)
+    g = pytensor.function([batch], inv(batch), mode=NO_FALLBACK)
+    with pytest.raises(np.linalg.LinAlgError, match="singular matrix") as e:
+        g(np.stack([np.eye(2, dtype=dtype), singular]))
+    info = e.value.llvm_error
+    assert info.recoverable and info.path[-1][1] == 1
 
 
 def _layouts(v):
-    """`v` C-contiguous, column-major, and with a step on every axis."""
+    """`v` C-contiguous, column-major, with a step on every axis, and backwards on
+    every axis (a negative stride, as `v[::-1]` makes) in C and column-major order."""
     spread = np.repeat(v, 2, axis=-1)[..., ::2]
-    return [v, np.asfortranarray(v), spread]
+    backwards = [np.flip(np.flip(v).copy(order=order)) for order in "CF"]
+    return [v, np.asfortranarray(v), spread, *backwards]
 
 
+@pytest.mark.parametrize("generic", [False, True], ids=["host", "generic"])
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_dot(dtype):
+def test_dot(dtype, generic):
     """Products of matrices and vectors with lengths only known at run time, so that
     the kernel follows from the strides at run time (row- and column-major vector
-    kernels, dot products along k, the scalar loop for steps) and the lengths (faer
-    from 46 on), with lengths that don't fill the tiles."""
+    kernels, dot products along k, each also on operands that are backwards, the scalar
+    loop for steps) and the lengths (faer from 46 on), with lengths that don't fill the
+    tiles. The tiles are sized for the
+    target's registers: the host's, and a generic CPU's (128-bit vectors)."""
     x, y = pt.matrix("x", dtype=dtype), pt.matrix("y", dtype=dtype)
     u = pt.vector("u", dtype=dtype)
+    mode = NO_FALLBACK
+    if generic:
+        target = pytensor_llvm.ir.Target(cpu="generic", features="")
+        mode = mode.clone(link_kwargs={"target": target})
     f = pytensor.function(
         [x, y, u],
         [pt.dot(x, y), pt.dot(x, u), pt.dot(u, y), pt.dot(u, u)],
-        mode=NO_FALLBACK,
+        mode=mode,
     )
     tol = 1e-10 if dtype == "float64" else 1e-4
     for m, k, n in [(13, 11, 9), (3, 0, 2), (1, 5, 1), (50, 50, 50)]:
@@ -422,10 +443,9 @@ def test_dot(dtype):
             rng.normal(size=shape).astype(dtype) for shape in [(m, k), (k, n), k]
         )
         want = [xv @ yv, xv @ uv, uv @ yv, uv @ uv]
-        for xl in _layouts(xv):
-            for yl in _layouts(yv):
-                for got, w in zip(f(xl, yl, uv), want, strict=True):
-                    np.testing.assert_allclose(got, w, rtol=tol, atol=tol * k)
+        for xl, yl, ul in itertools.product(_layouts(xv), _layouts(yv), _layouts(uv)):
+            for got, w in zip(f(xl, yl, ul), want, strict=True):
+                np.testing.assert_allclose(got, w, rtol=tol, atol=tol * k)
     with pytest.raises(ValueError, match="not aligned"):
         f(xv, yv[1:], uv)
 
@@ -584,6 +604,21 @@ def test_fused_elemwise_patterns():
     assert any(s.startswith("FusedElemwise") for s in steps(f))
 
 
+def test_sigmoid_and_softplus_share_exp():
+    """Fused, sigmoid(x), softplus(x) and softplus(-x) compute one exp(-|x|), and one
+    log1p of it."""
+    x = pt.vector("x")
+    f = compare(
+        [x],
+        pt.sigmoid(x) * pt.softplus(x) + pt.softplus(-x),
+        [np.linspace(-50, 50, 101)],
+    )
+    text = f.maker.linker.ir(optimized=True)
+    n_exp = len(re.findall(r"call [^@\n]*@(?:_ZGV\w+_)?exp\(", text))
+    n_log1p = len(re.findall(r"call [^@\n]*@(?:_ZGV\w+_)?log1p\(", text))
+    assert n_exp == n_log1p > 0
+
+
 def test_fused_elemwise_in_memory_order():
     # transposes of C inputs: the loop nest follows their order, with reductions and
     # increments along the innermost axis in memory (axis 0) carried in registers
@@ -640,7 +675,9 @@ def test_fused_elemwise_indexed_increments():
     f = pytensor.function([x, y], outs(pt.as_tensor(const_idx)), mode=LLVM)
     assert "index out of bounds (write)" not in ir(f)
     f = pytensor.function([x, y], outs(pt.as_tensor(const_idx + 5)), mode=LLVM)
-    with pytest.raises(Exception, match=r"FusedElemwise\{.*\}: index out of bounds"):
+    with pytest.raises(
+        IndexError, match=r"(?s)index out of bounds.*happened in .*FusedElemwise\{"
+    ):
         f(rng.random(5), rng.random(10))
 
 

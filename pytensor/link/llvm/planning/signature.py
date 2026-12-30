@@ -2,7 +2,8 @@
 output is passed (`Signature`).
 
 `node_outputs` turns what the code running a node says about its outputs (their
-layouts) and what its op says (its `view_map`, `destroy_map`) into the `Output`s of its function: their layouts and how they are
+layouts and views, `registry.node_plan`) and what its op says (its `view_map`,
+`destroy_map`) into the `Output`s of its function: their layouts and how they are
 passed. This is the only place where those rules live.
 """
 
@@ -26,7 +27,7 @@ from pytensor.link.llvm.types import (
 
 
 if TYPE_CHECKING:
-    from pytensor.link.llvm.registry import LayoutContext
+    from pytensor.link.llvm.registry import LayoutContext, NodePlan
 
 
 class Passing(enum.Enum):
@@ -229,9 +230,11 @@ def node_outputs(
     writable: Collection[int] = frozenset(),
     *,
     ctx: LayoutContext,
+    plan: NodePlan | None = None,
 ) -> list[Output]:
     """Return the `Output` of each output of `node`, from the layouts the code running
-    it gives them (`registry.node_layouts`, for `ctx`).
+    it gives them (`plan`, the node's `registry.node_plan` for these input layouts;
+    asked from `ctx` if not given).
 
     * Its layout is that one (every tensor output has one). New memory is allocated
       packed: in that layout, or for a layout declared to cover writing into an input
@@ -243,14 +246,15 @@ def node_outputs(
       emitter writes in place declares `overwritten_layout`).
     * It is passed in a slot if it may alias an input or its size is only known at run
       time; else in a buffer the caller provides. An output the emitter declares to be
-      always a view of an input (`registry.node_views`) is passed as a `VIEW`.
+      always a view of an input (`NodePlan.views`) is passed as a `VIEW`.
 
     `input_layouts`: the layout of each input (None where unknown)."""
-    from pytensor.link.llvm.registry import node_layouts, node_views
+    from pytensor.link.llvm.registry import can_generate, node_plan
 
     input_layouts = known_layouts(node, input_layouts)
-    declared = node_layouts(node, input_layouts, ctx)
-    sure_views = node_views(node, ctx.planner)
+    if plan is None:
+        plan = node_plan(node, input_layouts, ctx, can_generate(node))
+    declared, sure_views = plan.outputs, plan.views
     outputs: list[Output] = []
     for position, (var, layout) in enumerate(zip(node.outputs, declared, strict=True)):
         representation = repr_of(var.type)
@@ -322,9 +326,10 @@ def node_signature(
     folded: Mapping[int, float] | None = None,
     writable: Collection[int] = frozenset(),
     provided: Sequence[Layout | None] | None = None,
+    plan: NodePlan | None = None,
 ) -> Signature:
     """Return the signature of the function of `node`: the whole description of that
-    function (`ctx`: see `node_outputs`).
+    function (`ctx`, `plan`: see `node_outputs`).
 
     * `input_layouts`: the layout of each input;
     * `folded`: {position: value} of the inputs that are constants compiled into the
@@ -348,7 +353,9 @@ def node_signature(
     ]
     writable = frozenset(writable)
     resolved: list[Output] = []
-    for k, output in enumerate(node_outputs(node, input_layouts, writable, ctx=ctx)):
+    for k, output in enumerate(
+        node_outputs(node, input_layouts, writable, ctx=ctx, plan=plan)
+    ):
         layout = None if provided is None else provided[k]
         if output.passing is Passing.CALLER_BUFFER and layout is not None:
             output = output.with_layout(layout)

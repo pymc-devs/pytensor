@@ -93,6 +93,7 @@ def identity_value(
             f"LLVM backend: reduction with {scalar_op} has no identity"
         )
     ident = np.asarray(ident).item()
+    assert ident is not None
     dt = np.dtype(acc_type.dtype)
     if dt.kind == "b":
         # -inf (maximum): False, inf (minimum): True; else as a bool (and: -1, True)
@@ -548,6 +549,7 @@ def at_indices(
     return ptr
 
 
+@dataclass(frozen=True, kw_only=True)
 class Member:
     """An input or output of the Elemwise, which generates its part of the work at
     each element.
@@ -583,7 +585,7 @@ class Input(Member):
         raise NotImplementedError
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class LoopInvariant(Input):
     """An input that has the same value at every element, because it has length 1
     along every axis. It is loaded once, before the loop."""
@@ -594,13 +596,13 @@ class LoopInvariant(Input):
     @classmethod
     def make(cls, loop: Loop, x: Array, d: ScalarType) -> Self:
         value = load(loop.b, x.scalar_type, x.data)
-        return cls((cast(loop.b, value, x.scalar_type, d), d))
+        return cls(arg=(cast(loop.b, value, x.scalar_type, d), d))
 
     def value(self, ptr: ir.Value, index: LoopIndex) -> tuple[ir.Value, ScalarType]:
         return self.arg
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class PlainInput(Input):
     """An input that is used as it is: its value is loaded at each element. Along axes
     where its type has length 1, it is broadcast, so the loop doesn't move its
@@ -639,7 +641,7 @@ class PlainInput(Input):
             operand = Array(
                 operand.scalar_type, operand.data, loop.shape, strides, layout
             )
-        return cls(loop, operand, d, broadcasts)
+        return cls(loop=loop, operand=operand, scalar_type=d, broadcasts=broadcasts)
 
     def fits_flat_loop(self) -> bool:
         return not self.broadcasts
@@ -650,7 +652,7 @@ class PlainInput(Input):
         return cast(b, v, source_type, self.scalar_type), self.scalar_type
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class IndexedRead(Input):
     """An input `x[i, ...]`, see `Read`. At each loop index, its value is the element
     of `x` the index arrays pick."""
@@ -675,7 +677,14 @@ class IndexedRead(Input):
         d: ScalarType,
     ) -> Self:
         operand = over_loop(loop.b, x, indices, loop.shape)
-        return cls(loop, operand, x, indices, arrays, d)
+        return cls(
+            loop=loop,
+            operand=operand,
+            source=x,
+            indices=indices,
+            arrays=arrays,
+            scalar_type=d,
+        )
 
     def fits_flat_loop(self) -> bool:
         return False
@@ -687,6 +696,7 @@ class IndexedRead(Input):
         return cast(b, v, x.scalar_type, self.scalar_type), self.scalar_type
 
 
+@dataclass(frozen=True, kw_only=True)
 class Output(Member):
     """An Elemwise output, which handles its value at each element: it stores it,
     adds it somewhere, or combines it into a reduction.
@@ -740,7 +750,7 @@ class Output(Member):
         converting an accumulator to the output's type."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class PlainOutput(Output):
     """An output that is used as it is: its value is stored at each element."""
 
@@ -758,7 +768,8 @@ class PlainOutput(Output):
             result = out.overwrite(updated)
         else:
             result = out.allocate(loop.shape)
-        return cls(loop, result.loop_view(loop.b, loop.shape), d)
+        operand = result.loop_view(loop.b, loop.shape)
+        return cls(loop=loop, operand=operand, scalar_type=d)
 
     def element(
         self,
@@ -770,7 +781,7 @@ class PlainOutput(Output):
         store(self.loop.b, self.scalar_type, value, ptr)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Reduction(Output):
     """A reduced output, see `Reduce`. The values are combined into `acc`, which starts
     at the identity. Usually `acc` is the result itself. If the values are combined in
@@ -804,7 +815,14 @@ class Reduction(Output):
         init = constant(b, spec.acc, identity)
         loop.cg.for_each(shape, [acc], lambda p: store(b, spec.acc, init, p[0]))
         operand = reduced_view(b, acc, loop.shape, spec.axes)
-        return cls(loop, spec, result, acc, operand, d)
+        return cls(
+            loop=loop,
+            spec=spec,
+            result=result,
+            acc=acc,
+            operand=operand,
+            scalar_type=d,
+        )
 
     def fits_flat_loop(self) -> bool:
         return self.carries(frozenset(range(self.loop.ndim)))
@@ -839,7 +857,7 @@ class Reduction(Output):
             self.result.copy_from(self.loop.cg, self.acc)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class IndexedWrite(Output):
     """An output that is written through index arrays, see `Write`. At each loop
     index, its value `y[...]`, converted to the result's dtype, is set at, or added to,
@@ -887,7 +905,16 @@ class IndexedWrite(Output):
             block = _sub_axes(result, range(covered, result.ndim))
             stepped = result.view(result.data, *_sub_axes(result, range(covered)))
         operand = over_loop(loop.b, stepped, spec.indices, loop.shape)
-        return cls(loop, spec, result, operand, stepped, arrays, block, d)
+        return cls(
+            loop=loop,
+            spec=spec,
+            result=result,
+            operand=operand,
+            stepped=stepped,
+            arrays=arrays,
+            block=block,
+            scalar_type=d,
+        )
 
     @property
     def target_type(self) -> ScalarType:
@@ -944,7 +971,12 @@ class IndexedWrite(Output):
             store(b, self.target_type, current, self._at(ptr, previous))
 
     def deferred(self, slot: ir.Value) -> Output:
-        return Deferred(self.loop, self.operand, self.scalar_type, slot)
+        return Deferred(
+            loop=self.loop,
+            operand=self.operand,
+            scalar_type=self.scalar_type,
+            slot=slot,
+        )
 
     def _at(self, ptr: ir.Value, i: ir.Value) -> ir.Value:
         """The pointer to the element at index `i` along the indexed axis, from the
@@ -989,7 +1021,7 @@ class IndexedWrite(Output):
         return b.if_else(b.eq(i, previous), same, other)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Deferred(Output):
     """The stand-in for an IndexedWrite in the first pass of `chunked_loop`. It stores
     the value at `slot`, a position in a buffer on the stack, and the second pass

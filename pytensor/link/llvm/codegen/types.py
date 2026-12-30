@@ -43,10 +43,9 @@ if TYPE_CHECKING:
 else:
     #: the IR builder's module: `ir.i64`, `ir.Module(...)`, `ir.Libm.Erf`
     ir = _Lazy("pytensor_llvm.ir")
-    #: the runtime's module, which also describes the kernel ABI as the runtime lays it
-    #: out: the size of its array (`runtime.PTARRAY_SIZE`), the offsets of the array's
-    #: fields (`runtime.PTARRAY_OFFSETS`, see `ptarray_field`) and the bits of its
-    #: flags (`runtime.PT_OWNED`, ...)
+    #: the runtime's module: the bits of the kernel ABI array's flags
+    #: (`runtime.PT_OWNED`, ...). The array's layout depends on the target
+    #: (`ir.Target.ptarray_offsets`, see `ptarray_field`).
     runtime = _Lazy("pytensor_llvm.runtime")
 
 
@@ -116,12 +115,13 @@ def _tensor_ir_type(ndim: int, n_lengths: int, n_strides: int) -> ir.Type:
 def ptarray_field(b: ir.Builder, pointer: ir.Value, name: str) -> ir.Value:
     """A pointer to the field `name` of the kernel ABI array at `pointer`.
 
-    The array is `PtArray` of the runtime's `abi.rs`, and its layout is the runtime's
-    (`runtime.PTARRAY_OFFSETS`), so nothing here repeats it. Its fields: `data`,
-    `shape` and `strides` (pointers), `owner`, and the i32s `ndim`, `dtype` (the
-    caller sets both for every argument: `dtype_code`) and `flags`. For example,
-    `b.load(ir.i32, ptarray_field(b, p, "ndim"))` reads the number of axes."""
-    return b.gep_bytes(pointer, runtime.PTARRAY_OFFSETS[name])
+    The array is `PtArray` of the runtime's `abi.rs`, laid out for the target of `b`'s
+    module (`ir.Target.ptarray_offsets`: its pointers are 8 or 4 bytes), so nothing
+    here repeats it. Its fields: `data`, `shape` and `strides` (pointers), `owner`, and
+    the i32s `ndim`, `dtype` (the caller sets both for every argument: `dtype_code`)
+    and `flags`. For example, `b.load(ir.i32, ptarray_field(b, p, "ndim"))` reads the
+    number of axes. The arrays of a call are `b.target.ptarray_size` bytes apart."""
+    return b.gep_bytes(pointer, b.target.ptarray_offsets[name])
 
 
 #: The arguments of a kernel: `(PtCtx* ctx, PtArray* args, i32 n_inputs, i32 n_outputs,

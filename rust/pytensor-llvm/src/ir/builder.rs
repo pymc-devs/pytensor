@@ -844,6 +844,32 @@ impl Cx<'_> {
         }
     }
 
+    /// The target's `size_t`: the C type of the sizes and lengths runtime functions
+    /// take (`usize` in Rust), i64 or i32 by the pointer width.
+    fn size_t(&self) -> Ty {
+        Ty::Int(self.m.target.pointer_bits)
+    }
+
+    /// The i64 `v`, a size, as an argument of type `size_t`: truncated on 32-bit
+    /// targets. Code computes sizes in i64 everywhere; only where they are passed to
+    /// the runtime do they take the target's width.
+    fn size_t_arg(&self, v: LLVMValueRef) -> LLVMValueRef {
+        if self.m.target.pointer_bits == 64 {
+            return v;
+        }
+        let t = self.lt(&self.size_t());
+        // SAFETY: `v` is an i64 of this module; a constant stays one (an entry block's
+        // scratch needs a constant size), anything else is truncated where the
+        // builder is.
+        unsafe {
+            if !c::LLVMIsAConstantInt(v).is_null() {
+                c::LLVMConstInt(t, c::LLVMConstIntGetZExtValue(v), 0)
+            } else {
+                c::LLVMBuildTrunc(self.b, v, t, NONAME)
+            }
+        }
+    }
+
     fn call_raw(
         &self,
         fnty: LLVMTypeRef,
@@ -1034,6 +1060,77 @@ impl Cx<'_> {
         // SAFETY: creates a private global in this module.
         let r = unsafe { c::LLVMBuildGlobalString(self.b, s.as_ptr(), c"str".as_ptr()) };
         Ok(self.konst(r, Ty::Ptr))
+    }
+
+    fn const_bytes(&self, data: &[u8], align: u32) -> PyResult<Value> {
+        self.open()?;
+        // SAFETY: creates a private constant global in this module.
+        let g = unsafe {
+            let init =
+                c::LLVMConstStringInContext2(self.m.ctx, data.as_ptr() as *const _, data.len(), 1);
+            let g = c::LLVMAddGlobal(self.m.module, c::LLVMTypeOf(init), c"bytes".as_ptr());
+            c::LLVMSetInitializer(g, init);
+            c::LLVMSetGlobalConstant(g, 1);
+            c::LLVMSetAlignment(g, align.max(1));
+            c::LLVMSetLinkage(g, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+            g
+        };
+        Ok(self.konst(g, Ty::Ptr))
+    }
+
+    fn global_ptr(&self, name: &str, exported: bool) -> PyResult<Value> {
+        self.open()?;
+        let n = cstring(name);
+        // SAFETY: looking up and adding a global in this module.
+        let g = unsafe {
+            if !c::LLVMGetNamedGlobal(self.m.module, n.as_ptr()).is_null() {
+                return err(format!("global {name} already exists"));
+            }
+            let t = self.lt(&Ty::Ptr);
+            let g = c::LLVMAddGlobal(self.m.module, t, n.as_ptr());
+            c::LLVMSetInitializer(g, c::LLVMConstNull(t));
+            c::LLVMSetLinkage(
+                g,
+                if exported {
+                    llvm_sys::LLVMLinkage::LLVMExternalLinkage
+                } else {
+                    llvm_sys::LLVMLinkage::LLVMInternalLinkage
+                },
+            );
+            g
+        };
+        if exported {
+            self.m.add_exported_global(name, g);
+        }
+        Ok(self.konst(g, Ty::Ptr))
+    }
+
+    fn global_zeros(&self, name: &str, size: u64, align: u32, exported: bool) -> PyResult<Value> {
+        self.open()?;
+        let n = cstring(name);
+        // SAFETY: looking up and adding a global in this module.
+        let g = unsafe {
+            if !c::LLVMGetNamedGlobal(self.m.module, n.as_ptr()).is_null() {
+                return err(format!("global {name} already exists"));
+            }
+            let t = c::LLVMArrayType2(self.lt(&Ty::Int(8)), size);
+            let g = c::LLVMAddGlobal(self.m.module, t, n.as_ptr());
+            c::LLVMSetInitializer(g, c::LLVMConstNull(t));
+            c::LLVMSetAlignment(g, align.max(1));
+            c::LLVMSetLinkage(
+                g,
+                if exported {
+                    llvm_sys::LLVMLinkage::LLVMExternalLinkage
+                } else {
+                    llvm_sys::LLVMLinkage::LLVMInternalLinkage
+                },
+            );
+            g
+        };
+        if exported {
+            self.m.add_exported_global(name, g);
+        }
+        Ok(self.konst(g, Ty::Ptr))
     }
 
     fn const_array(&self, ty: PyType, values: Vec<f64>) -> PyResult<Value> {
@@ -1512,6 +1609,37 @@ impl Cx<'_> {
         Ok(self.mk(r, vector.ty))
     }
 
+    fn shuffle(&self, a: Value, b: Option<Value>, mask: Vec<u32>) -> PyResult<Value> {
+        self.open()?;
+        let (elem, n) = self.vector_of("shuffle", &a)?;
+        if let Some(b) = &b {
+            if b.ty != a.ty {
+                return err(format!("shuffle of a {} and a {}", a.ty, b.ty));
+            }
+        }
+        let available = if b.is_some() { 2 * n } else { n };
+        if mask.is_empty() || mask.iter().any(|&i| i >= available) {
+            return err(format!("shuffle mask {mask:?} of {available} elements"));
+        }
+        let ty = Ty::Vector(Arc::new(elem), mask.len() as u32);
+        // SAFETY: a shufflevector of two vectors of one type (the second poison if not
+        // given), with a constant i32 mask whose indices are in range.
+        let r = unsafe {
+            let i32t = self.lt(&Ty::Int(32));
+            let mut lanes: Vec<_> = mask
+                .iter()
+                .map(|&i| c::LLVMConstInt(i32t, i as u64, 0))
+                .collect();
+            let mask = c::LLVMConstVector(lanes.as_mut_ptr(), lanes.len() as u32);
+            let second = match &b {
+                Some(b) => self.v(b)?,
+                None => c::LLVMGetPoison(self.lt(&a.ty)),
+            };
+            c::LLVMBuildShuffleVector(self.b, self.v(&a)?, second, mask, NONAME)
+        };
+        Ok(self.mk(r, ty))
+    }
+
     fn reduce_fadd(&self, vector: Value) -> PyResult<Value> {
         self.open()?;
         let (elem, _) = self.vector_of("reduce_fadd", &vector)?;
@@ -1717,6 +1845,11 @@ impl Cx<'_> {
         Ok(v)
     }
 
+    fn function_ptr(&self, f: &Function) -> PyResult<Value> {
+        self.open()?;
+        Ok(self.konst(f.raw.get(self.m, "function")?, Ty::Ptr))
+    }
+
     fn call(&self, f: &Function, args: Vec<Operand>) -> PyResult<Option<Value>> {
         self.open()?;
         let (fraw, fnty) = (
@@ -1835,14 +1968,16 @@ impl Cx<'_> {
         let mut raw: Vec<LLVMValueRef> = args.iter().map(|a| self.v(a)).collect::<PyResult<_>>()?;
         let r = self.call_raw(fnty, f, &mut raw, &t).unwrap();
         self.fast(self.raw(&r)?);
-        let variants = super::module::vector_variants();
+        let variants = self.m.target.vector_variants.clone();
         if which.has_vector_variant() && !variants.is_empty() {
             let vparams = "v".repeat(args.len());
             let mut names = Vec::new();
             for (isa, lanes64) in variants {
                 let lanes = if f32 { lanes64 * 2 } else { lanes64 };
                 let vname = format!("_ZGV{isa}N{lanes}{vparams}_{name}");
-                if !crate::jit::target::has_symbol(&vname) {
+                // Which functions libmvec has depends on the glibc version: checked
+                // where the code will run. For other targets, the variants are as given.
+                if self.m.target.runs_here && !crate::jit::target::has_symbol(&vname) {
                     continue;
                 }
                 names.push(format!("{vname}({vname})"));
@@ -1897,27 +2032,85 @@ impl Cx<'_> {
         Ok(r)
     }
 
-    fn rt_fail(&self, ctx: Value, message: &str, code: i32) -> PyResult<()> {
+    /// Declare (once) a runtime function of the error path: `cold`, so that the
+    /// blocks calling it are laid out away from the hot code and don't count for
+    /// inlining and unrolling, and `noinline`.
+    fn declare_cold(&self, name: &str, params: &[Ty]) -> (LLVMValueRef, LLVMTypeRef) {
+        let (f, fnty) = self.declare(name, params, &Ty::Void, false);
+        for a in ["cold", "noinline", "nounwind"] {
+            add_fn_attr(self.m, f, a);
+        }
+        (f, fnty)
+    }
+
+    fn error_site(
+        &self,
+        kind: i32,
+        flags: u32,
+        exception: &str,
+        message: &str,
+        origin: &str,
+    ) -> PyResult<Value> {
         self.open()?;
-        if ctx.ty != Ty::Ptr {
-            return err("ctx must be a ptr");
+        let m = self.m;
+        let i32t = self.lt(&Ty::Int(32));
+        // the lengths of `PtStr` are `usize`
+        let size_t = self.lt(&self.size_t());
+        let mut fields = vec![
+            // SAFETY: integer constants of this module's context.
+            unsafe { c::LLVMConstInt(i32t, kind as u64, 0) },
+            // SAFETY: as above.
+            unsafe { c::LLVMConstInt(i32t, flags as u64, 0) },
+        ];
+        for text in [exception, message, origin] {
+            if text.contains('\0') {
+                return err("the strings of an error site can't contain NUL");
+            }
+            // SAFETY: a private constant global of this module holding the string and
+            // its terminator.
+            let g = unsafe {
+                let init =
+                    c::LLVMConstStringInContext2(m.ctx, text.as_ptr() as *const _, text.len(), 0);
+                let g = c::LLVMAddGlobal(m.module, c::LLVMTypeOf(init), c"site_str".as_ptr());
+                c::LLVMSetInitializer(g, init);
+                c::LLVMSetGlobalConstant(g, 1);
+                c::LLVMSetLinkage(g, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+                c::LLVMSetUnnamedAddress(g, llvm_sys::LLVMUnnamedAddr::LLVMGlobalUnnamedAddr);
+                g
+            };
+            fields.push(g);
+            // SAFETY: an integer constant of this module's context.
+            fields.push(unsafe { c::LLVMConstInt(size_t, text.len() as u64, 0) });
         }
-        if code <= 0 {
-            return err("an error code must be positive");
+        // SAFETY: a private constant global with the layout of `PtErrorSite`: two i32,
+        // then three (pointer, length) pairs.
+        let g = unsafe {
+            let init =
+                c::LLVMConstStructInContext(m.ctx, fields.as_mut_ptr(), fields.len() as u32, 0);
+            let g = c::LLVMAddGlobal(m.module, c::LLVMTypeOf(init), c"error_site".as_ptr());
+            c::LLVMSetInitializer(g, init);
+            c::LLVMSetGlobalConstant(g, 1);
+            c::LLVMSetLinkage(g, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+            g
+        };
+        Ok(self.konst(g, Ty::Ptr))
+    }
+
+    fn rt_fail(&self, ctx: Value, site: Value) -> PyResult<()> {
+        self.open()?;
+        if ctx.ty != Ty::Ptr || site.ty != Ty::Ptr {
+            return err("rt_fail(ctx: ptr, site: ptr)");
         }
-        let msg = self.cstr(message)?;
-        // SAFETY: an integer constant of this module's context.
-        let code = self.mk(
-            unsafe { c::LLVMConstInt(self.lt(&Ty::Int(32)), code as u64, 0) },
-            Ty::Int(32),
-        );
-        let (f, fnty) = self.declare(
-            "ptl_rt_set_error",
-            &[Ty::Ptr, Ty::Int(32), Ty::Ptr],
-            &Ty::Void,
-            false,
-        );
-        let mut raw = [self.v(&ctx)?, self.v(&code)?, self.v(&msg)?];
+        let (f, fnty) =
+            self.declare_cold("ptl_rt_fail", &[Ty::Ptr, Ty::Ptr, Ty::Ptr, self.size_t()]);
+        // SAFETY: constants of this module's context.
+        let (null, zero) = unsafe {
+            (
+                c::LLVMConstNull(self.lt(&Ty::Ptr)),
+                c::LLVMConstInt(self.lt(&self.size_t()), 0, 0),
+            )
+        };
+        let mut raw = [self.v(&ctx)?, self.v(&site)?, null, zero];
         self.call_raw(fnty, f, &mut raw, &Ty::Void);
         Ok(())
     }
@@ -1935,14 +2128,14 @@ impl Cx<'_> {
         );
         let (f, fnty) = self.declare(
             "ptl_rt_alloc",
-            &[Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Ptr],
+            &[Ty::Ptr, self.size_t(), self.size_t(), Ty::Ptr],
             &Ty::Ptr,
             false,
         );
         let mut raw = [
             self.v(&ctx)?,
-            self.v(&nbytes)?,
-            self.v(&align)?,
+            self.size_t_arg(self.v(&nbytes)?),
+            self.size_t_arg(self.v(&align)?),
             self.v(&owner_slot)?,
         ];
         Ok(self.call_raw(fnty, f, &mut raw, &Ty::Ptr).unwrap())
@@ -1971,7 +2164,7 @@ impl Cx<'_> {
         );
         let (f, fnty) = self.declare(
             "ptl_rt_alloc_result",
-            &[Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Ptr, Ty::Ptr],
+            &[Ty::Ptr, self.size_t(), self.size_t(), Ty::Ptr, Ty::Ptr],
             &Ty::Ptr,
             false,
         );
@@ -1986,8 +2179,8 @@ impl Cx<'_> {
         };
         let mut raw = [
             self.v(&ctx)?,
-            self.v(&nbytes)?,
-            self.v(&align)?,
+            self.size_t_arg(self.v(&nbytes)?),
+            self.size_t_arg(self.v(&align)?),
             self.v(&flags)?,
             self.v(&owner)?,
         ];
@@ -2026,7 +2219,7 @@ impl Cx<'_> {
         if at_entry && unsafe { c::LLVMIsAConstantInt(self.raw(&nbytes)?) }.is_null() {
             return err("rt_scratch at_entry needs a constant size");
         }
-        let (f, fnty) = self.declare("ptl_rt_scratch", &[Ty::Ptr, Ty::Int(64)], &Ty::Ptr, false);
+        let (f, fnty) = self.declare("ptl_rt_scratch", &[Ty::Ptr, self.size_t()], &Ty::Ptr, false);
         // Like malloc: new memory of `nbytes` (or null), not reachable through any other
         // pointer, that touches no memory LLVM sees. Its end is `rt_scratch_free`.
         scratch_attrs(self.m, f, ALLOC_UNINITIALIZED, MEM_INACCESSIBLE);
@@ -2041,7 +2234,7 @@ impl Cx<'_> {
                 a("allocsize", (1 << 32) | 0xFFFF_FFFF),
             );
         }
-        let mut raw = [self.v(&ctx)?, self.v(&nbytes)?];
+        let mut raw = [self.v(&ctx)?, self.size_t_arg(self.v(&nbytes)?)];
         if !at_entry {
             return Ok(self.call_raw(fnty, f, &mut raw, &Ty::Ptr).unwrap());
         }
@@ -2114,19 +2307,37 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn rt_error_context(&self, ctx: Value, context: &str) -> PyResult<()> {
+    fn rt_error_frame(&self, ctx: Value, step: i64) -> PyResult<()> {
         self.open()?;
         if ctx.ty != Ty::Ptr {
             return err("ctx must be a ptr");
         }
-        let msg = self.cstr(context)?;
-        let (f, fnty) = self.declare(
-            "ptl_rt_error_context",
-            &[Ty::Ptr, Ty::Ptr],
-            &Ty::Void,
-            false,
+        let (f, fnty) = self.declare_cold("ptl_rt_error_frame", &[Ty::Ptr, Ty::Int(64)]);
+        // SAFETY: an integer constant of this module's context.
+        let step = unsafe { c::LLVMConstInt(self.lt(&Ty::Int(64)), step as u64, 1) };
+        let mut raw = [self.v(&ctx)?, step];
+        self.call_raw(fnty, f, &mut raw, &Ty::Void);
+        Ok(())
+    }
+
+    fn rt_error_iteration(
+        &self,
+        ctx: Value,
+        iteration: Operand,
+        drop_frames: bool,
+    ) -> PyResult<()> {
+        self.open()?;
+        let iteration = self.i64_of("rt_error_iteration iteration", iteration)?;
+        if ctx.ty != Ty::Ptr {
+            return err("ctx must be a ptr");
+        }
+        let (f, fnty) = self.declare_cold(
+            "ptl_rt_error_iteration",
+            &[Ty::Ptr, Ty::Int(64), Ty::Int(32)],
         );
-        let mut raw = [self.v(&ctx)?, self.v(&msg)?];
+        // SAFETY: an integer constant of this module's context.
+        let drop_frames = unsafe { c::LLVMConstInt(self.lt(&Ty::Int(32)), drop_frames as u64, 0) };
+        let mut raw = [self.v(&ctx)?, self.v(&iteration)?, drop_frames];
         self.call_raw(fnty, f, &mut raw, &Ty::Void);
         Ok(())
     }
@@ -2185,6 +2396,14 @@ impl Cx<'_> {
 
 #[pymethods]
 impl Builder {
+    /// What the module's code is generated for (`Module.target`): code that depends on
+    /// it reads it here, such as the layout of the kernel ABI's array
+    /// (`Target.ptarray_offsets`).
+    #[getter]
+    fn target(&self, py: Python<'_>) -> PyResult<super::PyTarget> {
+        self.with(py, |cx| Ok(super::PyTarget(cx.m.target.clone())))
+    }
+
     // ------------------------------------------------------------ constants
 
     fn const_int(&self, py: Python<'_>, ty: PyType, value: i128) -> PyResult<Value> {
@@ -2247,6 +2466,42 @@ impl Builder {
     /// `values`.
     fn const_array(&self, py: Python<'_>, ty: PyType, values: Vec<f64>) -> PyResult<Value> {
         self.with(py, |cx| cx.const_array(ty, values))
+    }
+
+    /// Pointer to private constant bytes `data`, aligned to `align` bytes: the contents
+    /// of an array constant, or a kernel saved to be loaded at run time.
+    #[pyo3(signature = (data, align = 1))]
+    fn const_bytes(&self, py: Python<'_>, data: &[u8], align: u32) -> PyResult<Value> {
+        self.with(py, |cx| cx.const_bytes(data, align))
+    }
+
+    /// Pointer to a new global `name` of the module holding a pointer, NULL at first:
+    /// an entry of its link table, which its code loads. An `exported` one keeps a
+    /// symbol (`Module.symbol(name)`), so that its address can be looked up once the
+    /// module is compiled (`CompiledModule.address(name)`) and the entry written from
+    /// outside; the others are the module's own.
+    #[pyo3(signature = (name, exported = false))]
+    fn global_ptr(&self, py: Python<'_>, name: &str, exported: bool) -> PyResult<Value> {
+        self.with(py, |cx| cx.global_ptr(name, exported))
+    }
+
+    /// Pointer to a new global `name` of the module: `size` writable bytes, zero at
+    /// first, aligned to `align` bytes. An `exported` one keeps a symbol, so that its
+    /// address can be looked up once the module is compiled
+    /// (`CompiledModule.address(name)`) and read from outside, as the program's
+    /// profile counters are:
+    ///
+    ///     cells = b.global_zeros("profile", 8 * n, 8, exported=True)
+    #[pyo3(signature = (name, size, align = 8, exported = false))]
+    fn global_zeros(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        size: u64,
+        align: u32,
+        exported: bool,
+    ) -> PyResult<Value> {
+        self.with(py, |cx| cx.global_zeros(name, size, align, exported))
     }
 
     /// Give float instructions built from now on only `contract` (`on`), or the
@@ -2391,6 +2646,21 @@ impl Builder {
         index: Operand,
     ) -> PyResult<Value> {
         self.with(py, |cx| cx.insert_element(vector, value, index))
+    }
+
+    /// LLVM's shufflevector: a vector whose elements are those of `a` (followed by
+    /// those of `b`) at the indices in `mask`. For example `b.shuffle(v, [3, 2, 1, 0])`
+    /// reverses a vector of 4, to load elements that are a negative stride apart with
+    /// one vector load.
+    #[pyo3(signature = (a, mask, b=None))]
+    fn shuffle(
+        &self,
+        py: Python<'_>,
+        a: Value,
+        mask: Vec<u32>,
+        b: Option<Value>,
+    ) -> PyResult<Value> {
+        self.with(py, |cx| cx.shuffle(a, b, mask))
     }
 
     /// The sum of the elements of a float vector: a horizontal reduction, as a tree
@@ -2575,6 +2845,13 @@ impl Builder {
 
     // ------------------------------------------------------------ calls
 
+    /// The address of the function `f` of this module (one it defines or declares), as
+    /// a ptr value: for code that hands a function on, such as a package's entry giving
+    /// the runtime its kernel and its release function.
+    fn function_ptr(&self, py: Python<'_>, f: PyRef<'_, Function>) -> PyResult<Value> {
+        self.with(py, |cx| cx.function_ptr(&f))
+    }
+
     /// Call a function of this module.
     fn call(
         &self,
@@ -2630,12 +2907,35 @@ impl Builder {
 
     // ------------------------------------------------------------ runtime
 
-    /// Report an error on `ctx` (the function should then return nonzero): `message`,
-    /// with the error code `code` (`ERR_RUNTIME` etc., or a code `codegen/errors.py`
-    /// added), which decides the exception the call raises.
-    #[pyo3(signature = (ctx, message, code = crate::runtime::ERR_RUNTIME))]
-    fn rt_fail(&self, py: Python<'_>, ctx: Value, message: &str, code: i32) -> PyResult<()> {
-        self.with(py, |cx| cx.rt_fail(ctx, message, code))
+    /// A pointer to a constant `PtErrorSite` of the module (`runtime/error.rs`): a
+    /// place that can fail, of the error kind `kind` (`ERR_VALUE` etc.) with `flags`
+    /// (`PT_RECOVERABLE`), the qualified name of its exception class, its message, and
+    /// the node it belongs to. The strings must not contain NUL. Make one per site and
+    /// module, and fail at it with `rt_fail`:
+    ///
+    /// ```python
+    /// site = b.error_site(ERR_VALUE, 0, "ValueError", "shapes don't match", "Add")
+    /// ```
+    #[pyo3(signature = (kind, flags, exception, message, origin))]
+    fn error_site(
+        &self,
+        py: Python<'_>,
+        kind: i32,
+        flags: u32,
+        exception: &str,
+        message: &str,
+        origin: &str,
+    ) -> PyResult<Value> {
+        self.with(py, |cx| {
+            cx.error_site(kind, flags, exception, message, origin)
+        })
+    }
+
+    /// Report a failure at the error site `site` on `ctx`; the function should then
+    /// return nonzero. The call is cold: the code around it is laid out for not
+    /// failing.
+    fn rt_fail(&self, py: Python<'_>, ctx: Value, site: Value) -> PyResult<()> {
+        self.with(py, |cx| cx.rt_fail(ctx, site))
     }
 
     /// A new buffer of `nbytes` (i64), 64-byte aligned. Writes the owning reference to
@@ -2707,9 +3007,25 @@ impl Builder {
         self.with(py, |cx| cx.rt_decref(ctx, buffer))
     }
 
-    /// Prefix the error reported on `ctx` with `context` ("context: message").
-    fn rt_error_context(&self, py: Python<'_>, ctx: Value, context: &str) -> PyResult<()> {
-        self.with(py, |cx| cx.rt_error_context(ctx, context))
+    /// The error reported on `ctx` passes up through a level of the program, which
+    /// failed at its step `step`: record it in the error's path.
+    fn rt_error_frame(&self, py: Python<'_>, ctx: Value, step: i64) -> PyResult<()> {
+        self.with(py, |cx| cx.rt_error_frame(ctx, step))
+    }
+
+    /// The error reported on `ctx` passes out of iteration `iteration` (i64) of a
+    /// loop; the next frame takes it. With `drop_frames`, the frames recorded so far
+    /// are dropped: they are steps of a graph that isn't one of the user's, such as a
+    /// Blockwise's core.
+    #[pyo3(signature = (ctx, iteration, drop_frames = false))]
+    fn rt_error_iteration(
+        &self,
+        py: Python<'_>,
+        ctx: Value,
+        iteration: Operand,
+        drop_frames: bool,
+    ) -> PyResult<()> {
+        self.with(py, |cx| cx.rt_error_iteration(ctx, iteration, drop_frames))
     }
 
     /// Nanoseconds on a monotonic clock (i64), for profiling.

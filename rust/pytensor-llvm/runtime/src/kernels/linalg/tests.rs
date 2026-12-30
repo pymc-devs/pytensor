@@ -3,7 +3,7 @@
 //! (`A x = b`, `P L U = A`, ...), not against reference values.
 
 use super::*;
-use crate::abi::OutputMode::{Allocated, Provided};
+use crate::testing::Mode::{self, Allocated, Provided};
 use crate::testing::{In, Out, call};
 
 /// The faer kernels' layouts of outputs with `ndims` axes each.
@@ -71,7 +71,7 @@ fn half(a: &[f64], n: usize, lower: bool) -> Vec<f64> {
 
 /// The matrix `a` (m x n, C order) as inputs of several layouts, each with provided
 /// outputs: C, Fortran, with gaps, read backwards; and C again with allocated outputs.
-fn cases(a: &[f64], m: usize, n: usize) -> Vec<(In, OutputMode)> {
+fn cases(a: &[f64], m: usize, n: usize) -> Vec<(In, Mode)> {
     let backwards: Vec<f64> = (0..m)
         .rev()
         .flat_map(|i| a[i * n..(i + 1) * n].to_vec())
@@ -103,7 +103,6 @@ fn dot_of_vectors_and_matrices() {
         };
         let kernel = Dot::<f64> {
             parallel: false,
-            mode,
             layouts: layouts(&[1]),
             element: PhantomData,
         };
@@ -113,7 +112,6 @@ fn dot_of_vectors_and_matrices() {
     let w = [1.0, 2.0, 3.0, 4.0, 5.0];
     let kernel = Dot::<f64> {
         parallel: false,
-        mode: Provided,
         layouts: layouts(&[1]),
         element: PhantomData,
     };
@@ -125,7 +123,6 @@ fn dot_of_vectors_and_matrices() {
     assert_close(&r.unwrap()[0].values::<f64>(), &mm(&w, &a, 1, 5, 3));
     let kernel = Dot::<f64> {
         parallel: false,
-        mode: Allocated,
         layouts: layouts(&[2]),
         element: PhantomData,
     };
@@ -150,7 +147,6 @@ fn cholesky_and_solve_triangular() {
         for lower in [true, false] {
             let kernel = Cholesky::<f64> {
                 parallel: false,
-                mode,
                 layouts: layouts(&[2]),
                 lower,
                 element: PhantomData,
@@ -169,7 +165,6 @@ fn cholesky_and_solve_triangular() {
     }
     let kernel = Cholesky::<f64> {
         parallel: false,
-        mode: Provided,
         layouts: layouts(&[2]),
         lower: true,
         element: PhantomData,
@@ -193,7 +188,6 @@ fn cholesky_and_solve_triangular() {
         ] {
             let kernel = SolveTriangular::<f64> {
                 parallel: false,
-                mode,
                 layouts: layouts(&[1]),
                 lower,
                 unit_diagonal,
@@ -210,7 +204,6 @@ fn cholesky_and_solve_triangular() {
     }
     let kernel = SolveTriangular::<f64> {
         parallel: false,
-        mode: Provided,
         layouts: layouts(&[1]),
         lower: true,
         unit_diagonal: false,
@@ -236,7 +229,6 @@ fn solve() {
         for (x, mode) in cases(&a, 3, 3) {
             let kernel = Solve::<f64> {
                 parallel: false,
-                mode,
                 layouts: layouts(&[1]),
                 assume,
                 element: PhantomData,
@@ -252,7 +244,6 @@ fn solve() {
         // a matrix right-hand side with gaps, into Fortran order
         let kernel = Solve::<f64> {
             parallel: false,
-            mode: Provided,
             layouts: layouts(&[2]),
             assume,
             element: PhantomData,
@@ -278,7 +269,6 @@ fn solve() {
         ] {
             let kernel = Solve::<f64> {
                 parallel: false,
-                mode: Provided,
                 layouts: layouts(&[1]),
                 assume,
                 element: PhantomData,
@@ -291,7 +281,6 @@ fn solve() {
     // float32
     let kernel = Solve::<f32> {
         parallel: false,
-        mode: Allocated,
         layouts: layouts(&[1]),
         assume: Assume::General,
         element: PhantomData,
@@ -325,7 +314,6 @@ fn cholesky_solve_reads_one_triangle() {
         for (x, mode) in cases(&factor, 3, 3) {
             let kernel = CholeskySolve::<f64> {
                 parallel: false,
-                mode,
                 layouts: layouts(&[1]),
                 lower,
                 element: PhantomData,
@@ -346,7 +334,6 @@ fn inverse() {
     for (x, mode) in cases(&A, 3, 3) {
         let kernel = MatrixInverse::<f64> {
             parallel: false,
-            mode,
             layouts: layouts(&[2]),
             element: PhantomData,
         };
@@ -355,7 +342,6 @@ fn inverse() {
     }
     let kernel = MatrixInverse::<f64> {
         parallel: false,
-        mode: Provided,
         layouts: layouts(&[2]),
         element: PhantomData,
     };
@@ -384,7 +370,6 @@ fn determinants() {
     for (x, mode) in cases(&A, 3, 3) {
         let kernel = Det::<f64> {
             parallel: false,
-            mode,
             layouts: layouts(&[0]),
             element: PhantomData,
         };
@@ -393,7 +378,6 @@ fn determinants() {
     }
     let kernel = SLogDet::<f64> {
         parallel: false,
-        modes: [Provided, Allocated],
         layouts: layouts(&[0, 0]),
         element: PhantomData,
     };
@@ -410,7 +394,6 @@ fn determinants() {
     );
     let kernel = Det::<f64> {
         parallel: false,
-        mode: Allocated,
         layouts: layouts(&[0]),
         element: PhantomData,
     };
@@ -451,7 +434,6 @@ fn lu_factor() {
     for (x, mode) in cases(&A, 3, 3) {
         let kernel = LUFactor::<f64> {
             parallel: false,
-            modes: [mode, mode],
             layouts: layouts(&[2, 1]),
             element: PhantomData,
         };
@@ -465,7 +447,6 @@ fn lu_factor() {
     }
     let kernel = LUFactor::<f64> {
         parallel: false,
-        modes: [Provided, Provided],
         layouts: layouts(&[2, 1]),
         element: PhantomData,
     };
@@ -480,7 +461,6 @@ fn lu_in_its_three_forms() {
     for (x, mode) in cases(&A, 3, 3) {
         let kernel = LU::<f64> {
             parallel: false,
-            modes: vec![mode; 3],
             layouts: layouts(&[2, 2, 2]),
             form: LuForm::Matrix,
             element: PhantomData,
@@ -501,7 +481,6 @@ fn lu_in_its_three_forms() {
     // p: A = L[p] U
     let kernel = LU::<f64> {
         parallel: false,
-        modes: vec![Provided, Allocated, Provided],
         layouts: layouts(&[1, 2, 2]),
         form: LuForm::Indices,
         element: PhantomData,
@@ -522,7 +501,6 @@ fn lu_in_its_three_forms() {
     // (P L, U)
     let kernel = LU::<f64> {
         parallel: false,
-        modes: vec![Allocated; 2],
         layouts: layouts(&[2, 2]),
         form: LuForm::PermuteL,
         element: PhantomData,
@@ -544,7 +522,6 @@ fn pivots_to_permutations() {
     // pivots [1, 2, 2]: rows [0, 1, 2] become [1, 0, 2], then [1, 2, 0]
     for (inverse, expected) in [(true, [1i64, 2, 0]), (false, [2, 0, 1])] {
         let kernel = PivotToPermutations::<i32> {
-            mode: Provided,
             layouts: layouts(&[1]),
             inverse,
             element: PhantomData,
@@ -556,7 +533,6 @@ fn pivots_to_permutations() {
         );
         assert_eq!(r.unwrap()[0].values::<i64>(), expected);
         let kernel = PivotToPermutations::<i64> {
-            mode: Allocated,
             layouts: layouts(&[1]),
             inverse,
             element: PhantomData,
@@ -566,7 +542,6 @@ fn pivots_to_permutations() {
         assert_eq!(r.unwrap()[0].values::<i64>(), expected);
     }
     let kernel = PivotToPermutations::<i32> {
-        mode: Provided,
         layouts: layouts(&[1]),
         inverse: true,
         element: PhantomData,
@@ -587,7 +562,6 @@ fn eigh() {
     for (x, mode) in cases(&S, 3, 3) {
         let kernel = Eigh::<f64> {
             parallel: false,
-            modes: vec![mode; 2],
             layouts: layouts(&[1, 2]),
             lower: true,
             vectors: true,
@@ -605,7 +579,6 @@ fn eigh() {
     // the upper triangle, eigenvalues alone
     let kernel = Eigh::<f64> {
         parallel: false,
-        modes: vec![Allocated],
         layouts: layouts(&[1]),
         lower: false,
         vectors: false,
@@ -627,7 +600,6 @@ fn svd() {
         for (x, mode) in cases(&a, m, n) {
             let kernel = Svd::<f64> {
                 parallel: false,
-                modes: vec![mode; 3],
                 layouts: layouts(&[2, 1, 2]),
                 full_matrices: true,
                 compute_uv: true,
@@ -657,7 +629,6 @@ fn svd() {
         let s = singular_values.unwrap();
         let kernel = Svd::<f64> {
             parallel: false,
-            modes: vec![Allocated; 3],
             layouts: layouts(&[2, 1, 2]),
             full_matrices: false,
             compute_uv: true,
@@ -682,7 +653,6 @@ fn svd() {
         assert_close(&mm(&us, &r[2].values::<f64>(), m, k, n), &a);
         let kernel = Svd::<f64> {
             parallel: false,
-            modes: vec![Provided],
             layouts: layouts(&[1]),
             full_matrices: true,
             compute_uv: false,
@@ -705,7 +675,6 @@ fn qr() {
         for (x, mode) in cases(&a, m, n) {
             let kernel = Qr::<f64> {
                 parallel: false,
-                modes: vec![mode; 2],
                 layouts: layouts(&[2, 2]),
                 mode: QrMode::Full,
                 element: PhantomData,
@@ -728,7 +697,6 @@ fn qr() {
         let full_r = full_r.unwrap();
         let kernel = Qr::<f64> {
             parallel: false,
-            modes: vec![Allocated; 2],
             layouts: layouts(&[2, 2]),
             mode: QrMode::Economic,
             element: PhantomData,
@@ -746,7 +714,6 @@ fn qr() {
         assert_close(&r[1].values::<f64>(), &full_r[..k * n]);
         let kernel = Qr::<f64> {
             parallel: false,
-            modes: vec![Provided],
             layouts: layouts(&[2]),
             mode: QrMode::R,
             element: PhantomData,
@@ -765,7 +732,6 @@ fn pinv() {
     for (x, mode) in cases(&TALL, 3, 2) {
         let kernel = MatrixPinv::<f64> {
             parallel: false,
-            mode,
             layouts: layouts(&[2]),
             hermitian: false,
             element: PhantomData,
@@ -777,7 +743,6 @@ fn pinv() {
     }
     let kernel = MatrixPinv::<f64> {
         parallel: false,
-        mode: Provided,
         layouts: layouts(&[2]),
         hermitian: true,
         element: PhantomData,
@@ -796,7 +761,6 @@ fn empty_matrices() {
     let r = call(
         &Det::<f64> {
             parallel: false,
-            mode: Provided,
             layouts: layouts(&[0]),
             element: PhantomData,
         },
@@ -807,7 +771,6 @@ fn empty_matrices() {
     let r = call(
         &MatrixInverse::<f64> {
             parallel: false,
-            mode: Allocated,
             layouts: layouts(&[2]),
             element: PhantomData,
         },
@@ -817,7 +780,6 @@ fn empty_matrices() {
     assert_eq!(r.unwrap()[0].shape, [0, 0]);
     let kernel = Eigh::<f64> {
         parallel: false,
-        modes: vec![Allocated; 2],
         layouts: layouts(&[1, 2]),
         lower: true,
         vectors: true,
@@ -831,7 +793,6 @@ fn empty_matrices() {
     assert_eq!(r.unwrap()[1].shape, [0, 0]);
     let kernel = Svd::<f64> {
         parallel: false,
-        modes: vec![Allocated; 3],
         layouts: layouts(&[2, 1, 2]),
         full_matrices: true,
         compute_uv: true,
@@ -849,7 +810,6 @@ fn empty_matrices() {
     );
     let kernel = Qr::<f64> {
         parallel: false,
-        modes: vec![Allocated; 2],
         layouts: layouts(&[2, 2]),
         mode: QrMode::Full,
         element: PhantomData,
@@ -861,7 +821,6 @@ fn empty_matrices() {
     );
     let kernel = MatrixPinv::<f64> {
         parallel: false,
-        mode: Allocated,
         layouts: layouts(&[2]),
         hermitian: false,
         element: PhantomData,

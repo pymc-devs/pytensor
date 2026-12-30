@@ -9,9 +9,9 @@
 //! parallelism at all (`PtCtx::parallel`; chunks then run one after the other). A single
 //! chunk runs directly on the caller's context.
 
+use crate::runtime::error::SITE_INTERNAL;
 use crate::runtime::{PtCtx, runtime};
 use rand_core::Rng;
-use rayon::prelude::*;
 use std::cell::RefCell;
 
 /// What a caller hands to the pool (`ThreadPool::install`) and waits for: a context,
@@ -44,7 +44,8 @@ fn mix(base: u64, k: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Run chunk `k` on a context of this thread.
+/// Run chunk `k` on a context of this thread. Returns the context if the chunk failed,
+/// with its error, for the caller to take over and give back (`give_back`); else None.
 ///
 /// SAFETY: `body` has the `BodyFn` contract and `captures` is what it expects.
 unsafe fn run_chunk(
@@ -55,31 +56,33 @@ unsafe fn run_chunk(
     k: i64,
     seed: u64,
     parallel: bool,
-) -> Option<(i32, String)> {
+) -> Option<PtCtx> {
     let mut child = CHILDREN.with(|c| c.borrow_mut().pop()).unwrap_or_default();
     child.seed(seed);
     child.parallel = parallel;
-    child.error = None;
+    child.error.clear();
     let start = k * grain;
     let end = n.min(start + grain);
     let mark = child.scratch_mark();
     // SAFETY: the function's contract; `child` is ours for the call.
     let rc = unsafe { body(&mut child, captures as *const u8, start, end) };
     child.scratch_release(mark);
-    let r = if rc != 0 {
-        Some((
-            rc,
-            child
-                .error
-                .take()
-                .map(|(_, m)| m)
-                .unwrap_or_else(|| format!("error {rc}")),
-        ))
-    } else {
-        None
-    };
+    if rc == 0 {
+        CHILDREN.with(|c| c.borrow_mut().push(child));
+        return None;
+    }
+    if !child.error.is_set() {
+        child.fail(
+            &SITE_INTERNAL,
+            &format!("a parallel chunk failed with {rc} and reported nothing"),
+        );
+    }
+    Some(child)
+}
+
+/// Return a context `run_chunk` handed out to the contexts of this thread.
+fn give_back(child: PtCtx) {
     CHILDREN.with(|c| c.borrow_mut().push(child));
-    r
 }
 
 /// # Safety
@@ -93,6 +96,22 @@ pub unsafe extern "C" fn rt_parallel_for(
     body: BodyFn,
     captures: *const u8,
 ) -> i32 {
+    /// `chunk(k)` for the chunks `0..chunks`, on the pool's threads. Without the
+    /// `parallel` feature the pool has one thread, so this isn't called; the chunks
+    /// would run in order.
+    fn on_pool(
+        chunks: i64,
+        chunk: impl Fn(i64) -> Option<PtCtx> + Send + Sync,
+    ) -> Vec<Option<PtCtx>> {
+        #[cfg(feature = "parallel")]
+        return runtime().install(|| {
+            use rayon::prelude::*;
+            (0..chunks).into_par_iter().map(chunk).collect()
+        });
+        #[cfg(not(feature = "parallel"))]
+        return (0..chunks).map(chunk).collect();
+    }
+
     let grain = grain.max(1);
     let n = n.max(0);
     if n <= grain {
@@ -105,18 +124,14 @@ pub unsafe extern "C" fn rt_parallel_for(
     let base = parent.rng.next_u64();
     let parallel = parent.parallel && runtime().threads() > 1;
     let captures = captures as usize;
-    // SAFETY (both): `body` and `captures` as promised by our caller.
-    let errors: Vec<Option<(i32, String)>> = if parallel {
-        runtime().pool().install(|| {
-            (0..chunks)
-                .into_par_iter()
-                .map(|k| unsafe {
-                    run_chunk(body, captures, n, grain, k, mix(base, k as u64), true)
-                })
-                .collect()
+    let failed: Vec<Option<PtCtx>> = if parallel {
+        // SAFETY: `body` and `captures` as promised by our caller.
+        on_pool(chunks, |k| unsafe {
+            run_chunk(body, captures, n, grain, k, mix(base, k as u64), true)
         })
     } else {
         (0..chunks)
+            // SAFETY: as above.
             .map(|k| unsafe {
                 run_chunk(
                     body,
@@ -130,12 +145,14 @@ pub unsafe extern "C" fn rt_parallel_for(
             })
             .collect()
     };
-    // the first failing chunk's error (by index: the same whatever ran first)
-    match errors.into_iter().flatten().next() {
-        Some((rc, msg)) => {
-            parent.error = Some((rc, msg));
-            rc
+    // the first failing chunk's error, by index: the same whatever ran first
+    let mut rc = 0;
+    for mut child in failed.into_iter().flatten() {
+        if rc == 0 {
+            parent.error.take_from(&mut child.error);
+            rc = 1;
         }
-        None => 0,
+        give_back(child);
     }
+    rc
 }

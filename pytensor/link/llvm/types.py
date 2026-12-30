@@ -14,13 +14,17 @@ import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 import pytensor.scalar as ps
 from pytensor.link.llvm.layout import Layout
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.type import DenseTensorType
+from pytensor.tensor.variable import TensorConstant
 
 
 if TYPE_CHECKING:
+    from pytensor.graph.basic import Variable
     from pytensor.graph.type import HasDataType, Type
 
 
@@ -127,6 +131,26 @@ class NoneRepr:
 
 #: How a value of a PyTensor type is passed in generated code.
 type Representation = ScalarRepr | TensorRepr | NoneRepr
+
+
+def is_external(var: Variable, min_bytes: int) -> bool:
+    """Is `var` an external constant: a dense tensor constant of at least `min_bytes`
+    bytes that isn't 0-d (the linker option `external_constant_bytes`)? Code reads
+    such a constant where numpy keeps it, as an argument, instead of having its values
+    built in, so that the code doesn't depend on them. For example, observed data of
+    a model: the same model with new data then reuses its compiled node modules.
+
+    The units rewrite makes external constants inputs of the units that read them
+    and moves them out of inner graphs (`GroupIntoUnits.lift_external_constants`),
+    the planner binds them through the program's link table
+    (`PlannedGraph.external_constants`), and module keys leave out their values
+    (`cache.module_key`)."""
+    return (
+        isinstance(var, TensorConstant)
+        and isinstance(var.data, np.ndarray)
+        and var.type.ndim > 0
+        and var.data.nbytes >= min_bytes
+    )
 
 
 def is_absent(t: Type) -> bool:

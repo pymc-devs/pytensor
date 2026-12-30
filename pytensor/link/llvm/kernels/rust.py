@@ -6,10 +6,10 @@ no Rust kernel; `in_layouts` are the inputs' layouts (layout.py; None where
 unknown). Each kernel is made for its inputs' layouts and the number of axes of its
 outputs (`made_for`), and chooses the layouts of its outputs then
 (`Kernel::output_layouts`, in Rust next to the kernel; the counterpart of
-`llvm_layout` for generated code). Whether an output is provided or allocated is
-decided here (`fresh_modes`): an output that may be written into an input the node
-overwrites is passed in a slot, which the kernel fills with that input or new memory.
-Generated code calls them for the nodes no emitter supports (dispatch/fallback.py).
+`llvm_layout` for generated code). Whether an output is provided or allocated is the
+caller's choice per call (`PT_PROVIDED`): an output that may be written into an input
+the node overwrites is passed in a slot, which the kernel fills with that input or new
+memory. Generated code calls them for the nodes no emitter supports (dispatch/fallback.py).
 """
 
 from __future__ import annotations
@@ -39,30 +39,14 @@ def made_for(node, in_layouts) -> tuple[list, list[int]]:
     return ins, [var.type.ndim for var in node.outputs]
 
 
-def fresh_modes(node, slots=frozenset()):
-    """The mode of each output of `node`: provided for a static shape, else allocated
-    by the kernel, and allocated for those in `slots` (they may be written into an
-    input: the kernel takes the input or allocates)."""
-    m = runtime().OutputMode
-    return [
-        m.Provided
-        if k not in slots and all(s is not None for s in var.type.shape)
-        else m.Allocated
-        for k, var in enumerate(node.outputs)
-    ]
-
-
 @singledispatch
-def rust_kernel(
-    op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()
-) -> Any:
+def rust_kernel(op, node, in_layouts=None, linalg_parallel=False) -> Any:
     """A Rust kernel for `node`, or None. It is made for the inputs' layouts, and
     chooses the layouts of its outputs then (`Kernel::output_layouts`, next to the
     kernel in Rust).
 
     `linalg_parallel`: may the linear algebra kernels (faer) use the thread pool? The
-    linker's option of that name. `slots`: the outputs passed in a slot whatever their
-    shape (`fresh_modes`)."""
+    linker's option of that name."""
     return None
 
 
@@ -106,13 +90,12 @@ def _register_more():
     from pytensor.tensor.sort import SortOp
 
     @rust_kernel.register(SortOp)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         x = node.inputs[0]
         if x.type.ndim == 0 or x.type.dtype not in ("float64", "float32", "int64"):
             return None
         axis = int(op.axis) % x.type.ndim
         return runtime().Sort(
-            fresh_modes(node, slots)[0],
             np.dtype(x.type.dtype),
             axis,
             op.kind in ("mergesort", "stable"),
@@ -120,12 +103,11 @@ def _register_more():
         )
 
     @rust_kernel.register(Cholesky)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _float_dtype(node)
         if dt is None or node.inputs[0].type.ndim != 2:
             return None
         return runtime().Cholesky(
-            fresh_modes(node, slots)[0],
             dt,
             bool(op.lower),
             linalg_parallel,
@@ -133,7 +115,7 @@ def _register_more():
         )
 
     @rust_kernel.register(SolveTriangular)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _float_dtype(node)
         if (
             dt is None
@@ -142,7 +124,6 @@ def _register_more():
         ):
             return None
         return runtime().SolveTriangular(
-            fresh_modes(node, slots)[0],
             dt,
             bool(op.lower),
             bool(op.unit_diagonal),
@@ -151,7 +132,7 @@ def _register_more():
         )
 
     @rust_kernel.register(Solve)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         # For real matrices, hermitian is symmetric.
         assume_a = {"gen": "gen", "sym": "sym", "her": "sym", "pos": "pos"}.get(
             op.assume_a
@@ -160,7 +141,6 @@ def _register_more():
         if dt is None or assume_a is None:
             return None
         return runtime().Solve(
-            fresh_modes(node, slots)[0],
             dt,
             assume_a,
             bool(op.lower),
@@ -169,12 +149,11 @@ def _register_more():
         )
 
     @rust_kernel.register(CholeskySolve)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node)
         if dt is None:
             return None
         return runtime().CholeskySolve(
-            fresh_modes(node, slots)[0],
             dt,
             bool(op.lower),
             linalg_parallel,
@@ -182,13 +161,12 @@ def _register_more():
         )
 
     @rust_kernel.register(MatrixInverse)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node)
         return (
             None
             if dt is None
             else runtime().MatrixInverse(
-                fresh_modes(node, slots)[0],
                 dt,
                 linalg_parallel,
                 *made_for(node, in_layouts),
@@ -196,13 +174,12 @@ def _register_more():
         )
 
     @rust_kernel.register(Det)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node)
         return (
             None
             if dt is None
             else runtime().Det(
-                fresh_modes(node, slots)[0],
                 dt,
                 linalg_parallel,
                 *made_for(node, in_layouts),
@@ -210,13 +187,12 @@ def _register_more():
         )
 
     @rust_kernel.register(SLogDet)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node)
         return (
             None
             if dt is None
             else runtime().SLogDet(
-                fresh_modes(node, slots),
                 dt,
                 linalg_parallel,
                 *made_for(node, in_layouts),
@@ -224,13 +200,12 @@ def _register_more():
         )
 
     @rust_kernel.register(LUFactor)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node, int_outputs=(1,))
         return (
             None
             if dt is None
             else runtime().LUFactor(
-                fresh_modes(node, slots),
                 dt,
                 linalg_parallel,
                 *made_for(node, in_layouts),
@@ -238,7 +213,7 @@ def _register_more():
         )
 
     @rust_kernel.register(LU)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         if op.permute_l:
             form, ints = "permute_l", ()
         elif op.p_indices:
@@ -250,7 +225,6 @@ def _register_more():
             None
             if dt is None
             else runtime().LU(
-                fresh_modes(node, slots),
                 dt,
                 form,
                 linalg_parallel,
@@ -259,12 +233,11 @@ def _register_more():
         )
 
     @rust_kernel.register(PivotToPermutations)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = node.inputs[0].type.dtype
         if dt not in ("int32", "int64") or node.outputs[0].type.dtype != "int64":
             return None
         return runtime().PivotToPermutations(
-            fresh_modes(node, slots)[0],
             np.dtype(dt),
             bool(op.inverse),
             *made_for(node, in_layouts),
@@ -272,12 +245,11 @@ def _register_more():
 
     @rust_kernel.register(Eigh)
     @rust_kernel.register(Eigvalsh)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node)
         if dt is None or len(node.inputs) != 1:
             return None  # the generalized problem (b): numba
         return runtime().Eigh(
-            fresh_modes(node, slots),
             dt,
             bool(op.lower),
             isinstance(op, Eigh),
@@ -286,12 +258,11 @@ def _register_more():
         )
 
     @rust_kernel.register(SVD)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node)
         if dt is None:
             return None
         return runtime().SVD(
-            fresh_modes(node, slots),
             dt,
             bool(op.full_matrices),
             bool(op.compute_uv),
@@ -300,12 +271,11 @@ def _register_more():
         )
 
     @rust_kernel.register(QR)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node)
         if dt is None or op.pivoting or op.mode not in ("full", "economic", "r"):
             return None
         return runtime().QR(
-            fresh_modes(node, slots),
             dt,
             op.mode,
             linalg_parallel,
@@ -313,12 +283,11 @@ def _register_more():
         )
 
     @rust_kernel.register(MatrixPinv)
-    def _(op, node, in_layouts=None, linalg_parallel=False, slots=frozenset()):
+    def _(op, node, in_layouts=None, linalg_parallel=False):
         dt = _linalg_dtype(node)
         if dt is None:
             return None
         return runtime().MatrixPinv(
-            fresh_modes(node, slots)[0],
             dt,
             bool(op.hermitian),
             linalg_parallel,

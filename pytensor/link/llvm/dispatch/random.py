@@ -14,19 +14,17 @@ types, like Blockwise).
   one call into scratch memory and then apply the parameters in a loop the vectorizer
   can handle; the others call a sampler per element.
 * Any other is a loop over the batch (`batch_loop`, as a Blockwise's) whose core is
-  one draw of the random variable without batch axes: numba's core function for it
+  one draw of the random variable without batch axes, planned with the node's step
+  (`llvm_plan`, `Planner.core_op`): numba's core function for it
   (`numba_core_rv_funcify`), drawing from the call's state (kernels/numba.py). The loop
   is serial: the draws come in the order numba makes them.
 """
 
 from __future__ import annotations
 
-import weakref
-
 import numpy as np
 
 import pytensor.scalar as ps
-from pytensor.graph.basic import Apply
 from pytensor.link.llvm.codegen.array import Array, size
 from pytensor.link.llvm.codegen.num import cast, load, store
 from pytensor.link.llvm.codegen.types import ir
@@ -40,7 +38,14 @@ from pytensor.link.llvm.dispatch.blockwise import (
     unwrapped,
     wrapped_positions,
 )
-from pytensor.link.llvm.registry import llvm_emit, llvm_supports, supported_types
+from pytensor.link.llvm.registry import (
+    NodePlan,
+    default_layouts,
+    llvm_emit,
+    llvm_plan,
+    llvm_supports,
+    supported_types,
+)
 from pytensor.link.llvm.types import is_absent
 
 
@@ -52,13 +57,32 @@ def _register():
     def _(op, node) -> bool:
         return supported_types(node)
 
+    @llvm_plan.register(RandomVariableWithCoreShape)
+    def _(op, node, input_layouts, ctx) -> NodePlan:
+        """Outputs in new memory, C-contiguous (`OpWithCoreShape`'s layouts). A
+        distribution without a sampler draws in a loop over its core draw, planned for
+        the layouts of the parameters' core parts."""
+        layouts = default_layouts(node)
+        views: list[int | None] = [None] * len(node.outputs)
+        rv = unwrapped(node)
+        if _has_sampler(rv):
+            return NodePlan(layouts, views)
+        rv_layouts = [input_layouts[k] for k in wrapped_positions(node)]
+        core_layouts = [None] + [
+            core_layout(var, layout, var.type.ndim - core_ndim)
+            for var, layout, core_ndim in zip(
+                rv.op.dist_params(rv), rv_layouts[2:], rv.op.ndims_params, strict=True
+            )
+        ]
+        draw = ctx.planner.core_op(node, core_layouts, lambda: _core_draw(rv))
+        return NodePlan(layouts, views, {"draw": draw})
+
     @llvm_emit.register(RandomVariableWithCoreShape)
     def _(op, node, cg, inputs, outputs):
         rv = unwrapped(node)
         args = [inputs[k] for k in wrapped_positions(node)]
-        sampler = SAMPLERS.get(type(rv.op))
-        if sampler is not None and rv.op.ndim_supp == 0:
-            emit_random(rv.op, rv, cg, args, outputs, sampler)
+        if _has_sampler(rv):
+            emit_random(rv.op, rv, cg, args, outputs, SAMPLERS[type(rv.op)])
         else:
             emit_core_draws(rv, cg, args, outputs, core_shape=inputs[0])
 
@@ -203,6 +227,11 @@ class Sampler:
 SAMPLERS: dict = {}
 
 
+def _has_sampler(node) -> bool:
+    """Is the random variable `node` drawn here, by a sampler (`SAMPLERS`)?"""
+    return type(node.op) in SAMPLERS and node.op.ndim_supp == 0
+
+
 def draw_batch(cg, node, size_x, params) -> tuple[list, list[Batched]]:
     """The batch shape of the random variable `node` (i64 lengths): `size` when given
     (`size_x`, None if not), else the parameters' broadcast batch shape; and the
@@ -233,43 +262,28 @@ def draw_batch(cg, node, size_x, params) -> tuple[list, list[Batched]]:
     return batch_shape(cg, operands, batch_ndim, given, str(op)), operands
 
 
-#: node -> the graph of its core draw (`_core_draw`)
-_core_draws: weakref.WeakKeyDictionary[Apply, tuple[list, list]] = (
-    weakref.WeakKeyDictionary()
-)
-
-
 def _core_draw(node) -> tuple[list, list]:
     """The graph of one draw of the random variable `node` without batch axes (and
     without size), as (inputs, outputs): the generator, then the parameters' core
-    parts (a constant one that isn't batched stays a constant)."""
-    if node not in _core_draws:
-        op = node.op
-        rng = op.rng_param(node).type()
-        params = [
-            core_variable(var, var.type.ndim - core_ndim)
-            for var, core_ndim in zip(
-                op.dist_params(node), op.ndims_params, strict=True
-            )
-        ]
-        outputs = op.make_node(rng, None, *params).outputs
-        _core_draws[node] = ([rng, *params], outputs)
-    return _core_draws[node]
+    parts (a constant one that isn't batched stays a constant). Every call builds it
+    again; the planner plans it once per node and input layouts (`Planner.core_op`)."""
+    op = node.op
+    rng = op.rng_param(node).type()
+    params = [
+        core_variable(var, var.type.ndim - core_ndim)
+        for var, core_ndim in zip(op.dist_params(node), op.ndims_params, strict=True)
+    ]
+    return [rng, *params], op.make_node(rng, None, *params).outputs
 
 
 def emit_core_draws(node, cg, inputs, outputs, core_shape: Array) -> None:
     """The random variable `node`: a serial loop over its batch, drawing one core draw
-    per element (`_core_draw`)."""
+    per element (the step's plan of `_core_draw`)."""
     op = node.op
     _, size_x, *params = inputs
     size_x = None if is_absent(op.size_param(node).type) else size_x
     batch, operands = draw_batch(cg, node, size_x, params)
-    graph_inputs, graph_outputs = _core_draw(node)
-    layouts = [None] + [
-        core_layout(var, x.array.layout, len(x.broadcastable))
-        for var, x in zip(op.dist_params(node), operands, strict=True)
-    ]
-    core = cg.core_op_function(graph_inputs, graph_outputs, layouts, name="draw")
+    core = cg.graph_function("draw", error_frames=False)
     batch_ndim = op.batch_ndim(node)
     shapes: list[list[ir.Value]] = [
         [],

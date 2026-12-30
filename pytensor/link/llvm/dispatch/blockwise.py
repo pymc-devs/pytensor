@@ -9,7 +9,8 @@ differ along the batch) isn't generated: numba runs it (`Blockwise.perform`, in 
 mode).
 
 Every iteration runs the core graph (the core op's node, and whatever its `make_node`
-adds) with `Codegen.graph_function`. A core op we generate is inlined into the loop;
+adds), planned with the node's step (`llvm_plan`, `Planner.core_op`) for the layouts
+of the inputs' rows. A core op we generate is inlined into the loop;
 others are calls of their Rust or numba kernels. Every iteration reads the inputs at one
 batch index (at index 0 along broadcast batch axes) and writes the outputs' rows at that
 index (`_BatchRow`). The iterations are independent and may run in parallel.
@@ -19,7 +20,6 @@ index (`_BatchRow`). The iterations are independent and may run in parallel.
 
 from __future__ import annotations
 
-import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -35,9 +35,11 @@ from pytensor.link.llvm.codegen.interface import (
 from pytensor.link.llvm.codegen.types import ir
 from pytensor.link.llvm.layout import Layout
 from pytensor.link.llvm.registry import (
+    NodePlan,
     default_layouts,
     llvm_emit,
     llvm_layout,
+    llvm_plan,
     llvm_supports,
     supported_types,
 )
@@ -48,22 +50,15 @@ from pytensor.tensor.blockwise import BlockwiseWithCoreShape, OpWithCoreShape
 from pytensor.tensor.type import tensor
 
 
-#: wrapper node -> the node it wraps, on the wrapper's inputs (`unwrapped`)
-_unwrapped: weakref.WeakKeyDictionary[Apply, Apply] = weakref.WeakKeyDictionary()
-
-
 def unwrapped(node) -> Apply:
     """The node an `OpWithCoreShape` node wraps (a Blockwise's or a random
     variable's), on the wrapper's own inputs: the wrapper inlined (constants stay
-    visible).
-
-    Every call for the same node returns the same node."""
-    # (imported here: it imports the linkers)
+    visible). Every call builds the node again."""
+    # Imported here, since it imports the linkers.
     from pytensor.compile.rewriting import inline_ofg_node
 
-    if node not in _unwrapped:
-        _unwrapped[node] = inline_ofg_node(node)[0].owner
-    return _unwrapped[node]
+    inner: Apply = inline_ofg_node(node)[0].owner
+    return inner
 
 
 def wrapped_positions(node) -> list[int]:
@@ -83,12 +78,6 @@ def _(op, node, input_layouts, ctx):
     return default_layouts(node)
 
 
-#: node -> its core graph (`blockwise_core`)
-_cores: weakref.WeakKeyDictionary[Apply, tuple[list, list]] = (
-    weakref.WeakKeyDictionary()
-)
-
-
 def blockwise_core(node) -> tuple[list, list]:
     """The graph the batch loop of the Blockwise `node` runs in each iteration, as
     (inputs, outputs). `node` is the `unwrapped` node of a `BlockwiseWithCoreShape`.
@@ -104,16 +93,11 @@ def blockwise_core(node) -> tuple[list, list]:
     input is a new variable of its core type. Graph walks must stop at the inputs,
     since some of them belong to the outer graph.
 
-    The result is cached, so every call for the same node returns the same variables.
-    The planner relies on this, because it caches planned graphs by their
-    variables."""
-    if node not in _cores:
-        op = node.op
-        core_inputs, _ = op._core_inputs(
-            node.inputs, propagate_unbatched_core_inputs=True
-        )
-        _cores[node] = (core_inputs, op.core_op.make_node(*core_inputs).outputs)
-    return _cores[node]
+    Every call builds the graph again. The planner plans it once per node and input
+    layouts (`Planner.core_op`)."""
+    op = node.op
+    core_inputs, _ = op._core_inputs(node.inputs, propagate_unbatched_core_inputs=True)
+    return core_inputs, op.core_op.make_node(*core_inputs).outputs
 
 
 def core_variable(var: Variable, batch_ndim: int) -> Variable:
@@ -246,7 +230,7 @@ class _BatchRow(OutputDestination):
     row: Array | None = None
 
     @property
-    def scalar_type(self) -> ScalarType:  # type: ignore[override]
+    def scalar_type(self) -> ScalarType:
         return self.out.scalar_type
 
     def allocate(self, shape: list) -> Array:
@@ -294,10 +278,12 @@ def batch_loop(
                 for x in operands
             ]
             rows = [
-                None if whole is None else _BatchRow(cg, k, out, whole, index, what)
+                None
+                if out is None or whole is None
+                else _BatchRow(cg, k, out, whole, index, what)
                 for k, (out, whole) in enumerate(zip(outputs, wholes, strict=True))
             ]
-            core.emit_call(cg, args, rows)
+            core.emit_call(cg, args, rows, iteration=i)
 
     cost, per_iteration = parallel if parallel is not None else (None, None)
     cg.for_range(size(b, batch), step, parallel_cost=cost, per_iteration=per_iteration)
@@ -332,16 +318,25 @@ def _(op, node) -> bool:
     )
 
 
+@llvm_plan.register(BlockwiseWithCoreShape)
+def _(op, node, input_layouts, ctx) -> NodePlan:
+    """The core graph, planned for the layouts of the inputs' rows; the outputs are
+    new memory, C-contiguous (`OpWithCoreShape`'s layouts)."""
+    inner = unwrapped(node)
+    rows = blockwise_core_layouts(
+        inner, [input_layouts[k] for k in wrapped_positions(node)]
+    )
+    core = ctx.planner.core_op(node, rows, lambda: blockwise_core(inner))
+    return NodePlan(default_layouts(node), [None] * len(node.outputs), {"core": core})
+
+
 @llvm_emit.register(BlockwiseWithCoreShape)
 def _(op, node, cg, inputs, outputs):
     inner = unwrapped(node)
     batch_ndim = inner.op.batch_ndim(inner)
     args = [inputs[k] for k in wrapped_positions(node)]
     core_shapes = inputs[len(inputs) - len(node.outputs) :]
-    in_layouts = [x.layout if isinstance(x, Array) else None for x in args]
-    core = cg.core_op_function(
-        *blockwise_core(inner), blockwise_core_layouts(inner, in_layouts)
-    )
+    core = cg.graph_function("core", error_frames=False)
     operands = [
         Batched(x, var.type.broadcastable[:batch_ndim])
         for x, var in zip(args, inner.inputs, strict=True)

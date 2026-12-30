@@ -21,18 +21,17 @@ from pytensor.link.llvm.codegen.context import (  # noqa: E402
     Codegen,
 )
 from pytensor.link.llvm.codegen.kernel_module import KernelModule  # noqa: E402
-from tests.link.llvm.test_aliasing import planner  # noqa: E402
 
 
 STRICT = get_mode("LLVM").clone(link_kwargs={"numba_fallback": False})
 
 
 def codegen():
-    unit = KernelModule.new("temporaries", planner())
-    f = unit.module.function("f", [ir.ptr, ir.ptr, ir.i64], ir.i32)
+    unit = KernelModule.new("temporaries")
+    f = unit.module.function("f", [ir.ptr, ir.i64], ir.i32)
     b = f.builder()
-    ctx, config, n = f.params
-    return unit.module, b, Codegen(b, ctx, config, unit), n
+    ctx, n = f.params
+    return unit.module, b, Codegen(b, ctx, unit), n
 
 
 def counts(m):

@@ -46,7 +46,11 @@ class OutputDestination:
     """
 
     cg: Codegen
-    scalar_type: ScalarType
+
+    if TYPE_CHECKING:
+
+        @property
+        def scalar_type(self) -> ScalarType: ...
 
     def allocate(self, shape: list[ir.Value]) -> Array:
         """Return memory of `shape` to write the result into."""
@@ -121,7 +125,7 @@ class ProvidedDestination(OutputDestination):
     array: Array
 
     @property
-    def scalar_type(self) -> ScalarType:  # type: ignore[override]
+    def scalar_type(self) -> ScalarType:
         return self.array.scalar_type
 
     def allocate(self, shape: list[ir.Value]) -> Array:

@@ -28,7 +28,6 @@ from pytensor.link.llvm.planning.signature import (
     Passing,
     Signature,
     destroyed_inputs,
-    node_signature,
     view_inputs,
 )
 from pytensor.link.llvm.registry import node_emit
@@ -44,32 +43,29 @@ from pytensor.link.llvm.types import (
 
 if TYPE_CHECKING:
     from pytensor.graph.type import Type
-    from pytensor.link.llvm.codegen.call import LinkTable
+    from pytensor.link.llvm.cache import CachedModule
     from pytensor.link.llvm.codegen.kernel_module import KernelModule
-    from pytensor.link.llvm.planning.plan import ValueId
+    from pytensor.link.llvm.planning.plan import Step, ValueId
 
 
 @dataclass
 class NodeFunction:
     function: ir.Function
     signature: Signature
-    #: its link table (call.py): the config to call it with, or None
-    links: LinkTable | None = None
-    #: of a graph's function: where its array constants are in the link table
-    #: ({value id: entry})
-    constants: dict[ValueId, int] = field(default_factory=dict)
+    #: of a graph's function: its array constants ({value id: pointer to the contents})
+    constants: dict[ValueId, ir.Value] = field(default_factory=dict)
 
 
 def param_types(signature: Signature) -> list[ir.Type]:
-    """The LLVM parameter types of a function with `signature`: the call context and
-    the config, then one per input and output with data.
+    """The LLVM parameter types of a function with `signature`: the call context, then
+    one per input and output with data.
 
     Used to declare node functions and the functions of whole graphs. A caller buffer
     is passed as the array itself, for example `{ptr, [1 x i64], [0 x i64]}`; other
     outputs as a pointer to their slot or scalar."""
     inputs = [ir_type(r) for r in signature.inputs if not isinstance(r, NoneRepr)]
     outputs = [_output_type(o) for o in signature.outputs if not o.is_absent]
-    return [ir.ptr, ir.ptr, *inputs, *outputs]
+    return [ir.ptr, *inputs, *outputs]
 
 
 def _output_type(output: Output) -> ir.Type:
@@ -98,15 +94,15 @@ def _debug_name(unit: KernelModule, node: Apply) -> str | None:
 def node_function(
     unit: KernelModule,
     name: str,
-    node: Apply,
-    signature: Signature,
+    step: Step,
     parallel: bool | None = None,
     exported: bool = False,
-    module: KernelModule | None = None,
+    module: KernelModule | CachedModule | None = None,
 ) -> NodeFunction:
-    """Build the LLVM function of `node` in `unit`, always inlined unless `exported`:
-    its parameters from `signature` (`node_signature`), its body the node's code (its
-    emitter's, or a call of an existing implementation: `emit_node`).
+    """Build the LLVM function of the node of `step` in `unit`, always inlined unless
+    `exported`: its parameters from the step's signature, its body the node's code (its
+    emitter's, or a call of an existing implementation: `emit_node`), generated as
+    the step says.
 
     * `parallel`: may its loops run in parallel? (None: as `unit`'s options say; the
       code around it passes False inside a parallel loop);
@@ -116,21 +112,24 @@ def node_function(
       the function calls that module's exported node function with its own
       parameters.
     """
+    node, signature = step.node, step.signature
     if module is not None:
         function = _declare(
             unit, name, signature, exported, _debug_name(unit, node) or name
         )
         params = function.params
-        cg = Codegen(function.builder(), params[0], params[1], unit, name=name)
-        _call_own_module(cg, module, signature, params[2:])
-        return NodeFunction(function, signature, unit.links)
+        cg = Codegen(
+            function.builder(), params[0], unit, name=name, origin=str(node.op)
+        )
+        _call_own_module(cg, module, signature, params[1:])
+        return NodeFunction(function, signature)
 
     def body(
         cg: Codegen,
         inputs: list[EmitterInput],
         destinations: list[OutputDestination | None],
     ) -> None:
-        emit_node(cg, node, signature, inputs, destinations)
+        emit_node(cg, step, inputs, destinations)
 
     return function_of(
         unit,
@@ -141,6 +140,8 @@ def node_function(
         parallel=parallel,
         exported=exported,
         debug_name=_debug_name(unit, node),
+        origin=str(node.op),
+        step=step,
     )
 
 
@@ -155,17 +156,21 @@ def function_of(
     exported: bool = False,
     inline: bool = True,
     debug_name: str | None = None,
+    origin: str = "",
+    step: Step | None = None,
 ) -> NodeFunction:
     """Build an LLVM function with `signature` in `unit` (a node's, or a whole graph's:
     graph.build_graph_function), for inputs of `input_types`, whose code `body(cg,
     inputs, destinations)` generates, given the inputs as emitters get them and where
     each output goes. The arguments are as for `node_function`; `inline`: always
-    inlined (unless exported)."""
+    inlined unless exported; `origin`: the node its error sites name; `step`: the step
+    whose node's code `body` generates (`Codegen.step`)."""
     function = _declare(unit, name, signature, exported, debug_name or name, inline)
     b = function.builder()
     params = iter(function.params)
-    ctx, config = next(params), next(params)
-    cg = Codegen(b, ctx, config, unit, name=name, parallel=parallel)
+    cg = Codegen(
+        b, next(params), unit, name=name, parallel=parallel, origin=origin, step=step
+    )
     folded, writable = signature.folded_values, signature.writable
     scopes = _AliasScopes(b, name, input_types, signature, folded, writable)
     inputs = _inputs(cg, input_types, signature, folded, writable, params, scopes)
@@ -175,7 +180,7 @@ def function_of(
         body(cg, inputs, destinations)
     if not b.terminated:
         b.ret(0)
-    return NodeFunction(function, signature, unit.links)
+    return NodeFunction(function, signature)
 
 
 def _declare(
@@ -200,14 +205,16 @@ def _declare(
 
 def emit_node(
     cg: Codegen,
-    node: Apply,
-    signature: Signature,
+    step: Step,
     inputs: list[EmitterInput],
     outputs: list[OutputDestination | None],
 ) -> None:
-    """Generate `node`'s code, given output handles (interface.py): its emitter's, if
-    it supports the node, else the fallback emitter's (dispatch/fallback.py)."""
+    """Generate the code of the node of `step`, given output handles (interface.py):
+    its emitter's, or the fallback emitter's (dispatch/fallback.py), as the step says
+    (`Step.generated`)."""
     from pytensor.link.llvm.codegen.interface import ScalarOutput, TensorOutput
+
+    node, signature = step.node, step.signature
 
     handles: list[TensorOutput | ScalarOutput | None] = []
     for k, (destination, output) in enumerate(
@@ -227,7 +234,7 @@ def emit_node(
                     destination, output.tensor.layout, view_inputs(node, k), destroyed
                 )
             )
-    node_emit(node, cg, inputs, handles)
+    node_emit(step, cg, inputs, handles)
     stats = cg.unit.stats
     if (
         stats is not None
@@ -247,14 +254,13 @@ def emit_node(
 
 def _call_own_module(
     cg: Codegen,
-    module: KernelModule,
+    module: KernelModule | CachedModule,
     signature: Signature,
     params: Sequence[ir.Value],
 ) -> None:
     """The body of the function of a step compiled in a module of its own: a call of
-    that module's node function (`NODE`), which has the same parameters, through the
-    link table."""
-    from pytensor.link.llvm.codegen.call import linked
+    that module's node function (`NODE`), which has the same parameters, by its
+    symbol (the two modules are linked into one package)."""
     from pytensor.link.llvm.codegen.kernel_module import NODE
 
     b = cg.b
@@ -262,8 +268,8 @@ def _call_own_module(
         raise AssertionError(
             f"{module.description}: its module was built for another signature"
         )
-    index = cg.links.link_function(module, NODE)
-    rc = b.call_ptr(linked(cg, index), [cg.ctx, linked(cg, index + 1), *params], ir.i32)
+    callee = cg.module.external(module.symbol(NODE), param_types(signature), ir.i32)
+    rc = b.call(callee, [cg.ctx, *params])
     assert rc is not None
     b.ret(rc)
 
@@ -278,20 +284,24 @@ def build_node_function(
     writable: Collection[int] = frozenset(),
     provided: Sequence[Layout | None] | None = None,
 ) -> NodeFunction:
-    """Build the function of `node` in `unit`, with the signature `node_signature`
-    gives for these arguments (see there), its inner graphs planned by `unit`'s
-    planner."""
-    from pytensor.link.llvm.registry import LayoutContext
+    """Build the function of `node` in `unit`, outside a graph: for tests, and for
+    compiling one node (`kernel.compile_node`). A planner of its own makes its step
+    for `unit`'s options (`Planner.step`, see `node_signature` for the arguments),
+    and plans its inner graphs."""
+    from pytensor.link.llvm.planning.planner import Planner
 
-    signature = node_signature(
+    planner = Planner(unit.options)
+    values = planner.values
+    step = planner.step(
         node,
-        input_layouts,
-        ctx=LayoutContext(unit.planner, unit.options),
+        [values.new(var.type) for var in node.inputs],
+        [values.new(var.type) for var in node.outputs],
+        input_layouts or [None] * len(node.inputs),
         folded=folded,
         writable=writable,
         provided=provided,
     )
-    return node_function(unit, name, node, signature)
+    return node_function(unit, name, step)
 
 
 class _AliasScopes:

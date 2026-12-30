@@ -1,5 +1,5 @@
 /// Element types of arrays the runtime handles. Names match numpy dtype names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DType {
     Float64,
     Float32,

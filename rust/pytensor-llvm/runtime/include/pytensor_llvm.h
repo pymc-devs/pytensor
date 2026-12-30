@@ -14,8 +14,10 @@
  *
  *     PtSession *s = api->session_new(fn);          // one per caller (e.g. per chain)
  *     for (...) {
- *         if (api->call(s, inputs, outputs) != 0)
- *             fprintf(stderr, "%s\n", api->last_error(s));
+ *         if (api->call(s, inputs, outputs) != 0) {
+ *             if (!(api->error_flags(s) & PT_RECOVERABLE))
+ *                 fprintf(stderr, "%s\n", api->last_error(s));
+ *         }
  *     }
  *     api->session_free(s);
  *     api->function_decref(fn);
@@ -36,7 +38,7 @@ extern "C" {
 #endif
 
 #define PT_ABI_VERSION 1
-#define PT_API_VERSION 3
+#define PT_API_VERSION 5
 
 /* dtype codes */
 enum {
@@ -69,10 +71,30 @@ typedef struct {
     int32_t flags; /* 0 when passed; PT_OWNED: the caller holds a reference to owner */
 } PtArray;
 
+/*
+ * The kinds of error (error_kind). The exception a Python call raises is the class of
+ * the place that failed (error_exception) when Python knows it, else the kind's.
+ */
+#define PT_ERR_RUNTIME 1   /* an internal error: a bug, out of memory (RuntimeError) */
+#define PT_ERR_VALUE 2     /* invalid values in the computation (ValueError) */
+#define PT_ERR_INDEX 3     /* an index out of bounds (IndexError) */
+#define PT_ERR_LINALG 4    /* a singular matrix, no convergence (LinAlgError) */
+#define PT_ERR_ASSERTION 5 /* a failed assertion, e.g. CheckAndRaise (AssertionError) */
+#define PT_ERR_ARGUMENT 6  /* the arguments of `call` don't match the function: dtypes,
+                              ranks, static shapes, overlapping outputs (ValueError) */
+
+/* error_flags: the caller may reject the point it evaluated and go on, as a sampler
+ * counts a divergence. The session stays usable after any error; this says whether
+ * retrying makes sense. Linear algebra failures are recoverable, and the exceptions of
+ * CheckAndRaise nodes the function was compiled to treat so (the
+ * `recoverable_exceptions` option, e.g. PyMC's ParameterValueError). */
+#define PT_RECOVERABLE 1
+
 /* PtArray.flags. The C API only sets PT_OWNED; the others are for kernels. */
 #define PT_WANT_SCRATCH 1 /* in: the caller asks for scratch memory for an output */
 #define PT_OWNED 2        /* out: the caller holds one reference to owner */
 #define PT_SCRATCH 4      /* out: data is scratch memory the caller frees */
+#define PT_PROVIDED 8     /* in: the caller provides the output's memory */
 
 typedef struct {
     int32_t dtype;
@@ -99,7 +121,9 @@ typedef struct {
     void (*session_free)(PtSession *s);
 
     /*
-     * Run the function. Returns 0 on success; on failure see last_error(s).
+     * Run the function. Returns 0 on success, otherwise 1; what failed is the error
+     * of s (the error functions below; api_version >= 5, before a PT_ERR_* code).
+     * Argument checks below fail with kind PT_ERR_ARGUMENT.
      *
      * inputs[i]: data, shape and strides of input i, with the ndim and dtype that
      *   input_type reports. Checked: ndim, dtype, static shapes, non-negative lengths,
@@ -122,7 +146,10 @@ typedef struct {
      */
     int32_t (*call)(PtSession *s, const PtArray *inputs, PtArray *outputs);
 
-    /* Message of the last failed call in this session (valid until the next call). */
+    /* Everything about the error of the last call in s, as one line of UTF-8:
+     * "<exception> in <origin>: <message>: <detail> (at step 2, iteration 37 > step 0)";
+     * NULL if the call succeeded. Valid until the next call in s, as everything the
+     * error functions return. */
     const char *(*last_error)(const PtSession *s);
 
     void (*buffer_decref)(PtBuffer *buf);
@@ -141,7 +168,54 @@ typedef struct {
      * runs a chain. Results, random draws included, are the same either way.
      */
     void (*set_parallel)(PtSession *s, int32_t on);
+
+    /*
+     * The parts of the error of the last call in s (api_version >= 5). If the call
+     * succeeded: kind and flags 0, the strings NULL, the path empty.
+     */
+    int32_t (*error_kind)(const PtSession *s);   /* PT_ERR_VALUE, ... */
+    uint32_t (*error_flags)(const PtSession *s); /* PT_RECOVERABLE */
+    /* the qualified name of the exception class, e.g.
+     * "pymc.logprob.utils.ParameterValueError", or the builtin's, e.g. "ValueError" */
+    const char *(*error_exception)(const PtSession *s);
+    /* the node that failed, e.g. "Cholesky{lower=True}"; "call" for the arguments of
+     * call */
+    const char *(*error_origin)(const PtSession *s);
+    /*
+     * The path to the failure: one frame per level, outermost first. The first level
+     * is a step of the function; each further one a step of the inner graph of the
+     * node before, a Scan's body or an OpFromGraph's graph. Python maps a path to the
+     * nodes with `program.path_nodes`. 0 levels: the error is outside the function's
+     * steps, e.g. in the arguments of call.
+     */
+    size_t (*error_path_len)(const PtSession *s);
+    /* The frame of level `level`: the failing step of that level, and the iteration of
+     * that step's loop that failed (a Scan's iteration, a Blockwise's batch index; -1
+     * if none). Either out-pointer may be NULL. 0 on success, nonzero if level is out
+     * of range. */
+    int32_t (*error_frame)(const PtSession *s, size_t level, int64_t *step,
+                           int64_t *iteration);
 } PtFunctionApi;
+
+/* The function table, for programs linked with the runtime crate (exported packages);
+ * Python hands it out as `c_api_table()`. */
+const PtFunctionApi *ptl_function_api(void);
+
+/*
+ * For programs linked with the runtime crate instead of loaded from Python (an
+ * exported package): make the function of a program from its kernel (a function with
+ * the kernel ABI, whose config is unused) and its saved FunctionSignature (`len` bytes
+ * at `signature`, a constant of the program). Returns a new reference, or NULL with a
+ * message in `error` (`error_len` bytes, with the NUL).
+ *
+ * `release`, if not NULL, is called once nothing uses the program's code any more:
+ * when the last reference to the function goes, or right away if the function can't
+ * be made. It undoes the program's setup. A package's entry function calls this; a
+ * host doesn't need to.
+ */
+const PtFunction *ptl_function_new(const void *kernel, const uint8_t *signature,
+                                   size_t len, void (*release)(void),
+                                   char *error, size_t error_len);
 
 #ifdef __cplusplus
 }

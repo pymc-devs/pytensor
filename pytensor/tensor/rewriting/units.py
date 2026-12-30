@@ -26,6 +26,12 @@ overwrites one directly: the backend lets that node overwrite it, as it would ou
 the unit. A unit of one node isn't wrapped, the node itself is what the backend
 compiles.
 
+External constants (large tensor constants, `pytensor.link.llvm.types.is_external`,
+by the linker's option `external_constant_bytes`) are inputs of the units that read
+them, not constants of their graphs, so that their code doesn't depend on their
+values. For the same reason, the rewrite first moves them out of the inner graphs of
+Scans and OpFromGraphs into inputs of their nodes (`lift_external_constants`).
+
 A ScalarType value may go from one unit to another. Only the function's own boundary
 is the kernel ABI, which has no scalars: a scalar argument of the function enters as
 ``TensorFromScalar`` of it, which the backend passes as the 0-d array the argument
@@ -38,11 +44,12 @@ from __future__ import annotations
 import heapq
 
 from pytensor.compile import optdb
-from pytensor.compile.builders import OpFromGraph
+from pytensor.compile.builders import OpFromGraph, SymbolicOp
 from pytensor.compile.ops import TypeCastingOp
-from pytensor.graph.basic import Apply, Constant
-from pytensor.graph.fg import Output
-from pytensor.graph.rewriting.basic import GraphRewriter
+from pytensor.graph.basic import Apply, Constant, Variable
+from pytensor.graph.fg import FrozenFunctionGraph, Output
+from pytensor.graph.op import Op
+from pytensor.graph.rewriting.basic import GraphRewriter, get_active_mode
 from pytensor.graph.traversal import toposort_with_orderings
 from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import (
@@ -444,6 +451,17 @@ class GroupIntoUnits(GraphRewriter):
                 break
 
     def apply(self, fgraph):
+        # Imported here: the LLVM backend imports pytensor.tensor, which imports this.
+        from pytensor.link.llvm.linker import EXTERNAL_CONSTANT_BYTES
+        from pytensor.link.llvm.types import is_external
+
+        # the option of the LLVM linker compiling the graph
+        min_bytes = getattr(
+            get_active_mode(fgraph).linker,
+            "external_constant_bytes",
+            EXTERNAL_CONSTANT_BYTES,
+        )
+        self.lift_external_constants(fgraph, min_bytes)
         self.box_scalar_arguments(fgraph)
         self.box_scalar_outputs(fgraph)
         clients = fgraph.clients
@@ -459,7 +477,7 @@ class GroupIntoUnits(GraphRewriter):
                 for i in n.inputs:
                     if (
                         i not in produced
-                        and not isinstance(i, Constant)
+                        and (not isinstance(i, Constant) or is_external(i, min_bytes))
                         and i not in inputs
                     ):
                         inputs.append(i)
@@ -502,6 +520,23 @@ class GroupIntoUnits(GraphRewriter):
             )
 
     @staticmethod
+    def lift_external_constants(fgraph, min_bytes):
+        """The external constants (`is_external` for `min_bytes`) of the inner graphs
+        of Scans and OpFromGraphs become inputs of their nodes: non-sequences of a Scan,
+        inputs after the others of an OpFromGraph. The code of a node then doesn't
+        depend on their values. External constants of nested inner graphs move out
+        level by level. It runs after the inner graphs are compiled (`scan_inner_graph`,
+        `ofg_inner_graph`), so that they stay as compiled."""
+        for node in fgraph.toposort():
+            op, lifted = _lift_external_constants(node.op, min_bytes)
+            if lifted:
+                new = op.make_node(*node.inputs, *lifted)
+                fgraph.replace_all(
+                    list(zip(node.outputs, new.outputs, strict=True)),
+                    reason="llvm_units",
+                )
+
+    @staticmethod
     def box_scalar_arguments(fgraph):
         """Scalar arguments of the function are read as `TensorFromScalar` of them, the
         0-d array they arrive in, so their readers can be units."""
@@ -532,6 +567,55 @@ class GroupIntoUnits(GraphRewriter):
                     scalar_from_tensor(tensor_from_scalar(o)),
                     reason="llvm_units",
                 )
+
+
+def _lift_external_constants(op: Op, min_bytes: int) -> tuple[Op, list[Variable]]:
+    """`op` with the external constants (`is_external` for `min_bytes`) its inner
+    graph reads as inputs after its others, and these constants, the inputs to add to
+    its node. `op` itself and no constants if it has none, or isn't a Scan or an
+    OpFromGraph.
+
+    The new inner graph keeps the order of the nodes of the old one: it may be
+    compiled for a backend already, with ops that destroy their inputs, where only
+    that order is right. A constant that is an output of the inner graph stays a
+    constant there."""
+    from pytensor.link.llvm.types import is_external
+    from pytensor.scan.op import Scan
+
+    if not isinstance(op, Scan | OpFromGraph) or isinstance(op, SymbolicOp):
+        return op, []
+    graph = op.fgraph
+    inputs = [var.type() for var in graph.inputs]
+    memo: dict[Variable, Variable] = dict(zip(graph.inputs, inputs, strict=True))
+    lifted: dict[Variable, Variable] = {}
+    nodes = []
+    for node in graph.toposort():
+        # what a nested inner graph lifts are external constants of this one
+        inner_op, extra = _lift_external_constants(node.op, min_bytes)
+        node_inputs = []
+        for var in [*node.inputs, *extra]:
+            if var in memo:
+                node_inputs.append(memo[var])
+            elif is_external(var, min_bytes):
+                if var not in lifted:
+                    lifted[var] = var.type()
+                node_inputs.append(lifted[var])
+            else:
+                node_inputs.append(var)
+        new = Apply(inner_op, node_inputs, [var.type() for var in node.outputs])
+        memo.update(zip(node.outputs, new.outputs, strict=True))
+        nodes.append(new)
+    if not lifted:
+        return op, []
+    new_graph = FrozenFunctionGraph.from_toposort(
+        [*inputs, *lifted.values()], [memo.get(o, o) for o in graph.outputs], nodes
+    )
+    new_op: Op = (
+        op.clone_with_inner_graph(new_graph, n_appended_non_seqs=len(lifted))
+        if isinstance(op, Scan)
+        else op.clone_with_inner_graph(new_graph)
+    )
+    return new_op, list(lifted)
 
 
 # opt-in by name (the LLVM linker requires it)

@@ -183,7 +183,9 @@ def test_numba_exception_is_reported():
     f = pytensor.function([x, s], pt.repeat(x, s) * 2, mode=LLVM)
     assert numba_steps(f)
     np.testing.assert_allclose(f(np.arange(3.0), np.array([1, 0, 2])), [0.0, 4.0, 4.0])
-    with pytest.raises(Exception, match=r"Repeat.*: the numba implementation raised"):
+    with pytest.raises(
+        Exception, match=r"(?s)the numba implementation raised.*happened in Repeat"
+    ):
         f(np.arange(3.0), np.array([1, 2]))
     np.testing.assert_allclose(f(np.arange(2.0), np.array([0, 2])), [2.0, 2.0])
 
@@ -210,7 +212,7 @@ def test_numba_object_mode_exception_is_reported():
     assert numba_steps(f)
     np.testing.assert_allclose(f(np.ones((2, 2))), np.full((2, 2), 4.0))
     with pytest.raises(
-        Exception, match=r"_Picky: the numba implementation raised an exception"
+        Exception, match=r"(?s)the numba implementation raised.*happened in .*_Picky"
     ):
         f(-np.ones((2, 2)))
 

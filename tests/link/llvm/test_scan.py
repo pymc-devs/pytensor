@@ -8,6 +8,7 @@ import pytest
 import pytensor
 import pytensor.tensor as pt
 from pytensor.compile.mode import Mode, get_mode
+from pytensor.raise_op import Assert, CheckAndRaise
 from pytensor.scan.op import Scan
 from pytensor.scan.utils import until
 
@@ -121,8 +122,10 @@ def test_nit_sot_rows_of_dynamic_shape():
     m = pt.matrix("m")
     k = pt.lscalar("k")
     ys = scan(lambda row, k: pt.sort(row)[:k], sequences=[m], non_sequences=[k])
-    compare([m, k], ys, [rng.normal(size=(5, 6)), np.int64(3)])
-    compare([m, k], ys, [rng.normal(size=(0, 6)), np.int64(3)])
+    (f,) = compare([m, k], ys, [rng.normal(size=(5, 6)), np.int64(3)])
+    # without a step, the row shape is unknown
+    with pytest.raises(ValueError, match="needs at least one step"):
+        f(rng.normal(size=(0, 6)), np.int64(3))
 
 
 def test_multiple_outputs_mixed_kinds():
@@ -245,6 +248,19 @@ def test_nested_scan():
 
     sums = scan(outer_step, sequences=[x])
     compare([x], sums, [rng.normal(size=(6, 8))])
+
+
+def test_error_in_the_loop_body_says_where():
+    x = pt.vector("x")
+    ys = scan(lambda v: Assert("v must be positive")(v * 2, v > 0), sequences=[x])
+    f = pytensor.function([x], ys, mode=LLVM)
+    with pytest.raises(AssertionError, match="v must be positive") as e:
+        f(np.array([1.0, 2.0, -1.0, 3.0]))
+    path = e.value.llvm_error.path
+    nodes = f.maker.linker.program.path_nodes(path)
+    level = next(k for k, node in enumerate(nodes) if isinstance(node.op, Scan))
+    assert path[level][1] == 2 and isinstance(nodes[-1].op, CheckAndRaise)
+    assert any("at iteration 2" in note for note in e.value.__notes__)
 
 
 def test_loop_body_with_an_interpreted_op_from_graph():

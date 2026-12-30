@@ -7,7 +7,7 @@
 //! a provided output was written, and every buffer the kernel handed over is released
 //! (so that miri sees no leaks). The tests also run under miri: keep the arrays small.
 
-use crate::abi::{OutputMode, OwnedBuf, PT_OWNED, PtArray};
+use crate::abi::{OwnedBuf, PT_OWNED, PT_PROVIDED, PtArray};
 use crate::dtype::DType;
 use crate::kernels::{Config, Element, Kernel, entry};
 use crate::runtime::PtCtx;
@@ -102,23 +102,32 @@ impl In {
 
 /// An output: memory the test provides (C or Fortran order), or one the kernel
 /// allocates.
+/// How a test passes an output (`Out::new`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// with memory of its own (`PT_PROVIDED`)
+    Provided,
+    /// for the kernel to allocate
+    Allocated,
+}
+
 #[derive(Clone)]
 pub struct Out {
     dtype: DType,
     /// provided: `GUARD` bytes, the array, `GUARD` bytes; None: allocated
     memory: Option<Vec<u64>>,
-    /// the header: for an allocated output, storage the kernel fills
+    /// the `PtArray`'s shape and strides: for an allocated output, storage the kernel
+    /// fills
     shape: Vec<i64>,
     strides: Vec<i64>,
 }
 
 impl Out {
     /// An output of `shape` as `mode` says: provided (C order) or allocated.
-    pub fn new<T: Element>(mode: OutputMode, shape: &[usize]) -> Out {
+    pub fn new<T: Element>(mode: Mode, shape: &[usize]) -> Out {
         match mode {
-            OutputMode::Provided => Out::provided::<T>(shape),
-            OutputMode::Allocated => Out::allocated::<T>(shape.len()),
-            OutputMode::View => panic!("a view is not an output the test makes"),
+            Mode::Provided => Out::provided::<T>(shape),
+            Mode::Allocated => Out::allocated::<T>(shape.len()),
         }
     }
 
@@ -223,14 +232,14 @@ pub fn call_in<K: Kernel>(
     mut outputs: Vec<Out>,
 ) -> Result<Vec<Array>, String> {
     let before: Vec<Vec<u64>> = inputs.iter().map(|i| i.memory.clone()).collect();
-    // headers of their own for the inputs: the kernel must not write those either, but
-    // they are not ours to lend mutably
-    let mut headers: Vec<(Vec<i64>, Vec<i64>)> = inputs
+    // shapes and strides of their own for the inputs: the kernel must not write those
+    // either, but they are not ours to lend mutably
+    let mut shapes_and_strides: Vec<(Vec<i64>, Vec<i64>)> = inputs
         .iter()
         .map(|i| (i.shape.clone(), i.strides.clone()))
         .collect();
     let mut args = Vec::with_capacity(inputs.len() + outputs.len());
-    for (input, (shape, strides)) in inputs.iter().zip(&mut headers) {
+    for (input, (shape, strides)) in inputs.iter().zip(&mut shapes_and_strides) {
         args.push(PtArray {
             data: (input.memory.as_ptr() as *mut u8).wrapping_offset(input.offset as isize),
             shape: shape.as_mut_ptr(),
@@ -242,9 +251,12 @@ pub fn call_in<K: Kernel>(
         });
     }
     for out in &mut outputs {
-        let data = match &mut out.memory {
-            Some(memory) => (memory.as_mut_ptr() as *mut u8).wrapping_add(GUARD),
-            None => std::ptr::null_mut(),
+        let (data, flags) = match &mut out.memory {
+            Some(memory) => (
+                (memory.as_mut_ptr() as *mut u8).wrapping_add(GUARD),
+                PT_PROVIDED,
+            ),
+            None => (std::ptr::null_mut(), 0),
         };
         args.push(PtArray {
             data,
@@ -253,17 +265,17 @@ pub fn call_in<K: Kernel>(
             owner: std::ptr::null_mut(),
             ndim: out.shape.len() as i32,
             dtype: out.dtype.code(),
-            flags: 0,
+            flags,
         });
     }
     let mark = ctx.scratch_mark();
     // SAFETY: a live context used by nobody else, `kernel` as the config of its own
     // entry, and `inputs.len()` inputs, then `outputs.len()` outputs. Every input is an
     // array of its dtype in memory of its own (aligned, its strides inside it), which
-    // nothing writes during the call. Every output has header storage of its number of
-    // axes, and either provided memory of its shape and strides, inside its own
-    // allocation and overlapping nothing else, or none (null) for the kernel to
-    // produce.
+    // nothing writes during the call. Every output has shape and strides storage of
+    // its number of axes, and either provided memory of its shape and strides, inside
+    // its own allocation and overlapping nothing else, or none (null) for the kernel
+    // to produce.
     let code = unsafe {
         entry::<K>(
             ctx,
@@ -275,10 +287,11 @@ pub fn call_in<K: Kernel>(
     };
     ctx.scratch_release(mark);
     let error = (code != 0).then(|| {
-        ctx.error.take().map_or_else(
-            || format!("code {code} and no message"),
-            |(_, message)| message,
-        )
+        if ctx.error.is_set() {
+            ctx.error.describe()
+        } else {
+            format!("code {code} and no message")
+        }
     });
     for (k, (input, before)) in inputs.iter().zip(&before).enumerate() {
         assert!(input.memory == *before, "the kernel wrote input {k}");
@@ -308,7 +321,7 @@ pub fn call_in<K: Kernel>(
             continue;
         }
         // SAFETY: after a call that succeeded, the output is an array of its dtype with
-        // this header: the provided memory, or the buffer `buf` holds.
+        // this shape and these strides: the provided memory, or the buffer `buf` holds.
         let bytes = unsafe { gather(raw.data, &out.shape, &out.strides, out.dtype.itemsize()) };
         drop(buf);
         results.push(Array {

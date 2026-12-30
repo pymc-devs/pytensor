@@ -3,21 +3,22 @@
 //! Get the table with `pytensor_llvm.runtime.c_api_table()` (or `program.c_api_table()`), and
 //! a function with `program.c_function()`.
 //!
-//! A `PtFunction*` is `Arc::into_raw` of a [`Function`]: the compiled function plus the
-//! Python objects that own its machine code and kernel environments, so the function
-//! outlives the Python object it came from. A `PtSession*` owns a clone of that Arc and
+//! A `PtFunction*` is `Arc::into_raw` of a [`Function`]: the compiled function plus
+//! whatever owns its machine code and kernel environments (from Python: the Python
+//! objects), so the function outlives the object it came from. A `PtSession*` owns a clone of that Arc and
 //! a context. Every entry point catches panics so they never unwind into C.
 
 use super::{Destination, Function as Compiled, Session};
 use crate::abi::{ABI_VERSION, OwnedBuf, PtArray, PtBuffer};
 use crate::array::{OutSlot, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
-use pyo3::prelude::*;
-use std::ffi::{CString, c_char};
+use crate::runtime::error::{ErrorState, PtErrorSite, SITE_ARGUMENT, SITE_INTERNAL, write_message};
+use std::any::Any;
+use std::ffi::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-pub const API_VERSION: u32 = 3;
+pub const API_VERSION: u32 = 5;
 
 /// The type of an input or output (`input_type` / `output_type`).
 #[repr(C)]
@@ -30,17 +31,17 @@ pub struct PtTypeInfo {
 /// What a `PtFunction*` points to.
 pub struct Function {
     pub prog: Arc<Compiled>,
-    /// compiled modules, kernels and link tables the function's code points into;
-    /// dropped (possibly without the GIL: pyo3 defers the decref) after the last
-    /// reference
-    pub keepalive: Vec<Py<PyAny>>,
+    /// what owns the compiled modules, kernels and link tables the function's code
+    /// points into, dropped after the last reference (from Python, Python objects,
+    /// which may be dropped without the GIL: pyo3 defers the decref)
+    pub keepalive: Box<dyn Any + Send + Sync>,
     /// static shape per input, then per output (-1: known at run time), handed out by
     /// `input_type` / `output_type`
     shapes: Vec<Vec<i64>>,
 }
 
 impl Function {
-    pub fn new(prog: Arc<Compiled>, keepalive: Vec<Py<PyAny>>) -> Function {
+    pub fn new(prog: Arc<Compiled>, keepalive: Box<dyn Any + Send + Sync>) -> Function {
         let shapes = prog
             .inputs
             .iter()
@@ -63,7 +64,22 @@ impl Function {
 pub struct PtSession {
     f: Arc<Function>,
     session: Session,
-    err: CString,
+    /// whether the last call failed; its error is then the context's
+    failed: bool,
+    /// the context's error as `last_error` hands it out (`ErrorState::report`),
+    /// NUL-terminated
+    report: Vec<u8>,
+}
+
+impl PtSession {
+    /// The error of the last call, if it failed.
+    fn error(&self) -> Option<&ErrorState> {
+        self.failed.then_some(&self.session.ctx.error)
+    }
+
+    fn site(&self) -> Option<&PtErrorSite> {
+        self.error().and_then(|e| e.site())
+    }
 }
 
 #[repr(C)]
@@ -83,6 +99,12 @@ pub struct PtFunctionApi {
     pub buffer_decref: unsafe extern "C" fn(*mut PtBuffer),
     pub seed: unsafe extern "C" fn(*mut PtSession, u64),
     pub set_parallel: unsafe extern "C" fn(*mut PtSession, i32),
+    pub error_kind: unsafe extern "C" fn(*const PtSession) -> i32,
+    pub error_flags: unsafe extern "C" fn(*const PtSession) -> u32,
+    pub error_exception: unsafe extern "C" fn(*const PtSession) -> *const c_char,
+    pub error_origin: unsafe extern "C" fn(*const PtSession) -> *const c_char,
+    pub error_path_len: unsafe extern "C" fn(*const PtSession) -> usize,
+    pub error_frame: unsafe extern "C" fn(*const PtSession, usize, *mut i64, *mut i64) -> i32,
 }
 
 // SAFETY contract of every entry point below (pytensor_llvm.h; the caller's
@@ -93,6 +115,65 @@ pub struct PtFunctionApi {
 // Within that contract the functions are sound: everything `call` reads through the
 // arrays it gets is validated first. What can't be validated, and so is the caller's
 // to get right, is that the memory the arrays describe is there (see `run`).
+
+/// The function table of the C API (`PtFunctionApi`), for programs linked with the
+/// runtime crate; Python hands it out as `c_api_table()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ptl_function_api() -> *const PtFunctionApi {
+    &API
+}
+
+/// Calls a program's `release` function when it is dropped: the keepalive of a
+/// function made by `ptl_function_new`.
+struct Release(Option<extern "C" fn()>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let Some(release) = self.0 {
+            release();
+        }
+    }
+}
+
+/// Make a function of a program linked with the runtime (an exported package): its
+/// kernel `kernel`, whose config is unused, and its `FunctionSignature`, saved
+/// (`FunctionSignature::save`) in the `len` bytes at `signature`. Returns a new
+/// reference, or NULL with a message in `error` (`error_len` bytes, with the NUL).
+///
+/// `release`, if not NULL, is called once nothing uses the program's code any more:
+/// when the last reference to the function goes, or right away if the function can't
+/// be made. It undoes the program's setup.
+///
+/// # Safety
+/// `kernel` is a function with the kernel ABI computing what the signature says, valid
+/// until `release` is called, from any thread. `signature` points to `len` readable
+/// bytes; `error` to `error_len` writable ones, or is NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ptl_function_new(
+    kernel: usize,
+    signature: *const u8,
+    len: usize,
+    release: Option<extern "C" fn()>,
+    error: *mut c_char,
+    error_len: usize,
+) -> *const Function {
+    let release = Release(release);
+    let made = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the function's contract.
+        let bytes = unsafe { std::slice::from_raw_parts(signature, len) };
+        let signature = super::FunctionSignature::load(bytes)?;
+        // SAFETY: the function's contract; the config is unused.
+        unsafe { Compiled::new(kernel, 0, signature) }
+    }));
+    let message = match made {
+        Ok(Ok(prog)) => return Function::new(Arc::new(prog), Box::new(release)).into_handle(),
+        Ok(Err(message)) => message,
+        Err(_) => "ptl_function_new panicked".to_string(),
+    };
+    // SAFETY: the function's contract.
+    unsafe { write_message(&message, error, error_len) };
+    std::ptr::null()
+}
 
 unsafe extern "C" fn function_incref(f: *const Function) {
     // SAFETY: `f` is live (contract).
@@ -159,7 +240,8 @@ unsafe extern "C" fn session_new(f: *const Function) -> *mut PtSession {
     let s = PtSession {
         f,
         session: Session::new(),
-        err: CString::default(),
+        failed: false,
+        report: Vec::new(),
     };
     Box::into_raw(Box::new(s))
 }
@@ -175,19 +257,35 @@ unsafe extern "C" fn session_free(s: *mut PtSession) {
 unsafe extern "C" fn call(s: *mut PtSession, inputs: *const PtArray, outputs: *mut PtArray) -> i32 {
     // SAFETY: `s` is live and used by this thread only (contract).
     let s = unsafe { &mut *s };
-    let res = catch_unwind(AssertUnwindSafe(|| run(s, inputs, outputs)));
-    let msg = match res {
+    s.failed = false;
+    match catch_unwind(AssertUnwindSafe(|| run(s, inputs, outputs))) {
         Ok(Ok(())) => return 0,
-        Ok(Err(m)) => m,
-        Err(_) => "internal error: panic in pytensor_llvm".to_string(),
-    };
-    s.err = CString::new(msg.replace('\0', " ")).unwrap_or_default();
+        Ok(Err(())) => {}
+        Err(_) => s
+            .session
+            .ctx
+            .error
+            .set(&SITE_INTERNAL, "panic in pytensor_llvm"),
+    }
+    if !s.session.ctx.error.is_set() {
+        s.session
+            .ctx
+            .error
+            .set(&SITE_INTERNAL, "the call failed without an error");
+    }
+    s.failed = true;
+    // without NUL inside: the site's strings have none, `ErrorState::set` escapes the
+    // detail's
+    s.report.clear();
+    s.report
+        .extend_from_slice(s.session.ctx.error.report().as_bytes());
+    s.report.push(0);
     1
 }
 
-/// The header of a caller array against the function's type, for errors that say what
+/// Check a caller's `PtArray` against the function's type, for errors that say what
 /// was expected. (The views check the rest.)
-fn check_header(what: &str, k: usize, a: &PtArray, nd: usize, dtype: DType) -> Result<(), String> {
+fn check_array(what: &str, k: usize, a: &PtArray, nd: usize, dtype: DType) -> Result<(), String> {
     if a.ndim < 0 || a.ndim as usize != nd {
         return Err(format!("{what} {k}: expected {nd} axes, got {}", a.ndim));
     }
@@ -205,11 +303,17 @@ fn check_header(what: &str, k: usize, a: &PtArray, nd: usize, dtype: DType) -> R
     Ok(())
 }
 
-fn run(s: &mut PtSession, inputs: *const PtArray, outputs: *mut PtArray) -> Result<(), String> {
+/// `call`'s work. On failure, the error is the session context's.
+fn run(s: &mut PtSession, inputs: *const PtArray, outputs: *mut PtArray) -> Result<(), ()> {
     let prog = &*s.f.prog;
+    let session = &mut s.session;
     let (n_in, n_out) = (prog.n_inputs(), prog.n_outputs());
     if (inputs.is_null() && n_in > 0) || (outputs.is_null() && n_out > 0) {
-        return Err("inputs and outputs must not be NULL".into());
+        session
+            .ctx
+            .error
+            .set(&SITE_ARGUMENT, "inputs and outputs must not be NULL");
+        return Err(());
     }
     let inputs: &[PtArray] = match n_in {
         0 => &[],
@@ -225,8 +329,8 @@ fn run(s: &mut PtSession, inputs: *const PtArray, outputs: *mut PtArray) -> Resu
     };
     let ins = inputs.iter().enumerate().map(|(k, a)| {
         let t = &prog.inputs[k];
-        check_header("input", k, a, t.ndim(), t.dtype)?;
-        // SAFETY: the header was just checked against the function's type; what the
+        check_array("input", k, a, t.ndim(), t.dtype)?;
+        // SAFETY: the `PtArray` was just checked against the function's type; what the
         // constructor can't check is the caller's side of the contract of `call`: the
         // shape and strides arrays have `ndim` entries, and the memory they describe
         // exists and isn't written during the call.
@@ -234,7 +338,7 @@ fn run(s: &mut PtSession, inputs: *const PtArray, outputs: *mut PtArray) -> Resu
     });
     let outs = outputs.iter().enumerate().map(|(o, a)| {
         let t = &prog.outputs[o];
-        check_header("output", o, a, t.ndim(), t.dtype)?;
+        check_array("output", o, a, t.ndim(), t.dtype)?;
         if a.data.is_null() {
             return Ok(Destination::New);
         }
@@ -246,15 +350,13 @@ fn run(s: &mut PtSession, inputs: *const PtArray, outputs: *mut PtArray) -> Resu
             .map(Destination::Into)
             .map_err(|e| format!("provided output {o}: {e}"))
     });
-    let results = prog
-        .call(&mut s.session, ins, outs)
-        .map_err(|e| e.message)?;
+    let results = prog.call(session, ins, outs).map_err(|_| ())?;
     // outputs we hand over, taken back if a later one fails
     let mut taken: Vec<usize> = vec![];
     let mut r = Ok(());
     for (o, out) in results {
         // SAFETY: shape and strides point to caller arrays of length ndim, ours during
-        // the call (the contract of `call`; the header was checked above), and no
+        // the call (the contract of `call`; the `PtArray` was checked above), and no
         // memory is provided.
         r = unsafe { OutSlot::from_raw(&mut outputs[o]) }
             .and_then(|slot| slot.set(out))
@@ -273,12 +375,68 @@ fn run(s: &mut PtSession, inputs: *const PtArray, outputs: *mut PtArray) -> Resu
             outputs[o].flags = 0;
         }
     }
-    r
+    // An output the call returned that doesn't fit the caller's `PtArray`.
+    r.map_err(|m| session.ctx.error.set(&SITE_ARGUMENT, &m))
 }
 
+// The error accessors: the error of the last call on `s`, which lives until the next
+// call; see pytensor_llvm.h.
+
 unsafe extern "C" fn last_error(s: *const PtSession) -> *const c_char {
-    // SAFETY: `s` is live; the string lives until the next call on `s`.
-    unsafe { (*s).err.as_ptr() }
+    // SAFETY: `s` is live.
+    let s = unsafe { &*s };
+    match s.failed {
+        true => s.report.as_ptr() as *const c_char,
+        false => std::ptr::null(),
+    }
+}
+
+unsafe extern "C" fn error_kind(s: *const PtSession) -> i32 {
+    // SAFETY: `s` is live.
+    unsafe { (*s).site() }.map_or(0, |site| site.kind)
+}
+
+unsafe extern "C" fn error_flags(s: *const PtSession) -> u32 {
+    // SAFETY: `s` is live.
+    unsafe { (*s).site() }.map_or(0, |site| site.flags)
+}
+
+unsafe extern "C" fn error_exception(s: *const PtSession) -> *const c_char {
+    // SAFETY: `s` is live; the site's strings are NUL-terminated and live as long as
+    // the function.
+    unsafe { (*s).site() }.map_or(std::ptr::null(), |site| site.exception.data)
+}
+
+unsafe extern "C" fn error_origin(s: *const PtSession) -> *const c_char {
+    // SAFETY: as for `error_exception`.
+    unsafe { (*s).site() }.map_or(std::ptr::null(), |site| site.origin.data)
+}
+
+unsafe extern "C" fn error_path_len(s: *const PtSession) -> usize {
+    // SAFETY: `s` is live.
+    unsafe { (*s).error() }.map_or(0, |e| e.path.len())
+}
+
+unsafe extern "C" fn error_frame(
+    s: *const PtSession,
+    level: usize,
+    step: *mut i64,
+    iteration: *mut i64,
+) -> i32 {
+    // SAFETY: `s` is live.
+    let Some(frame) = unsafe { (*s).error() }.and_then(|e| e.path.get(level)) else {
+        return 1;
+    };
+    // SAFETY: the out-pointers are writable or NULL (contract).
+    unsafe {
+        if !step.is_null() {
+            *step = frame.step;
+        }
+        if !iteration.is_null() {
+            *iteration = frame.iteration;
+        }
+    }
+    0
 }
 
 unsafe extern "C" fn seed(s: *mut PtSession, seed: u64) {
@@ -314,4 +472,10 @@ pub static API: PtFunctionApi = PtFunctionApi {
     buffer_decref,
     seed,
     set_parallel,
+    error_kind,
+    error_flags,
+    error_exception,
+    error_origin,
+    error_path_len,
+    error_frame,
 };

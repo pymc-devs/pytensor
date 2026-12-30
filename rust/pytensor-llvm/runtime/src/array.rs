@@ -19,28 +19,28 @@
 //! hold anything, also nothing yet (a fresh output): kernels write before they read.
 
 use crate::abi::{
-    MAX_NDIM, OwnedBuf, PT_OWNED, PtArray, PtBuffer, bad_size, c_strides, checked_nbytes,
-    is_c_contiguous, validate_array,
+    MAX_NDIM, OwnedBuf, PT_OWNED, PT_PROVIDED, PtArray, PtBuffer, bad_size, c_strides,
+    checked_nbytes, is_c_contiguous, validate_array,
 };
 use crate::dtype::DType;
 use crate::layout::Layout;
 use crate::runtime::PtCtx;
 use std::marker::PhantomData;
 
-/// The shape, strides and dtype in the header of `a`.
+/// The shape, strides and dtype of `a`.
 ///
 /// # Safety
 /// If `a.ndim` is in `1..=MAX_NDIM`, `a.shape` and `a.strides` are null or point to
 /// `a.ndim` i64s each, readable and not written for `'a`.
 #[inline(always)]
-unsafe fn header<'a>(a: &PtArray) -> Result<(&'a [i64], &'a [i64], DType), String> {
+unsafe fn fields<'a>(a: &PtArray) -> Result<(&'a [i64], &'a [i64], DType), String> {
     let ndim = a.ndim as usize;
     let (Some(dtype), true) = (
         DType::from_code(a.dtype),
         // (a negative ndim is a huge one)
         ndim <= MAX_NDIM && (ndim == 0 || !(a.shape.is_null() || a.strides.is_null())),
     ) else {
-        return Err(bad_header(a));
+        return Err(bad_array(a));
     };
     if ndim == 0 {
         return Ok((&[], &[], dtype));
@@ -55,11 +55,11 @@ unsafe fn header<'a>(a: &PtArray) -> Result<(&'a [i64], &'a [i64], DType), Strin
     Ok((shape, strides, dtype))
 }
 
-/// What is wrong with a header `header` rejects. (Apart: errors are rare, and the
+/// What is wrong with an array `fields` rejects. (Apart: errors are rare, and the
 /// checks are on the way of every kernel call.)
 #[cold]
 #[inline(never)]
-fn bad_header(a: &PtArray) -> String {
+fn bad_array(a: &PtArray) -> String {
     if DType::from_code(a.dtype).is_none() {
         format!("unknown dtype code {}", a.dtype)
     } else if a.ndim < 0 || a.ndim as usize > MAX_NDIM {
@@ -131,7 +131,7 @@ impl<'a> PtArrayRef<'a> {
         Ok(unsafe { PtArrayRef::new(data, shape, strides, dtype) })
     }
 
-    /// The array a `PtArray` of the ABI describes. Only its header is checked (the
+    /// The array a `PtArray` of the ABI describes. Only the `PtArray` itself is checked (the
     /// number of axes, the dtype code).
     ///
     /// # Safety
@@ -141,7 +141,7 @@ impl<'a> PtArrayRef<'a> {
     #[inline(always)]
     pub unsafe fn from_raw(a: &PtArray) -> Result<PtArrayRef<'a>, String> {
         // SAFETY: the function's contract.
-        let (shape, strides, dtype) = unsafe { header(a)? };
+        let (shape, strides, dtype) = unsafe { fields(a)? };
         Ok(PtArrayRef {
             data: a.data,
             shape,
@@ -160,7 +160,7 @@ impl<'a> PtArrayRef<'a> {
     /// or a live buffer during `'a`.
     pub unsafe fn from_raw_checked(a: &PtArray) -> Result<PtArrayRef<'a>, String> {
         // SAFETY: the function's contract.
-        let (shape, strides, dtype) = unsafe { header(a)? };
+        let (shape, strides, dtype) = unsafe { fields(a)? };
         validate_array(a.data, shape, strides, dtype.itemsize())?;
         Ok(PtArrayRef {
             data: a.data,
@@ -319,7 +319,7 @@ impl<'a> PtArrayMut<'a> {
         }
     }
 
-    /// The array a `PtArray` of the ABI describes. Only its header is checked (the
+    /// The array a `PtArray` of the ABI describes. Only the `PtArray` itself is checked (the
     /// number of axes, the dtype code).
     ///
     /// # Safety
@@ -328,7 +328,7 @@ impl<'a> PtArrayMut<'a> {
     #[inline]
     pub unsafe fn from_raw(a: &PtArray) -> Result<PtArrayMut<'a>, String> {
         // SAFETY: the function's contract.
-        let (shape, strides, dtype) = unsafe { header(a)? };
+        let (shape, strides, dtype) = unsafe { fields(a)? };
         // SAFETY: the function's contract.
         Ok(unsafe { PtArrayMut::new(a.data, shape, strides, dtype) })
     }
@@ -341,7 +341,7 @@ impl<'a> PtArrayMut<'a> {
     /// nothing else reads or writes it during `'a`.
     pub unsafe fn from_raw_checked(a: &PtArray) -> Result<PtArrayMut<'a>, String> {
         // SAFETY: the function's contract.
-        let (shape, strides, dtype) = unsafe { header(a)? };
+        let (shape, strides, dtype) = unsafe { fields(a)? };
         validate_array(a.data, shape, strides, dtype.itemsize())?;
         // SAFETY: just checked, and the function's contract for the memory.
         Ok(unsafe { PtArrayMut::new(a.data, shape, strides, dtype) })
@@ -554,12 +554,12 @@ unsafe fn copy_strided(
 /// An output of a kernel call that is still to be produced: the `PtArray` the caller
 /// passed for it.
 ///
-/// Invariant: the header's `shape` and `strides` point to storage of its `ndim` that is
-/// ours alone to read and write during `'a`, and its dtype code is valid. If `data` is
-/// not null the caller provides the memory: with the header's shape and strides it is
-/// an array to write (the invariant of `PtArrayMut`). If `data` is null the kernel
-/// produces the output, and what it puts there is the caller's from then on: a buffer
-/// reference, or a view of memory the caller keeps alive.
+/// Invariant: the `PtArray`'s `shape` and `strides` point to storage of its `ndim` that is
+/// ours alone to read and write during `'a`, and its dtype code is valid. If its flags
+/// have `PT_PROVIDED` the caller provides the memory: with the `PtArray`'s shape and
+/// strides it is an array to write (the invariant of `PtArrayMut`). Otherwise the
+/// kernel produces the output, and what it puts there is the caller's from then on: a
+/// buffer reference, or a view of memory the caller keeps alive.
 pub struct OutSlot<'a> {
     raw: &'a mut PtArray,
     dtype: DType,
@@ -567,13 +567,13 @@ pub struct OutSlot<'a> {
 
 impl<'a> OutSlot<'a> {
     /// # Safety
-    /// The invariant of the type: see there. Only the header is checked (the number
+    /// The invariant of the type: see there. Only the `PtArray` itself is checked (the number
     /// of axes, the dtype code, non-null shape and strides).
     #[inline(always)]
     pub unsafe fn from_raw(raw: &'a mut PtArray) -> Result<OutSlot<'a>, String> {
         // SAFETY: the function's contract (the storage is ours during `'a`; the
         // slices made here are dropped at once).
-        let (_, _, dtype) = unsafe { header(raw)? };
+        let (_, _, dtype) = unsafe { fields(raw)? };
         Ok(OutSlot { raw, dtype })
     }
 
@@ -588,10 +588,10 @@ impl<'a> OutSlot<'a> {
     /// Whether the caller provides the memory (otherwise the kernel produces the
     /// output).
     pub fn is_provided(&self) -> bool {
-        !self.raw.data.is_null()
+        self.raw.flags & PT_PROVIDED != 0
     }
 
-    /// The header's shape and strides storage.
+    /// The `PtArray`'s shape and strides storage.
     #[inline]
     fn storage(&mut self) -> (&mut [i64], &mut [i64]) {
         let ndim = self.ndim();
@@ -609,7 +609,7 @@ impl<'a> OutSlot<'a> {
         }
     }
 
-    /// The header's shape and strides, for as long as the slot was good for.
+    /// The `PtArray`'s shape and strides, for as long as the slot was good for.
     #[inline]
     fn into_storage(self) -> (&'a [i64], &'a [i64]) {
         let ndim = self.ndim();
@@ -644,14 +644,17 @@ impl<'a> OutSlot<'a> {
         Ok(())
     }
 
+    /// The output is the kernel's to produce, and wasn't produced yet (its data is
+    /// still NULL).
     #[inline]
     fn not_provided(&self) -> Result<(), String> {
         if self.is_provided() {
             return Err(
-                "the caller provides memory for the output, but the kernel was made to \
-                 return it"
-                    .into(),
+                "the caller provides memory for the output, the kernel can't produce it".into(),
             );
+        }
+        if !self.raw.data.is_null() {
+            return Err("the output was produced already".into());
         }
         Ok(())
     }
@@ -662,11 +665,7 @@ impl<'a> OutSlot<'a> {
         let (data, dtype) = (self.raw.data, self.dtype);
         let (shape, strides) = self.into_storage();
         if data.is_null() && !shape.contains(&0) {
-            return Err(
-                "the caller provides no memory for the output, but the kernel was made \
-                 to write into it"
-                    .into(),
-            );
+            return Err("the caller provides memory for the output, but its data is NULL".into());
         }
         // SAFETY: the type's invariant for provided memory.
         Ok(unsafe { PtArrayMut::new(data, shape, strides, dtype) })
@@ -716,7 +715,7 @@ impl<'a> OutSlot<'a> {
         let (shape, strides) = self.into_storage();
         // SAFETY: new memory of this shape, packed in `order` (each axis's stride is
         // the size of the axes inside it), 64-byte aligned. What releases it is in the
-        // output's header, which nobody touches during `'a` (the slot is gone), so the
+        // output's `PtArray`, which nobody touches during `'a` (the slot is gone), so the
         // memory stays, and it is ours alone.
         Ok(unsafe { PtArrayMut::new(data, shape, strides, dtype) })
     }
@@ -742,7 +741,7 @@ impl<'a> OutSlot<'a> {
         let dtype = self.dtype;
         let (shape, strides) = self.into_storage();
         // SAFETY: the input's array, ours to write (the function's contract), with
-        // its shape and strides in the output's header, which nobody touches during
+        // its shape and strides in the output's `PtArray`, which nobody touches during
         // `'a` (the slot is gone).
         Ok(unsafe { PtArrayMut::new(data, shape, strides, dtype) })
     }
@@ -961,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn headers_are_checked() {
+    fn ptarrays_are_checked() {
         let mut values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let (mut shape, mut strides) = ([2i64, 3], [24i64, 8]);
         let good = raw(&mut values, &mut shape, &mut strides);
@@ -1021,7 +1020,7 @@ mod tests {
     fn slots_are_produced_once_and_as_the_caller_asked() {
         let mut ctx = PtCtx::new();
         let (mut shape, mut strides) = ([2i64, 3], [0i64; 2]);
-        let mut header = PtArray {
+        let mut out = PtArray {
             data: std::ptr::null_mut(),
             shape: shape.as_mut_ptr(),
             strides: strides.as_mut_ptr(),
@@ -1030,23 +1029,23 @@ mod tests {
             dtype: DType::Float32.code(),
             flags: 0,
         };
-        fn slot(header: &mut PtArray) -> OutSlot<'_> {
-            // SAFETY: the header of this test: shape and strides storage of two axes,
+        fn slot(out: &mut PtArray) -> OutSlot<'_> {
+            // SAFETY: the `PtArray` of this test: shape and strides storage of two axes,
             // ours; and no memory, or what a slot made of it allocated before.
-            unsafe { OutSlot::from_raw(header) }.unwrap()
+            unsafe { OutSlot::from_raw(out) }.unwrap()
         }
-        assert!(slot(&mut header).provided().is_err());
+        assert!(slot(&mut out).provided().is_err());
         assert!(
-            slot(&mut header)
+            slot(&mut out)
                 .alloc(&mut ctx, &[2, 3, 4], &Layout::c(3))
                 .is_err()
         );
         let wrong = OwnedArray::zeros(DType::Float64, vec![2, 3]).unwrap();
-        let error = slot(&mut header).set(wrong).unwrap_err();
+        let error = slot(&mut out).set(wrong).unwrap_err();
         assert!(error.contains("float32"), "{error}");
-        assert!(header.data.is_null() && header.owner.is_null());
+        assert!(out.data.is_null() && out.owner.is_null());
 
-        let mut array = slot(&mut header)
+        let mut array = slot(&mut out)
             .alloc(&mut ctx, &[2, 3], &Layout::c(2))
             .unwrap();
         array.zero();
@@ -1054,15 +1053,15 @@ mod tests {
             (array.shape(), array.strides()),
             (&[2i64, 3][..], &[12i64, 4][..])
         );
-        assert!(!header.owner.is_null() && header.flags == PT_OWNED);
+        assert!(!out.owner.is_null() && out.flags == PT_OWNED);
         // now the memory is there: the slot can't be produced again
         assert!(
-            slot(&mut header)
+            slot(&mut out)
                 .alloc(&mut ctx, &[2, 3], &Layout::c(2))
                 .is_err()
         );
-        // SAFETY: the reference `alloc` put in the header.
-        drop(unsafe { OwnedBuf::from_raw(header.owner) });
+        // SAFETY: the reference `alloc` put in the `PtArray`.
+        drop(unsafe { OwnedBuf::from_raw(out.owner) });
     }
 
     #[test]

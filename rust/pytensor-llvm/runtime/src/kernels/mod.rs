@@ -5,14 +5,14 @@
 //! kernel ABI (`abi::KernelFn`), and a `K` is its config:
 //!
 //! ```ignore
-//! pub struct Negate<T> { mode: OutputMode, layouts: Vec<Layout>, _t: PhantomData<T> }
+//! pub struct Negate<T> { layouts: Vec<Layout>, _t: PhantomData<T> }
 //!
 //! impl<T: Element + Neg<Output = T>> Kernel for Negate<T> {
 //!     fn arity(&self) -> (usize, usize) { (1, 1) }
 //!     fn output_layouts(&self) -> &[Layout] { &self.layouts }
 //!     fn run(&self, ctx: &mut PtCtx, mut args: Args) -> KernelResult {
 //!         let x = args.inputs.array::<T>(0)?;
-//!         let mut out = args.outputs.array::<T>(ctx, 0, self.mode, x.shape())?;
+//!         let mut out = args.outputs.array::<T>(ctx, 0, x.shape())?;
 //!         zip_lanes(&x, &mut out, 0, |x, mut out| { ... })
 //!     }
 //! }
@@ -22,15 +22,15 @@
 //! planned), and chooses the layouts of its outputs then (`Kernel::output_layouts`,
 //! packed). The outputs it gets from `Args` have them: what it allocates is allocated
 //! in them, and memory provided for an output is provided in them. Whether an output
-//! is provided or allocated (its `OutputMode`) is the planner's choice, made with the
-//! kernel.
+//! is provided or allocated is the caller's choice, per call: the kernel writes into
+//! the memory of an output whose slot has `PT_PROVIDED`, and allocates the others.
 //!
 //! Writing a kernel needs no `unsafe`. `Args` hands out the arguments of the call as
 //! the views of `crate::array`, and as typed arrays (`Array<T>`, `ArrayMut<T>`) on top
 //! of those. What a kernel asks for is checked against what it was called with: the
 //! number of inputs and outputs, the dtype of every array it wants as an array of `T`,
-//! the number of axes and whether an output is provided or to be produced. A kernel
-//! that was planned for other arguments than it gets fails with an error.
+//! and the number of axes. A kernel that was planned for other arguments than it gets
+//! fails with an error.
 //!
 //! What can't be checked is that the memory the arguments describe is there. That is
 //! the contract of the call, which `entry` takes on (see there); it is the one place
@@ -44,14 +44,18 @@
 //! slower, but just as right. An input the kernel took can't be read as an input any
 //! more (`Inputs::get` refuses it), nor taken once it was.
 
+pub mod exports;
 pub mod linalg;
 pub mod sort;
 
-use crate::abi::{OutputMode, PtArray};
+use crate::abi::PtArray;
 use crate::array::{OutSlot, PtArrayMut, PtArrayRef};
 use crate::dtype::DType;
 use crate::layout::Layout;
-use crate::runtime::{ERR_LINALG, ERR_RUNTIME, ERR_VALUE, PtCtx};
+use crate::runtime::PtCtx;
+use crate::runtime::error::{
+    PtErrorSite, SITE_INTERNAL, SITE_KERNEL_LINALG, SITE_KERNEL_VALUE, SITE_NUMBA,
+};
 use faer::{MatMut, MatRef};
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -84,12 +88,13 @@ macro_rules! element {
 }
 element!(f64 => Float64, f32 => Float32, i64 => Int64, i32 => Int32, i16 => Int16, i8 => Int8, u8 => Uint8, u16 => Uint16, u32 => Uint32, u64 => Uint64);
 
-/// A failed kernel call: the error code (`ERR_VALUE` etc.: the exception Python
-/// raises) and the message. From a `String` or `&str`: invalid arguments (`ERR_VALUE`),
-/// so that `?` and `.into()` work on the errors of the array views.
+/// A failed kernel call: the site, whose kind decides the exception Python raises, and
+/// the message, which becomes the error's detail. From a `String` or `&str`: invalid
+/// arguments (`ERR_VALUE`), so that `?` and `.into()` work on the errors of the array
+/// views.
 #[derive(Debug)]
 pub struct KernelError {
-    pub code: i32,
+    pub site: &'static PtErrorSite,
     pub message: String,
 }
 
@@ -97,7 +102,7 @@ impl KernelError {
     /// A linear algebra failure (LinAlgError): a singular matrix, no convergence.
     pub fn linalg(message: impl Into<String>) -> Self {
         KernelError {
-            code: ERR_LINALG,
+            site: &SITE_KERNEL_LINALG,
             message: message.into(),
         }
     }
@@ -105,7 +110,7 @@ impl KernelError {
     /// An internal error (RuntimeError): a bug, or a broken contract.
     pub fn runtime(message: impl Into<String>) -> Self {
         KernelError {
-            code: ERR_RUNTIME,
+            site: &SITE_INTERNAL,
             message: message.into(),
         }
     }
@@ -114,7 +119,7 @@ impl KernelError {
 impl From<String> for KernelError {
     fn from(message: String) -> Self {
         KernelError {
-            code: ERR_VALUE,
+            site: &SITE_KERNEL_VALUE,
             message,
         }
     }
@@ -224,7 +229,7 @@ pub unsafe extern "C" fn entry<K: Kernel>(
         });
     match result {
         Ok(()) => 0,
-        Err(e) => ctx.fail(e.code, &e.message),
+        Err(e) => ctx.fail(e.site, &e.message),
     }
 }
 
@@ -259,10 +264,7 @@ pub unsafe extern "C" fn numba_entry(
     if rc == 1 {
         0
     } else {
-        ctx.fail(
-            ERR_RUNTIME,
-            "the numba implementation raised an exception (printed above as unraisable)",
-        )
+        ctx.fail(&SITE_NUMBA, "")
     }
 }
 
@@ -469,13 +471,12 @@ impl<'a> Outputs<'a> {
         &mut self,
         ctx: &mut PtCtx,
         o: usize,
-        mode: OutputMode,
         dtype: DType,
         shape: &[i64],
     ) -> Result<PtArrayMut<'_>, String> {
         let layout = self.layout(o)?;
         let slot = self.slot(o)?;
-        produce(slot, o, ctx, mode, layout, dtype, shape)
+        produce(slot, o, ctx, layout, dtype, shape)
     }
 
     /// Memory for output `o`, an array of `T` and `shape`.
@@ -484,11 +485,10 @@ impl<'a> Outputs<'a> {
         &mut self,
         ctx: &mut PtCtx,
         o: usize,
-        mode: OutputMode,
         shape: &[i64],
     ) -> Result<ArrayMut<'_, T>, String> {
         Ok(ArrayMut {
-            raw: self.untyped(ctx, o, mode, T::DTYPE, shape)?,
+            raw: self.untyped(ctx, o, T::DTYPE, shape)?,
             _t: PhantomData,
         })
     }
@@ -497,22 +497,21 @@ impl<'a> Outputs<'a> {
     /// compute in place of an input, as a solve does in place of its right-hand side:
     ///
     /// ```ignore
-    /// let mut x = args.outputs.from_input::<T>(ctx, 0, self.mode, &mut args.inputs, 1)?;
+    /// let mut x = args.outputs.from_input::<T>(ctx, 0, &mut args.inputs, 1)?;
     /// ```
     ///
     /// The input itself, put into the output's slot, if the call lets the kernel
-    /// overwrite it (and it wasn't read), else the output's memory (provided or new)
-    /// with a copy of the input.
+    /// overwrite it (and it wasn't read) and the caller provides no memory for the
+    /// output, else the output's memory (provided or new) with a copy of the input.
     pub fn from_input<T: Element>(
         &mut self,
         ctx: &mut PtCtx,
         o: usize,
-        mode: OutputMode,
         inputs: &mut Inputs<'a>,
         i: usize,
     ) -> Result<ArrayMut<'_, T>, String> {
         let source = Array::<T>::new(inputs.raw(i)?).map_err(|e| argument_error("input", i, e))?;
-        if mode == OutputMode::Allocated && inputs.may_take(i) {
+        if !self.slot(o)?.is_provided() && inputs.may_take(i) {
             inputs.taken |= Inputs::bit(i);
             let slot = self.slot(o)?;
             // SAFETY: input `i` is writable and wasn't handed out to read, and now
@@ -522,7 +521,7 @@ impl<'a> Outputs<'a> {
             return ArrayMut::new(array).map_err(|e| output_error(o, e));
         }
         inputs.read.set(inputs.read.get() | Inputs::bit(i));
-        let mut out = self.array::<T>(ctx, o, mode, source.shape())?;
+        let mut out = self.array::<T>(ctx, o, source.shape())?;
         out.copy_from(&source)?;
         Ok(out)
     }
@@ -582,32 +581,22 @@ impl<'s> Output<'s> {
     pub fn array<T: Element>(
         self,
         ctx: &mut PtCtx,
-        mode: OutputMode,
         shape: &[i64],
     ) -> Result<ArrayMut<'s, T>, String> {
         Ok(ArrayMut {
-            raw: produce(
-                self.slot,
-                self.index,
-                ctx,
-                mode,
-                self.layout,
-                T::DTYPE,
-                shape,
-            )?,
+            raw: produce(self.slot, self.index, ctx, self.layout, T::DTYPE, shape)?,
             _t: PhantomData,
         })
     }
 }
 
-/// Memory for output `o` from its slot: the provided memory (whose shape must match),
-/// or a new buffer in `layout`.
+/// Memory for output `o` from its slot: the provided memory (whose shape must match)
+/// if the slot has `PT_PROVIDED`, else a new buffer in `layout`.
 #[inline(always)]
 fn produce<'s>(
     slot: OutSlot<'s>,
     o: usize,
     ctx: &mut PtCtx,
-    mode: OutputMode,
     layout: &Layout,
     dtype: DType,
     shape: &[i64],
@@ -622,22 +611,18 @@ fn produce<'s>(
             ),
         ));
     }
-    match mode {
-        OutputMode::Provided => match slot.provided() {
+    if slot.is_provided() {
+        match slot.provided() {
             Ok(array) if array.shape() == shape => Ok(array),
             Ok(array) => Err(output_error(
                 o,
                 format!("it has shape {:?}, expected {shape:?}", array.shape()),
             )),
             Err(e) => Err(output_error(o, e)),
-        },
-        OutputMode::Allocated => slot
-            .alloc(ctx, shape, layout)
-            .map_err(|e| output_error(o, e)),
-        OutputMode::View => Err(output_error(
-            o,
-            "this kernel writes its outputs, it can't return a view".into(),
-        )),
+        }
+    } else {
+        slot.alloc(ctx, shape, layout)
+            .map_err(|e| output_error(o, e))
     }
 }
 
@@ -934,10 +919,10 @@ pub fn scratch<T: Element>(ctx: &mut PtCtx, n: usize) -> &mut [MaybeUninit<T>] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abi::OwnedBuf;
+    use crate::abi::{OwnedBuf, PT_OWNED, PT_PROVIDED};
 
     /// Doubles a vector of f64.
-    struct Double(OutputMode, Vec<Layout>);
+    struct Double(Vec<Layout>);
 
     impl Kernel for Double {
         fn arity(&self) -> (usize, usize) {
@@ -945,13 +930,13 @@ mod tests {
         }
 
         fn output_layouts(&self) -> &[Layout] {
-            &self.1
+            &self.0
         }
 
         fn run(&self, ctx: &mut PtCtx, mut args: Args) -> KernelResult {
             let x = args.inputs.array::<f64>(0)?;
             let values = x.as_slice().ok_or("a contiguous vector is expected")?;
-            let mut out = args.outputs.array::<f64>(ctx, 0, self.0, x.shape())?;
+            let mut out = args.outputs.array::<f64>(ctx, 0, x.shape())?;
             let mut out = out.matrix_mut(false);
             for (i, value) in values.iter().enumerate() {
                 out[(i, 0)] = 2.0 * value;
@@ -973,10 +958,9 @@ mod tests {
         }
 
         fn run(&self, ctx: &mut PtCtx, mut args: Args) -> KernelResult {
-            let mode = OutputMode::Allocated;
             let mut out = args
                 .outputs
-                .from_input::<f64>(ctx, 0, mode, &mut args.inputs, 0)?;
+                .from_input::<f64>(ctx, 0, &mut args.inputs, 0)?;
             let n = out.shape()[0] as usize;
             let mut out = out.matrix_mut(false);
             for i in 0..n {
@@ -1063,10 +1047,11 @@ mod tests {
             }
         }
 
-        /// Call `Double(mode)` with the input and one output, changed by `change`.
+        /// Call `Double` with the input and one output, into `result` if `provided`,
+        /// changed by `change`.
         fn run(
             &mut self,
-            mode: OutputMode,
+            provided: bool,
             n: (i32, i32),
             change: fn(&mut [PtArray; 2]),
         ) -> Result<PtArray, String> {
@@ -1081,16 +1066,20 @@ mod tests {
                 dtype: DType::Float64.code(),
                 flags: 0,
             };
-            let provided = match mode {
-                OutputMode::Provided => self.result.as_mut_ptr(),
-                _ => std::ptr::null_mut(),
+            let memory = if provided {
+                self.result.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
             };
             let mut args = [
                 array(self.values.as_mut_ptr(), in_shape, in_strides),
-                array(provided, out_shape, out_strides),
+                array(memory, out_shape, out_strides),
             ];
+            if provided {
+                args[1].flags = PT_PROVIDED;
+            }
             change(&mut args);
-            let kernel = Double(mode, vec![Layout::c(1)]);
+            let kernel = Double(vec![Layout::c(1)]);
             // SAFETY: a live context, the kernel as its config, and a valid input and
             // output of f64 that don't overlap (`change` only makes changes that the
             // kernel's checks reject before it uses any memory).
@@ -1105,7 +1094,7 @@ mod tests {
             };
             match code {
                 0 => Ok(args[1]),
-                _ => Err(self.ctx.error.take().unwrap().1),
+                _ => Err(self.ctx.error.describe()),
             }
         }
     }
@@ -1113,10 +1102,10 @@ mod tests {
     #[test]
     fn a_kernel_writes_provided_and_allocated_outputs() {
         let mut call = Call::new();
-        call.run(OutputMode::Provided, (1, 1), |_| ()).unwrap();
+        call.run(true, (1, 1), |_| ()).unwrap();
         assert_eq!(call.result, [2.0, 4.0, 6.0]);
 
-        let out = call.run(OutputMode::Allocated, (1, 1), |_| ()).unwrap();
+        let out = call.run(false, (1, 1), |_| ()).unwrap();
         // SAFETY: the kernel allocated three f64s and handed over its reference.
         let (values, buf) = unsafe {
             (
@@ -1126,6 +1115,15 @@ mod tests {
         };
         assert_eq!(values, [2.0, 4.0, 6.0]);
         assert!(buf.is_unique());
+
+        // an empty output, provided without memory: written, not allocated
+        let empty = |a: &mut [PtArray; 2]| {
+            // SAFETY: both shapes point to the call's storage.
+            unsafe { (*a[0].shape, *a[1].shape) = (0, 0) };
+            a[1].data = std::ptr::null_mut();
+        };
+        let out = call.run(true, (1, 1), empty).unwrap();
+        assert!(out.data.is_null() && out.flags & PT_OWNED == 0);
     }
 
     #[test]
@@ -1135,7 +1133,7 @@ mod tests {
             let error = call.run(mode, n, change).err().unwrap();
             assert!(error.contains(message), "{error}");
         };
-        let p = OutputMode::Provided;
+        let p = true;
         fails(p, (2, 0), |_| (), "takes 1 inputs and 1 outputs");
         fails(p, (-1, 1), |_| (), "-1 inputs");
         fails(
@@ -1166,15 +1164,8 @@ mod tests {
             p,
             (1, 1),
             |a| a[1].data = std::ptr::null_mut(),
-            "provides no memory",
+            "its data is NULL",
         );
-        fails(
-            OutputMode::Allocated,
-            (1, 1),
-            |a| a[1].data = a[0].data,
-            "provides memory",
-        );
-        fails(OutputMode::View, (1, 1), |_| (), "can't return a view");
         assert_eq!(call.result, [0.0; 3]);
     }
 
@@ -1198,8 +1189,8 @@ mod tests {
 
         fn run(&self, ctx: &mut PtCtx, mut args: Args) -> KernelResult {
             let [first, second] = args.outputs.slots(self.0)?;
-            let mut first = first.array::<f64>(ctx, OutputMode::Allocated, &[1])?;
-            let mut second = second.array::<i32>(ctx, OutputMode::Provided, &[2])?;
+            let mut first = first.array::<f64>(ctx, &[1])?;
+            let mut second = second.array::<i32>(ctx, &[2])?;
             first.matrix_mut(false)[(0, 0)] = 1.0;
             let mut second = second.matrix_mut(false);
             (second[(0, 0)], second[(1, 0)]) = (2, 2);

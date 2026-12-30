@@ -1598,7 +1598,7 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         # nothing to deep-clone -- mirror ``Composite.clone``.
         return self
 
-    def clone_with_inner_graph(self, inner_fgraph) -> "Scan":
+    def clone_with_inner_graph(self, inner_fgraph, n_appended_non_seqs=0) -> "Scan":
         """Return a copy of this `Scan` whose inner graph is ``inner_fgraph``.
 
         Used by the ``scan_inner_graph`` rewrite to bake an already-optimized inner
@@ -1608,6 +1608,11 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
         so ``copy`` preserves it; only the inner graph and the compiled ``_fn`` are
         swapped. ``inner_fgraph`` is frozen as-is (when it carries a ``DestroyHandler``
         the frozen toposort is destroy-aware), so no rebuild/re-toposort is needed.
+
+        ``n_appended_non_seqs``: how many non-sequences ``inner_fgraph`` has after
+        those of this op's inner graph, which nodes of the copy take as their last
+        inputs. The LLVM backend adds them to move constants out of an inner graph that
+        is already compiled (`GroupIntoUnits.lift_external_constants`).
         """
         clone = copy(self)
         clone._fn = None
@@ -1616,6 +1621,14 @@ class Scan(HasInnerFunction, Op, ScanMethodsMixin):
             if isinstance(inner_fgraph, FrozenFunctionGraph)
             else inner_fgraph.freeze()
         )
+        if n_appended_non_seqs:
+            # Only these depend on the number of non-sequences: the new ones come
+            # last, so no other input moves, and the outputs stay as they are.
+            clone.info = dataclasses.replace(
+                self.info, n_non_seqs=self.info.n_non_seqs + n_appended_non_seqs
+            )
+            clone.n_outer_inputs = clone.info.n_outer_inputs
+            assert len(clone.fgraph.inputs) == clone.info.n_inner_inputs
         return clone
 
     def make_thunk(self, node, storage_map, compute_map, no_recycling, impl=None):

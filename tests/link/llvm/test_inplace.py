@@ -36,7 +36,6 @@ from tests.link.llvm.test_aliasing import (
     check_memory_plan,
     created,
     layout_ctx,
-    planner,
     step,
 )
 
@@ -274,9 +273,7 @@ def test_only_the_inputs_the_node_may_overwrite_are_writable():
         inputs[1].store(cg.b, 0.0, 0, 0)
 
     with pytest.raises(ValueError, match="storing into an input"):
-        build_node_function(
-            KernelModule.new("m", planner()), Two()(x, y).owner, "f", writable={0}
-        )
+        build_node_function(KernelModule.new("m"), Two()(x, y).owner, "f", writable={0})
     assert seen == [[True, False]]
 
 
@@ -312,7 +309,8 @@ def _(op, node, **kwargs):
 def test_a_numba_kernel_overwrites_only_what_is_safe():
     x = pt.matrix("x")
     f, stats = validated([x], [Twice()(x + 1) + Twice()(x * 3)])
-    assert len(stats.numba) == 2
+    # both nodes may overwrite their input, so they share one module
+    assert stats.numba == ["Twice"] and stats.n_shared == 1
     np.testing.assert_allclose(f(X), 2 * (X + 1) + 6 * X)
     np.testing.assert_allclose(f(X), 2 * (X + 1) + 6 * X)
 

@@ -10,9 +10,11 @@ import traceback
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
+from hashlib import sha256
 from keyword import iskeyword
 from operator import itemgetter
 from pathlib import Path
+from pickle import dump
 from tempfile import NamedTemporaryFile
 from textwrap import dedent, indent
 from typing import (
@@ -947,3 +949,68 @@ def get_destroy_dependencies(fgraph: FunctionGraph) -> dict[Apply, list[Variable
         for prereq in order.get(node, []):
             destroy_dependencies[node].extend(prereq.outputs)
     return destroy_dependencies
+
+
+# Cache keys of compiled code, shared by the numba and LLVM backends.
+
+
+def hash_from_pickle_dump(obj: Any) -> str:
+    """Create a sha256 hash from the pickle dump of an object."""
+
+    # Stream pickle directly into the hasher to avoid a large temporary bytes object
+    hasher = sha256()
+
+    class HashFile:
+        def write(self, b):
+            hasher.update(b)
+
+    dump(obj, HashFile())
+    return hasher.hexdigest()
+
+
+def default_hash_key_from_props(op, **extra_fields):
+    props_dict = op._props_dict()
+    if not props_dict:
+        # Simple op, just use the type string as key
+        hash = sha256(
+            f"({type(op)}, {tuple(extra_fields.items())})".encode()
+        ).hexdigest()
+    else:
+        simple_types = (str, bool, int, type(None), float)
+        container_types = (tuple, frozenset)
+        if all(
+            isinstance(v, simple_types)
+            or (
+                isinstance(v, container_types)
+                and all(isinstance(i, simple_types) for i in v)
+            )
+            for v in props_dict.values()
+        ):
+            # Simple props, can use string representation of props as key
+            hash = sha256(
+                f"({type(op)}, {tuple(props_dict.items())}, {tuple(extra_fields.items())})".encode()
+            ).hexdigest()
+        else:
+            # Complex props, use pickle to serialize them
+            hash = hash_from_pickle_dump(
+                (str(type(op)), tuple(props_dict.items()), tuple(extra_fields.items())),
+            )
+    return hash
+
+
+def cache_key_for_constant(data):
+    """Create a cache key for a constant value."""
+    from pytensor.tensor.utils import hash_from_ndarray
+
+    if isinstance(data, np.number):
+        return sha256(data.dtype.str.encode() + data.tobytes()).hexdigest()
+    elif isinstance(data, np.ndarray):
+        return hash_from_ndarray(data)
+    elif data is None:
+        return "None"
+    elif isinstance(data, int | float | bool):
+        # These should all really be np.number, but we keep this branch just in case
+        return str(data)
+    else:
+        # Fallback for arbitrary types
+        return hash_from_pickle_dump(data)
