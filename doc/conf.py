@@ -357,7 +357,11 @@ nb_execution_mode = "off"
 nbsphinx_execute = "never"
 nbsphinx_allow_errors = True
 
-rediraffe_redirects = {}
+rediraffe_redirects = {
+    "library/scalar/index.rst": "library/index.rst",
+    "library/sparse/sandbox.rst": "library/sparse/index.rst",
+    "library/tensor/io.rst": "library/tensor/index.rst",
+}
 
 # -- Bibtex config  -------------------------------------------------
 bibtex_bibfiles = ["references.bib"]
