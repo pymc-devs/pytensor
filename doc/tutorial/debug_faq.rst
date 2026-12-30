@@ -86,7 +86,7 @@ you could set ``optimizer=None``.
 "How do I print an intermediate value in a function?"
 -----------------------------------------------------
 
-PyTensor provides a :class:`Print`\ :class:`Op` to do this.
+PyTensor provides a :class:`Print`\ :class:`~pytensor.graph.op.Op` to do this.
 
 .. testcode::
 
@@ -145,7 +145,7 @@ to `pytensor.function`  or by setting :attr:`config.mode`
 to ``FAST_RUN``.
 
 Second, try the PyTensor :ref:`profiling <tut_profiling>`.  This will tell you which
-:class:`Apply` nodes, and which :class:`Op`\s are eating up your CPU cycles.
+:class:`~pytensor.graph.basic.Apply` nodes, and which :class:`~pytensor.graph.op.Op`\s are eating up your CPU cycles.
 
 Tips:
 

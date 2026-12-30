@@ -60,7 +60,7 @@ update the rng contents at the end of each function call.
 
 
 .. warning::
-    The same RNG variable should never be used for multiple operations, as it will produce correlated draws. Always use the newly returned rng. See :ref:`rng_reuse_warning` for details.
+    The same RNG variable should never be used for multiple operations, as it will produce correlated draws. Always use the newly returned rng. See :ref:`RNG reuse <rng_reuse_warning>` for details.
 
 Not respecting this will trigger a warning.
 

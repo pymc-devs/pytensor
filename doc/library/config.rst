@@ -130,7 +130,7 @@ import ``pytensor`` and print the config variable, as in:
     collection allows PyTensor to reuse buffers for intermediate results between
     function calls. This speeds up PyTensor by spending less time reallocating
     space during function evaluation and can provide significant speed-ups for
-    functions with many fast :class:`Op`\s, but it also increases PyTensor's memory
+    functions with many fast :class:`~pytensor.graph.op.Op`\s, but it also increases PyTensor's memory
     usage.
 
 .. attribute:: config.scan__allow_output_prealloc
@@ -149,7 +149,7 @@ import ``pytensor`` and print the config variable, as in:
 
     Default: ``False``
 
-    Allow garbage collection inside of :class:`Scan` :class:`Op`\s.
+    Allow garbage collection inside of :class:`Scan` :class:`~pytensor.graph.op.Op`\s.
 
     If :attr:`config.allow_gc` is ``True``, but :attr:`config.scan__allow_gc` is
     ``False``, then PyTensor will perform garbage collection during the inner
@@ -187,7 +187,7 @@ import ``pytensor`` and print the config variable, as in:
     Default: ``False``
 
     Enable or disable parallel computation on the CPU with OpenMP.
-    It is the default value used by :class:`Op`\s that support OpenMP.
+    It is the default value used by :class:`~pytensor.graph.op.Op`\s that support OpenMP.
     It is best to specify this setting in ``.pytensorrc`` or in the environment
     variable ``PYTENSOR_FLAGS``.
 
@@ -196,7 +196,7 @@ import ``pytensor`` and print the config variable, as in:
     Positive int value, default: 200000.
 
     This specifies the minimum size of a vector for which OpenMP will be used by
-    :class:`Elemwise` :class:`Op`\s, when OpenMP is enabled.
+    :class:`Elemwise` :class:`~pytensor.graph.op.Op`\s, when OpenMP is enabled.
 
 .. attribute:: cast_policy
 
@@ -227,7 +227,7 @@ import ``pytensor`` and print the config variable, as in:
     customized with ``pytensor.scalar.basic.autocast_float``. This policy will
     be deprecated in the future.
 
-    See :ref:`libdoc_tensor_autocasting` for examples and the distinction between
+    See :ref:`autocasting <libdoc_tensor_autocasting>` for examples and the distinction between
     a Python literal and an already typed symbolic constant.
 
 .. attribute:: mode
@@ -272,19 +272,19 @@ import ``pytensor`` and print the config variable, as in:
 
     Positive int value, default: 20.
 
-    The number of :class:`Apply` nodes to print in the profiler output.
+    The number of :class:`~pytensor.graph.basic.Apply` nodes to print in the profiler output.
 
 .. attribute:: config.profiling__n_ops
 
     Positive int value, default: 20.
 
-    The number of :class:`Op`\s to print in the profiler output.
+    The number of :class:`~pytensor.graph.op.Op`\s to print in the profiler output.
 
 .. attribute:: config.profiling__min_memory_size
 
     Positive int value, default: 1024.
 
-    During memory profiling, do not print :class:`Apply` nodes if the size
+    During memory profiling, do not print :class:`~pytensor.graph.basic.Apply` nodes if the size
     of their outputs (in bytes) is lower than this value.
 
 .. attribute:: config.profiling__min_peak_memory
@@ -368,7 +368,7 @@ import ``pytensor`` and print the config variable, as in:
 
     Default: ``'warn'``
 
-    When an exception is raised while inferring the shape of an :class:`Apply`
+    When an exception is raised while inferring the shape of an :class:`~pytensor.graph.basic.Apply`
     node, either warn the user and use a default value (i.e. ``'warn'``), or
     raise the exception (i.e. ``'raise'``).
 
@@ -508,7 +508,7 @@ import ``pytensor`` and print the config variable, as in:
 .. attribute:: compile
 
     This section contains attributes which influence the compilation of
-    C code for :class:`Op`\s.  Due to historical reasons many attributes outside
+    C code for :class:`~pytensor.graph.op.Op`\s.  Due to historical reasons many attributes outside
     of this section also have an influence over compilation, most
     notably ``cxx``.
 
@@ -541,7 +541,7 @@ import ``pytensor`` and print the config variable, as in:
     Default: ``''``
 
     A list of kinds of preallocated memory to use as output buffers for
-    each :class:`Op`'s computations, separated by ``:``. Implemented modes are:
+    each :class:`~pytensor.graph.op.Op`'s computations, separated by ``:``. Implemented modes are:
 
     * ``"initial"``: initial storage present in storage map
       (for instance, it can happen in the inner function of :class:`Scan`),
@@ -568,7 +568,7 @@ import ``pytensor`` and print the config variable, as in:
     Bool value, default: ``True``
 
     Generate a warning when a ``destroy_map`` or ``view_map`` says that an
-    :class:`Op` will work inplace, but the :class:`Op` does not reuse the input for its
+    :class:`~pytensor.graph.op.Op` will work inplace, but the :class:`~pytensor.graph.op.Op` does not reuse the input for its
     output.
 
 .. attribute:: config.NanGuardMode__nan_is_error
@@ -598,7 +598,7 @@ import ``pytensor`` and print the config variable, as in:
 
     If ``'low'``, the text of exceptions will generally refer to apply nodes
     with short names such as ``'Elemwise{add_no_inplace}'``. If ``'high'``,
-    some exceptions will also refer to :class:`Apply` nodes with long descriptions
+    some exceptions will also refer to :class:`~pytensor.graph.basic.Apply` nodes with long descriptions
     like:
 
     ::
@@ -612,9 +612,9 @@ import ``pytensor`` and print the config variable, as in:
 
     Bool value, default: ``False``
 
-    If ``True``, will print a warning when compiling one or more :class:`Op` with C
+    If ``True``, will print a warning when compiling one or more :class:`~pytensor.graph.op.Op` with C
     code that can't be cached because there is no ``c_code_cache_version()``
-    function associated to at least one of those :class:`Op`\s.
+    function associated to at least one of those :class:`~pytensor.graph.op.Op`\s.
 
 .. attribute:: config.cmodule__remove_gxx_opt
 

@@ -20,9 +20,9 @@ Modules
    config
    d3viz/index
    graph/index
-   gradient
    link/index
    looping
+   misc/pkl_utils
    printing
    sparse/index
    tensor/index

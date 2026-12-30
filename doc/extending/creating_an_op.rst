@@ -1,18 +1,18 @@
 
 .. _creating_an_op:
 
-Creating a new :class:`Op`: Python implementation
-=================================================
+Creating a new :class:`~pytensor.graph.op.Op`: Python implementation
+====================================================================
 
 You may have looked through the library documentation but don't see a function that does what you want.
 
-If you can implement something in terms of an existing :class:`Op`, you should do that.
+If you can implement something in terms of an existing :class:`~pytensor.graph.op.Op`, you should do that.
 A PyTensor function that builds upon existing expressions will be better optimized, automatic differentiable, and
 work seamlessly across different backends.
 
-However, if you cannot implement an :class:`Op` in terms of an existing :class:`Op`, you have to write a new one.
+However, if you cannot implement an :class:`~pytensor.graph.op.Op` in terms of an existing :class:`~pytensor.graph.op.Op`, you have to write a new one.
 
-This page will show how to implement some simple Python-based :class:`Op` that perform operations on numpy arrays.
+This page will show how to implement some simple Python-based :class:`~pytensor.graph.op.Op` that perform operations on numpy arrays.
 
 PyTensor Graphs refresher
 -------------------------
@@ -27,18 +27,18 @@ interconnected :ref:`apply` and :ref:`variable` nodes.
 intermediary values. As such, inputs and outputs of a graph are lists of PyTensor
 :ref:`variable` nodes. :ref:`apply` nodes perform computation on these
 variables to produce new variables. Each :ref:`apply` node has a link to an
-instance of :class:`Op` which describes the computation to perform. This tutorial
-details how to write such an :class:`Op` instance. Please refer to
+instance of :class:`~pytensor.graph.op.Op` which describes the computation to perform. This tutorial
+details how to write such an :class:`~pytensor.graph.op.Op` instance. Please refer to
 :ref:`graphstructures` for a more detailed explanation about the graph
 structure.
 
 
-:class:`Op`'s basic methods
----------------------------
+:class:`~pytensor.graph.op.Op`'s basic methods
+----------------------------------------------
 
-An :class:`Op` is any Python object that inherits from :class:`Op`.
+An :class:`~pytensor.graph.op.Op` is any Python object that inherits from :class:`~pytensor.graph.op.Op`.
 This section provides an overview of the basic methods you typically have to
-implement to make a new :class:`Op`.  It does not provide extensive coverage of all the
+implement to make a new :class:`~pytensor.graph.op.Op`.  It does not provide extensive coverage of all the
 possibilities you may encounter or need.  For that refer to
 :ref:`Op contract <op_contract>`.
 
@@ -87,45 +87,45 @@ possibilities you may encounter or need.  For that refer to
         def infer_shape(self, fgraph: FunctionGraph, node: Apply, input_shapes: list[tuple[Variable, ...]]) -> list[tuple[Variable]]:
             pass
 
-An :class:`Op` has to implement some methods defined in the the interface of
-:class:`Op`. More specifically, it is mandatory for an :class:`Op` to define either
+An :class:`~pytensor.graph.op.Op` has to implement some methods defined in the the interface of
+:class:`~pytensor.graph.op.Op`. More specifically, it is mandatory for an :class:`~pytensor.graph.op.Op` to define either
 the method :meth:`make_node` or :attr:`itypes`, :attr:`otypes`, and :meth:`perform`.
 
 :meth:`make_node`
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
 :meth:`make_node` method creates an :ref:`apply` node representing the application
-of the :class:`Op` on the inputs provided. This method is responsible for three things:
+of the :class:`~pytensor.graph.op.Op` on the inputs provided. This method is responsible for three things:
 
-- Checks that the inputs can be converted to :ref:`variable`\s whose types are compatible with the current :class:`Op`.
-  If the :class:`Op` cannot be applied on the provided input types, it must raise an exception (such as :class:`TypeError`).
-- Creates new output :ref:`variable`\s of a suitable symbolic :class:`Type` to serve as the outputs of this :class:`Op`'s application.
-- Returns an :ref:`apply` instance with the input and output :ref:`variable`\s, and itself as the :class:`Op`.
+- Checks that the inputs can be converted to :ref:`variable`\s whose types are compatible with the current :class:`~pytensor.graph.op.Op`.
+  If the :class:`~pytensor.graph.op.Op` cannot be applied on the provided input types, it must raise an exception (such as :class:`TypeError`).
+- Creates new output :ref:`variable`\s of a suitable symbolic :class:`Type` to serve as the outputs of this :class:`~pytensor.graph.op.Op`'s application.
+- Returns an :ref:`apply` instance with the input and output :ref:`variable`\s, and itself as the :class:`~pytensor.graph.op.Op`.
 
-If :meth:`make_node` is not defined, the :attr:`itypes` and :attr:`otypes` are used by the :class:`Op`'s
+If :meth:`make_node` is not defined, the :attr:`itypes` and :attr:`otypes` are used by the :class:`~pytensor.graph.op.Op`'s
 :meth:`make_node` method to implement the functionality method mentioned above.
 
 
 :meth:`perform`
 ^^^^^^^^^^^^^^^^^^
 
-:meth:`perform` method defines the Python implementation of an :class:`Op`.
+:meth:`perform` method defines the Python implementation of an :class:`~pytensor.graph.op.Op`.
 It takes several arguments:
 
 - ``node`` is a reference to an :ref:`apply` node which was previously
   obtained via the :meth:`make_node` method. It is typically not
-  used in a simple :class:`Op`, but it contains symbolic information that
-  could be required by a complex :class:`Op`.
+  used in a simple :class:`~pytensor.graph.op.Op`, but it contains symbolic information that
+  could be required by a complex :class:`~pytensor.graph.op.Op`.
 - ``inputs`` is a list of references to data which can be operated on using
   non-symbolic statements, (i.e., statements in Python, Numpy).
 - ``output_storage`` is a list of storage cells where the output
-  is to be stored. There is one storage cell for each output of the :class:`Op`.
+  is to be stored. There is one storage cell for each output of the :class:`~pytensor.graph.op.Op`.
   The data put in ``output_storage`` must match the type of the
   symbolic output.
   PyTensor may sometimes allow ``output_storage`` elements to persist
   between evaluations, or it may reset ``output_storage`` cells to
   hold a value of ``None``.  It can also pre-allocate some memory
-  for the :class:`Op` to use.  This feature can allow ``perform`` to reuse
+  for the :class:`~pytensor.graph.op.Op` to use.  This feature can allow ``perform`` to reuse
   memory between calls, for example. If there is something
   preallocated in the ``output_storage``, it will be of the correct
   dtype, but can have the wrong shape and have any stride pattern.
@@ -134,40 +134,40 @@ It takes several arguments:
 That is to say, when applied to identical inputs the method must return the same outputs.
 
 
-:class:`Op`'s auxiliary methods
--------------------------------
+:class:`~pytensor.graph.op.Op`'s auxiliary methods
+--------------------------------------------------
 
-There are other methods that can be optionally defined by the :class:`Op`:
+There are other methods that can be optionally defined by the :class:`~pytensor.graph.op.Op`:
 
 :attr:`__props__`
 ^^^^^^^^^^^^^^^^^^^^
 
-The :attr:`__props__` attribute lists the :class:`Op` instance properties
+The :attr:`__props__` attribute lists the :class:`~pytensor.graph.op.Op` instance properties
 that influence how the computation is performed. It must be a hashable tuple.
 Usually these are set in :meth:`__init__`. If you don't have any properties
 that influence the computation, then you will want to set this attribute to the empty tuple ``()``.
 
 :attr:`__props__` enables the  automatic generation of appropriate :meth:`__eq__` and :meth:`__hash__`.
-According to this default, :meth:`__eq__`, two :class:`Op`\s will be equal if they have the same values for all
+According to this default, :meth:`__eq__`, two :class:`~pytensor.graph.op.Op`\s will be equal if they have the same values for all
 the properties listed in :attr:`__props__`. Similarly, they will have the same hash.
 
-When PyTensor sees two nodes with equal :class:`Op`\s and the same set of inputs,
+When PyTensor sees two nodes with equal :class:`~pytensor.graph.op.Op`\s and the same set of inputs,
 it will assume the outputs are equivalent and merge the nodes to avoid redundant computation.
 When `Op.__props__` is not specified, two distinct instances of the same class will not be equal
 and hash to their `id`. PyTensor won't merge nodes with the same class but different instances in this case.
 
-:attr:`__props__` will also generate a  suitable :meth:`__repr__` and :meth:`__str__` for your :class:`Op`.
+:attr:`__props__` will also generate a  suitable :meth:`__repr__` and :meth:`__str__` for your :class:`~pytensor.graph.op.Op`.
 
 
 :meth:`infer_shape`
 ^^^^^^^^^^^^^^^^^^^^^^
 
-The :meth:`infer_shape` method allows an :class:`Op` to infer the shape of its
+The :meth:`infer_shape` method allows an :class:`~pytensor.graph.op.Op` to infer the shape of its
 output variables without actually computing them.
 It takes as input ``fgraph``, a :class:`FunctionGraph`; ``node``, a reference
-to the :class:`Op`'s :ref:`apply` node;
+to the :class:`~pytensor.graph.op.Op`'s :ref:`apply` node;
 and a list of :class:`Variables`\s (e.g. ``i0_shape``, ``i1_shape``, ...)
-which are the dimensions of the :class:`Op` input :ref:`variable`\s.
+which are the dimensions of the :class:`~pytensor.graph.op.Op` input :ref:`variable`\s.
 :meth:`infer_shape` returns a list where each element is a tuple representing
 the shape of one output.
 This could be helpful if one only needs the shape of the output instead of the
@@ -178,7 +178,7 @@ procedures.
 ^^^^^^^^^^^^^^^^^^^
 
 The :meth:`pullback` method is required if you want to differentiate some cost
-whose expression includes your :class:`Op`. It implements the vector-Jacobian
+whose expression includes your :class:`~pytensor.graph.op.Op`. It implements the vector-Jacobian
 product (VJP) for reverse-mode automatic differentiation.
 
 It takes three arguments ``inputs``, ``outputs`` and ``cotangents``, which are
@@ -199,7 +199,7 @@ input, return a variable of type :class:`NullType` for that input
 ^^^^^^^^^^^^^^^^^^^^^^
 
 The :meth:`pushforward` method is needed if you want :func:`pytensor.gradient.pushforward` to
-work with your :class:`Op` with the non-default ``use_op_pushforward=True`` argument.
+work with your :class:`~pytensor.graph.op.Op` with the non-default ``use_op_pushforward=True`` argument.
 It implements the Jacobian-vector product (JVP) for forward-mode automatic
 differentiation.
 
@@ -212,8 +212,8 @@ differentiated. ``None`` must not be used to indicate disconnected entries;
 use :class:`DisconnectedType` variables instead.
 
 
-Example: :class:`Op` definition
--------------------------------
+Example: :class:`~pytensor.graph.op.Op` definition
+--------------------------------------------------
 
 .. testcode:: example
 
@@ -271,8 +271,8 @@ Example: :class:`Op` definition
 
 At a high level, the code fragment declares a class (e.g., ``DoubleOp1``) and then creates one instance of that class (e.g., ``doubleOp1``).
 
-As you'll see below, you can then pass an instantiated :ref:`variable`, such as ``x = tensor.matrix("x")`` to the instantiated :class:`Op`,
-to define a new :ref:`variable` that represents the output of applying the :class:`Op` to the input variable.
+As you'll see below, you can then pass an instantiated :ref:`variable`, such as ``x = tensor.matrix("x")`` to the instantiated :class:`~pytensor.graph.op.Op`,
+to define a new :ref:`variable` that represents the output of applying the :class:`~pytensor.graph.op.Op` to the input variable.
 
 Under the hood, the :meth:`__call__` will call :meth:`make_node` method and then returns the output variable(s)
 of the :ref:`apply` that is returned by the method.
@@ -286,16 +286,16 @@ A common and easy way to ensure inputs are variables is to run them through
 an error for variables with an incompatible type, and copies any ``numpy.ndarray`` into
 the storage for a :class:`TensorConstant`.
 
-The :meth:`perform` method implements the :class:`Op`'s mathematical logic in Python.
+The :meth:`perform` method implements the :class:`~pytensor.graph.op.Op`'s mathematical logic in Python.
 The inputs (here ``x = inputs[0]``) are passed by value, and a single output is stored
 as the first element of a single-element list (here ``z = output_storage[0]``).
 If ``doubleOp1`` had a second output, it should be stored in ``output_storage[1][0]``.
 
 In some execution modes, the output storage might contain the return value of
 a previous call.  That old value can be reused to avoid memory re-allocation,
-but it must not influence the semantics of the :class:`Op` output.
+but it must not influence the semantics of the :class:`~pytensor.graph.op.Op` output.
 
-You can try the new :class:`Op` as follows:
+You can try the new :class:`~pytensor.graph.op.Op` as follows:
 
 .. testcode:: example
 
@@ -377,8 +377,8 @@ Example: :attr:`__props__` definition
 We can modify the previous piece of code in order to demonstrate
 the usage of the :attr:`__props__` attribute.
 
-We create an :class:`Op` that takes a variable ``x`` and returns ``a*x+b``.
-We want to say that two such :class:`Op`\s are equal when their values of ``a`` and ``b`` are equal.
+We create an :class:`~pytensor.graph.op.Op` that takes a variable ``x`` and returns ``a*x+b``.
+We want to say that two such :class:`~pytensor.graph.op.Op`\s are equal when their values of ``a`` and ``b`` are equal.
 
 .. testcode:: properties
 
@@ -474,12 +474,12 @@ Note how after rewriting, the same variable [id B] is used twice.
 Also the string representation of the `Op` shows the values of the properties.
 
 
-Example: More complex :class:`Op`
----------------------------------
+Example: More complex :class:`~pytensor.graph.op.Op`
+----------------------------------------------------
 
-As a final example, we will create a multi-output :class:`Op` that takes a matrix and a vector and returns the matrix transposed and the sum of the vector.
+As a final example, we will create a multi-output :class:`~pytensor.graph.op.Op` that takes a matrix and a vector and returns the matrix transposed and the sum of the vector.
 
-Furthermore, this :class:`Op` will work with batched dimensions, meaning we can pass in a 3D tensor or a 2D tensor (or more) and it will work as expected.
+Furthermore, this :class:`~pytensor.graph.op.Op` will work with batched dimensions, meaning we can pass in a 3D tensor or a 2D tensor (or more) and it will work as expected.
 To achieve this behavior we cannot use `itypes` and `otypes` as those encode specific number of dimensions.
 Instead we will have to define the `make_node` method.
 
@@ -649,9 +649,9 @@ This was omitted for brevity, since it's a rare edge-case.
 Developer testing utilities
 ---------------------------
 
-PyTensor has some functionalities to test for a correct implementation of an :class:`Op` and it's many methods.
+PyTensor has some functionalities to test for a correct implementation of an :class:`~pytensor.graph.op.Op` and it's many methods.
 
-We have already seen some user-facing helpers, but there are also test classes for :class:`Op` implementations
+We have already seen some user-facing helpers, but there are also test classes for :class:`~pytensor.graph.op.Op` implementations
 that are added to the codebase, to be used with ``pytest``.
 
 Here we mention those that can be used to test the implementation of:
@@ -663,7 +663,7 @@ Here we mention those that can be used to test the implementation of:
 Basic Tests
 ^^^^^^^^^^^
 
-Basic tests are done by you just by using the :class:`Op` and checking that it returns the right answer.
+Basic tests are done by you just by using the :class:`~pytensor.graph.op.Op` and checking that it returns the right answer.
 If you detect an error, you must raise an exception.
 
 You can use the ``assert`` keyword to automatically raise an `AssertionError`, or utilities in `numpy.testing`.
@@ -700,14 +700,14 @@ Testing the :meth:`infer_shape`
 
 When a class inherits from the :class:`InferShapeTester` class,
 it gets the :meth:`InferShapeTester._compile_and_check` method that tests the :meth:`infer_shape` method.
-It tests that the :class:`Op` gets rewritten out of the graph if only the shape of the output is needed and not the output itself.
+It tests that the :class:`~pytensor.graph.op.Op` gets rewritten out of the graph if only the shape of the output is needed and not the output itself.
 Additionally, it checks that the rewritten graph computes the correct shape, by comparing it to the actual shape of the computed output.
 
 :meth:`InferShapeTester._compile_and_check` compiles an PyTensor function.
 It takes as parameters the lists of input and output PyTensor variables,
 as would be provided to :func:`pytensor.function`,
 and a list of real values to pass to the compiled function.
-It also takes the :class:`Op` class as a parameter in order to verify that no instance of it appears in the shape-optimized graph.
+It also takes the :class:`~pytensor.graph.op.Op` class as a parameter in order to verify that no instance of it appears in the shape-optimized graph.
 
 If there is an error, the function raises an exception.
 If you want to see it fail, you can implement an incorrect :meth:`infer_shape`.
@@ -719,7 +719,7 @@ or if some shapes with the same value have been mixed up.
 For instance, if the :meth:`infer_shape` uses the width of a matrix instead of its height,
 then testing with only square matrices will not detect the problem.
 To avoid this the :meth:`InferShapeTester._compile_and_check` method prints a warning in such a case.
-If your :class:`Op` works only with such matrices, you can disable the warning with the ``warn=False`` parameter.
+If your :class:`~pytensor.graph.op.Op` works only with such matrices, you can disable the warning with the ``warn=False`` parameter.
 
 .. testcode:: tests
 
@@ -743,7 +743,7 @@ If your :class:`Op` works only with such matrices, you can disable the warning w
 Testing the gradient
 ^^^^^^^^^^^^^^^^^^^^
 
-As shown above, the function :ref:`verify_grad <validating_grad>` verifies the gradient of an :class:`Op` or PyTensor graph.
+As shown above, the function :ref:`verify_grad <validating_grad>` verifies the gradient of an :class:`~pytensor.graph.op.Op` or PyTensor graph.
 It compares the analytic (symbolically computed) gradient and the numeric gradient (computed through the Finite Difference Method).
 
 If there is an error, the function raises an exception.
@@ -765,7 +765,7 @@ Testing the pushforward
 
 The class :class:`PushforwardPullbackChecker` defines the methods
 :meth:`PushforwardPullbackChecker.check_mat_pushforward_pullback`, :meth:`PushforwardPullbackChecker.check_pushforward_pullback` and :meth:`PushforwardPullbackChecker.check_nondiff_pushforward`.
-These allow to test the implementation of the :meth:`pushforward` method of a particular :class:`Op`.
+These allow to test the implementation of the :meth:`pushforward` method of a particular :class:`~pytensor.graph.op.Op`.
 
 For instance, to verify the :meth:`pushforward` method of the ``DoubleOp``, you can use this:
 
@@ -801,12 +801,12 @@ You can omit the :meth:`pushforward` method. Try to implement the testing appara
 
 
 :func:`wrap_py`
--------------
+---------------
 
 :func:`wrap_py` is a Python decorator that converts a Python function into a
-basic PyTensor :class:`Op` that will call the supplied function during execution.
+basic PyTensor :class:`~pytensor.graph.op.Op` that will call the supplied function during execution.
 
-This isn't the recommended way to build an :class:`Op`, but allows for a quick implementation.
+This isn't the recommended way to build an :class:`~pytensor.graph.op.Op`, but allows for a quick implementation.
 
 It takes an optional :meth:`infer_shape` parameter that must have this signature:
 
@@ -822,13 +822,13 @@ It takes an optional :meth:`infer_shape` parameter that must have this signature
 
 .. warning::
 
-    Not providing a :meth:`infer_shape` prevents shape-related rewrites from working with this :class:`Op`.
-    For example ``your_op(inputs, ...).shape`` will need the :class:`Op` to be executed just to get the shape.
+    Not providing a :meth:`infer_shape` prevents shape-related rewrites from working with this :class:`~pytensor.graph.op.Op`.
+    For example ``your_op(inputs, ...).shape`` will need the :class:`~pytensor.graph.op.Op` to be executed just to get the shape.
 
 .. note::
 
     As no pullback is defined, this means you won't be able to
-    differentiate paths that include this :class:`Op`.
+    differentiate paths that include this :class:`~pytensor.graph.op.Op`.
 
 .. note::
 
@@ -841,7 +841,7 @@ It takes an optional :meth:`infer_shape` parameter that must have this signature
 
 
 :func:`wrap_py` Example
-^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^
 
 .. testcode:: asop
 
@@ -892,16 +892,16 @@ For defining implementations for other backends see :ref:`creating_a_numba_jax_o
 .. note::
 
     This is an introductory tutorial and as such it does not cover how to make
-    an :class:`Op` that returns a view or modifies the values in its inputs. Thus, all
-    :class:`Op`\s created with the instructions described here MUST return newly
+    an :class:`~pytensor.graph.op.Op` that returns a view or modifies the values in its inputs. Thus, all
+    :class:`~pytensor.graph.op.Op`\s created with the instructions described here MUST return newly
     allocated memory or reuse the memory provided in the parameter
     ``output_storage`` of the :meth:`perform` method. See
     :ref:`views_and_inplace` for an explanation on how to do this.
 
-    If your :class:`Op` returns a view or changes the value of its inputs
+    If your :class:`~pytensor.graph.op.Op` returns a view or changes the value of its inputs
     without doing as prescribed in that page, PyTensor will run, but will
     return correct results for some graphs and wrong results for others.
 
     It is recommended that you run your tests in :class:`DebugMode`, since it
-    can help verify whether or not your :class:`Op` behaves correctly in this
+    can help verify whether or not your :class:`~pytensor.graph.op.Op` behaves correctly in this
     regard.

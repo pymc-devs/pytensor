@@ -126,8 +126,8 @@ PyTensor is a sort of hybrid of the two which tries to combine the best of
 both worlds.
 
 
-Getting started
-===============
+Next steps
+==========
 
 :ref:`install`
   Instructions to download and install PyTensor on your system.

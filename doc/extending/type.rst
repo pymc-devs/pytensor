@@ -5,7 +5,7 @@
 ===============
 
 The :class:`Type` class is used to provide "static" information about the types of
-:class:`Variable`\s in an PyTensor graph.  This information is used for graph rewrites
+:class:`~pytensor.graph.basic.Variable`\s in an PyTensor graph.  This information is used for graph rewrites
 and compilation to languages with typing that's stricter than Python's.
 
 The types handled by PyTensor naturally overlap a lot with NumPy, but
@@ -25,13 +25,13 @@ computations are performed using instances of the :class:`numpy.ndarray` class, 
 effectively represents the same objects as :class:`numpy.ndarray`.
 
 The expression ``TensorType(dtype, shape)()`` will construct a symbolic
-:class:`TensorVariable` instance (a subclass of :class:`Variable`), like
+:class:`TensorVariable` instance (a subclass of :class:`~pytensor.graph.basic.Variable`), like
 ``numpy.ndarray(shape, dtype)`` will construct a :class:`numpy.ndarray`
 instance.
 
 Notice the extra parenthesis in the :class:`TensorType` example.  Those are
 necessary because ``TensorType(dtype, shape)`` only constructs an instance of a
-:class:`TensorType`, then, with that instance, a :class:`Variable` instance can
+:class:`TensorType`, then, with that instance, a :class:`~pytensor.graph.basic.Variable` instance can
 be constructed using :meth:`TensorType.__call__`.  Just remember that
 :class:`Type` objects are *not* Python types/classes; they're instances of the
 Python class :class:`Type`.  The purpose is effectively the same, though:
@@ -84,7 +84,7 @@ To illustrate, ``TensorType("float64", (2, None))`` could represent an array of
 shape ``(2, 0)``, ``(2, 1)``, etc.  This dynamic opens up some questions
 regarding the comparison of :class:`TensorType`\s.
 
-For example, let's say we have two :class:`Variable`\s with the following
+For example, let's say we have two :class:`~pytensor.graph.basic.Variable`\s with the following
 :class:`TensorType`\s:
 
 >>> from pytensor.tensor.type import TensorType
@@ -107,7 +107,7 @@ specific subset, but both belong to the same set of array types.
 
 :class:`Type` provides a generic interface for these kinds of comparisons with its
 :meth:`Type.in_same_class` and :meth:`Type.is_super` methods.  These type-comparison methods
-are in turn used by the :class:`Variable` conversion methods to "narrow" the
+are in turn used by the :class:`~pytensor.graph.basic.Variable` conversion methods to "narrow" the
 type information received at different stages of graph construction and
 rewriting.
 
@@ -129,8 +129,8 @@ that ``v2.type`` models, since ``v2.type`` is a type for arrays with the
 specific shape ``(2, 1)`` and ``v1.type`` is a type for _all_ arrays with shape
 ``(2, N)`` for any ``N``--of which ``v2.type``'s type is only a single instance.
 
-This relation is used to "filter" :class:`Variable`\s through specific :class:`Type`\s
-in order to generate a new :class:`Variable` that's compatible with both.  This "filtering"
+This relation is used to "filter" :class:`~pytensor.graph.basic.Variable`\s through specific :class:`Type`\s
+in order to generate a new :class:`~pytensor.graph.basic.Variable` that's compatible with both.  This "filtering"
 is an important step in the node replacement process during graph rewriting, for instance.
 
 >>> v1.type.filter_variable(v2)
@@ -151,8 +151,8 @@ SpecifyShape [id A] <TensorType(float64, (2, 1))>
 
 
 Performing this in the opposite direction returned the output of a
-:class:`SpecifyShape`\ :class:`Op`.  This :class:`SpecifyShape` uses ``v1`` static shape as an
-input and serves to produce a new :class:`Variable` that has a :class:`Type` compatible with
+:class:`SpecifyShape`\ :class:`~pytensor.graph.op.Op`.  This :class:`SpecifyShape` uses ``v1`` static shape as an
+input and serves to produce a new :class:`~pytensor.graph.basic.Variable` that has a :class:`Type` compatible with
 both ``v1`` and ``v2``.
 
 
@@ -162,7 +162,7 @@ both ``v1`` and ``v2``.
    under development.
 
 It's important to keep these special type comparisons in mind when developing custom
-:class:`Op`\s and graph rewrites in PyTensor, because simple naive comparisons
+:class:`~pytensor.graph.op.Op`\s and graph rewrites in PyTensor, because simple naive comparisons
 like ``v1.type == v2.type`` may unnecessarily restrict logic and prevent
 more refined type information from propagating throughout a graph.  They may not
 cause errors, but they could prevent PyTensor from performing at its best.
@@ -275,7 +275,7 @@ default values.
 
         Optional to run, but mandatory for `DebugMode`. Return ``True`` if the Python
         objects `a` and `b` could share memory. Return ``False``
-        otherwise. It is used to debug when :class:`Op`\s did not declare memory
+        otherwise. It is used to debug when :class:`~pytensor.graph.op.Op`\s did not declare memory
         aliasing between variables. Can be a static method.
         It is highly recommended to use and is mandatory for :class:`Type` in PyTensor
         as our buildbot runs in `DebugMode`.
@@ -440,7 +440,7 @@ instances of `DoubleType` are technically the same :class:`Type`; however, diffe
 False
 
 PyTensor compares :class:`Type`\s using ``==`` to see if they are the same.
-This happens in :class:`DebugMode`.  Also, :class:`Op`\s can (and should) ensure that their inputs
+This happens in :class:`DebugMode`.  Also, :class:`~pytensor.graph.op.Op`\s can (and should) ensure that their inputs
 have the expected :class:`Type` by checking something like
 ``x.type.is_super(lvector)`` or ``x.type.in_same_class(lvector)``.
 
@@ -458,14 +458,14 @@ There are several ways to make sure that equality testing works properly:
  #. Hide the :class:`DoubleType` class and only advertise a single instance of it.
 
 Here we will prefer the final option, because it is the simplest.
-:class:`Op`\s in the PyTensor code often define the :meth:`__eq__` method though.
+:class:`~pytensor.graph.op.Op`\s in the PyTensor code often define the :meth:`__eq__` method though.
 
 
 Untangling some concepts
 ========================
 
 Initially, confusion is common on what an instance of :class:`Type` is versus
-a subclass of :class:`Type` or an instance of :class:`Variable`. Some of this confusion is
+a subclass of :class:`Type` or an instance of :class:`~pytensor.graph.basic.Variable`. Some of this confusion is
 syntactic. A :class:`Type` is any object which has fields corresponding to the
 functions defined above. The :class:`Type` class provides sensible defaults for
 all of them except :meth:`Type.filter`, so when defining new :class:`Type`\s it is natural
@@ -479,11 +479,11 @@ attempt to clear up the confusion:
   akin to a primitive type or class in C. It is a *static*
   annotation.
 
-* An **instance of :class:`Variable`** symbolizes data nodes in a data flow
+* An **instance of :class:`~pytensor.graph.basic.Variable`** symbolizes data nodes in a data flow
   graph. If you were to parse the C expression ``int x;``, ``int``
-  would be a :class:`Type` instance and ``x`` would be a :class:`Variable` instance of
+  would be a :class:`Type` instance and ``x`` would be a :class:`~pytensor.graph.basic.Variable` instance of
   that :class:`Type` instance. If you were to parse the C expression ``c = a +
-  b;``, ``a``, ``b`` and ``c`` would all be :class:`Variable` instances.
+  b;``, ``a``, ``b`` and ``c`` would all be :class:`~pytensor.graph.basic.Variable` instances.
 
 * A **subclass of :class:`Type`** is a way of implementing
   a set of :class:`Type` instances that share
