@@ -35,6 +35,10 @@ autodoc_typehints = "none"
 remove_from_toctrees = ["**/classmethods/*"]
 autosectionlabel_prefix_document = True
 
+# Strip Python prompts (and their output lines) when copying code examples
+copybutton_prompt_text = r">>> |\.\.\. "
+copybutton_prompt_is_regexp = True
+
 
 intersphinx_mapping = {
     "jax": ("https://jax.readthedocs.io/en/latest", None),
