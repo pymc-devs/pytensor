@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from functools import cache, singledispatch
+from functools import cache, partial, singledispatch
 from hashlib import sha256
 from itertools import combinations
 from math import comb
@@ -259,12 +259,16 @@ def create_multiaxis_reducer(
     acc_dtype=None,
     out_dtype,
     scalar_out=False,
+    singleton_output=False,
+    layout="A",
 ):
     r"""Construct a function that reduces multiple axes.
 
-    The generated function reorders the loop axes according to the runtime strides of the input.
+    For a known contiguous layout, partial reductions use a single loop nest
+    in memory order. Otherwise the generated function reorders the loop axes
+    according to the runtime strides of the input.
 
-    For partial reductions, the function branches on which transposed
+    For strided partial reductions, the function branches on which transposed
     positions correspond to reduction axes (C(ndim, n_reduced) branches), with
     each branch having a fixed loop nest and result indexing pattern. An
     un-transpose step restores the result to the original axis order.
@@ -290,6 +294,10 @@ def create_multiaxis_reducer(
         The data type used during accumulation. Defaults to out_dtype if not provided
     out_dtype:
         The data type of the result.
+    singleton_output:
+        All axes retained by a partial reduction are statically length one.
+    layout:
+        Input layout known to Numba ("C", "F" or "A" for arbitrary strides).
 
     Returns
     =======
@@ -490,10 +498,15 @@ def create_multiaxis_reducer(
 
     def _scalar_inplace(res_sym, arr_expr):
         """``scalar_in_place_fn`` accumulating into the scalar local *res_sym*."""
-        return [
+        lines = [
             l if isinstance(l, CODE_TOKEN) else l.replace(f"{res_sym}[()]", res_sym)
             for l in scalar_in_place_fn(scalar_op, "()", res_sym, arr_expr)
         ]
+        if singleton_output:
+            # Match the cast on each array store, even when Numba widens
+            # scalar arithmetic (e.g. an explicit int8 accumulator).
+            lines.append(f"{res_sym} = {acc_dtype_str}({res_sym})")
+        return lines
 
     code: list[str | CODE_TOKEN] = [
         f"def {careduce_fn_name}(x):",
@@ -502,15 +515,33 @@ def create_multiaxis_reducer(
         CODE_TOKEN.EMPTY_LINE,
     ]
 
-    if n_kept == 0:
-        # Full reduction: Use scalar accumulation
-        # TODO: Consider if worth preserving narrow integer acc_dtype as partial reductions do.
-        # Numba widens scalar addition and multiplication to machine width.
+    views = {}
+
+    def compile_reducer():
+        return compile_numba_function_src(
+            build_source_code(code),
+            careduce_fn_name,
+            globals() | {"identity": identity} | views,
+        )
+
+    if n_kept == 0 or singleton_output:
+        # A single result can accumulate in a scalar regardless of output rank.
         result = "res.real" if complex_to_real else "res"
         if scalar_out:
             return_obj = f"{out_dtype_str}({result})"
         else:
             return_obj = f"np.array({result}, dtype={out_dtype_str})"
+        if singleton_output:
+            # Drop the retained axes before ordering loops by stride. In
+            # particular, a strided row or column needs just the 1-D loop.
+            order = tuple(sorted(axes))
+            views["squeeze"] = _make_strided_view(order, frozenset(kept_axes))
+            views["expand"] = _make_strided_view((-1,) * n_kept, frozenset())
+            shape = tpl(f"x.shape[{i}]" for i in order)
+            strides = tpl(f"x.strides[{i}]" for i in order)
+            code.append(f"x = squeeze(x, {shape}, {strides})")
+            ndim = len(axes)
+            return_obj = f"expand({return_obj}, {(1,) * n_kept}, {(0,) * n_kept})"
 
         def _emit_flat_reduce(code):
             """Emit flat buffer iteration via _flat_view helper."""
@@ -537,6 +568,8 @@ def create_multiaxis_reducer(
             arr_indices = tpl(f"l{i}" for i in range(ndim))
             _emit_loop_nest(code, ndim, _scalar_inplace("res", f"x_t[{arr_indices}]"))
             code.append(f"return {return_obj}")
+        elif layout in ("C", "F"):
+            _emit_flat_reduce(code)
         else:
             # C or F contiguous: iterate flat buffer directly
             code.extend(
@@ -591,13 +624,28 @@ def create_multiaxis_reducer(
 
     else:
         # Partial reduction
+        if use_bool_view:
+            return_obj = "res.view(np.bool_)"
+        elif complex_to_real:
+            return_obj = f"res.real.astype({out_dtype_str})"
+        elif acc_dtype != out_dtype:
+            return_obj = f"res.astype({out_dtype_str})"
+        else:
+            return_obj = "res"
 
-        # C-contiguous fast path
+        # An F array and its result are C arrays with their axes reversed.
+        # Both transposes are views.
+        if layout == "F":
+            code.append("x = x.T")
+            kept_axes = [ndim - 1 - i for i in reversed(kept_axes)]
+            if n_kept > 1:
+                return_obj += ".T"
+        elif layout != "C":
+            code.extend(["if x.flags.c_contiguous:", CODE_TOKEN.INDENT])
+
         kept_shape_c = tpl(f"s[{i}]" for i in kept_axes)
         code.extend(
             [
-                "if x.flags.c_contiguous:",
-                CODE_TOKEN.INDENT,
                 "s = x.shape",
                 f"res = np.full({kept_shape_c}, identity, dtype={acc_dtype_str})",
             ]
@@ -608,6 +656,9 @@ def create_multiaxis_reducer(
             scalar_op, c_res_idx, "res", f"x[{c_arr_idx}]"
         )
         _emit_loop_nest(code, ndim, c_inplace_lines)
+        if layout in ("C", "F"):
+            code.append(f"return {return_obj}")
+            return compile_reducer()
         code.append(CODE_TOKEN.DEDENT)
 
         # Other layout path: Order strides, and transpose output at end
@@ -748,30 +799,9 @@ def create_multiaxis_reducer(
                 )
 
         code.append(CODE_TOKEN.DEDENT)  # close else branch
-
-        if use_bool_view:
-            return_obj = "res.view(np.bool_)"
-        elif complex_to_real:
-            return_obj = f"res.real.astype({out_dtype_str})"
-        elif acc_dtype != out_dtype:
-            return_obj = f"res.astype({out_dtype_str})"
-        else:
-            return_obj = "res"
         code.append(f"return {return_obj}")
 
-    src = build_source_code(code)
-    careduce_fn = compile_numba_function_src(
-        src,
-        careduce_fn_name,
-        globals()
-        | {
-            "np": np,
-            "identity": identity,
-            "_flat_view": _flat_view,
-            "_is_non_reversed_dense": _is_non_reversed_dense,
-        },
-    )
-    return careduce_fn
+    return compile_reducer()
 
 
 def create_axis_apply_fn(fn, axis, ndim, dtype):
@@ -904,7 +934,7 @@ def _build_reduce_impl_src(nout, post_specs, scalar_positions, n_outer):
     axes back out and casts to the true output dtype.  ``post_specs[i]`` is
     ``None`` for a passthrough output, else
     ``(kept_axes, out_dtype, cast_needed, scalar_out)``; ``scalar_out`` returns a
-    full reduction as a scalar register rather than a 0-d array.
+    single-element reduction as a native scalar.
 
     ``scalar_positions`` lists the outer input positions that are ``ScalarType``
     and so are handed to ``_vectorized`` as native scalar ``constant_inputs``
@@ -973,17 +1003,15 @@ def _build_reduce_impl_src(nout, post_specs, scalar_positions, n_outer):
                 expr = f"np.array({expr}[()], dtype=np.{np_dtype})"
             code.append(f"{sym} = {expr}")
         else:
-            # Partial reduction: squeeze the size-1 reduced axes back out with the
-            # same as_strided trick DimShuffle uses -- pure stride arithmetic,
-            # whereas reshape emits a runtime numba_attempt_nocopy_reshape call and
-            # only works on contiguous input.
+            # Dropping the size-1 reduced axes preserves the buffer layout.
+            # Use the same typed view as DimShuffle so consumers see it too.
             shape_expr = create_tuple_string(
                 tuple(f"{src}.shape[{k}]" for k in kept_axes)
             )
             strides_expr = create_tuple_string(
                 tuple(f"{src}.strides[{k}]" for k in kept_axes)
             )
-            expr = f"as_strided({src}, shape={shape_expr}, strides={strides_expr})"
+            expr = f"squeeze_{i}({src}, {shape_expr}, {strides_expr})"
             if cast_needed:
                 expr = f"{expr}.astype(np.{np_dtype})"
             code.append(f"{sym} = {expr}")
@@ -1080,6 +1108,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
     output_dtypes_list = []
     reduce_entries = []
     post_specs: list = []
+    squeeze_views = {}
     has_reductions = bool(reduced_idxs)
     for i, inner_out in enumerate(elemwise_node.outputs):
         spec = reduced_outputs[i]
@@ -1094,10 +1123,15 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
             bc[ax] = True
         output_bc_patterns_list.append(tuple(bc))
         output_dtypes_list.append(str(np.dtype(acc_dtype)))
-        kept_axes = tuple(d for d in range(len(bc)) if d not in axes)
+        # A scalarized partial reduction also drops retained singleton axes.
+        scalar_output = isinstance(node.outputs[i].type, ScalarType)
+        kept_axes = (
+            () if scalar_output else tuple(d for d in range(len(bc)) if d not in axes)
+        )
+        if kept_axes:
+            squeeze_views[f"squeeze_{i}"] = _make_strided_view(kept_axes, frozenset())
         out_dtype = node.outputs[i].type.dtype
         cast_needed = np.dtype(acc_dtype) != np.dtype(out_dtype)
-        scalar_output = isinstance(node.outputs[i].type, ScalarType)
         reduce_entries.append(
             (
                 i,
@@ -1183,6 +1217,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
             "fused_elemwise_impl",
             {
                 **globals(),
+                **squeeze_views,
                 "core_op_fn": core_op_fn,
                 "input_bc_patterns_enc": input_bc_patterns_enc,
                 "output_bc_patterns_enc": output_bc_patterns_enc,
@@ -1200,7 +1235,7 @@ def numba_funcify_FusedElemwise(op, node, **kwargs):
         def ov_fused_elemwise_fn(*outer_inputs):
             return impl_fn
 
-    cache_version = 14
+    cache_version = 15
     if scalar_cache_key is None:
         key = None
     else:
@@ -1248,7 +1283,9 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
     out_dtype = np.dtype(node.outputs[0].type.dtype)
 
     ndim = node.inputs[0].ndim
-    careduce_py_fn = create_multiaxis_reducer(
+    singleton_output = 0 < len(axes) < ndim and all(node.outputs[0].type.broadcastable)
+    make_reducer = partial(
+        create_multiaxis_reducer,
         op.scalar_op,
         identity=op.scalar_op.identity,
         axes=axes,
@@ -1257,16 +1294,30 @@ def numba_funcify_CAReduce(op, node, scalar_out=False, **kwargs):
         acc_dtype=acc_dtype,
         out_dtype=out_dtype,
         scalar_out=scalar_out,
+        singleton_output=singleton_output,
     )
-    careduce_fn = numba_basic.numba_njit(careduce_py_fn, boundscheck=False)
+    if len(axes) == ndim:
+        careduce_fn = numba_basic.numba_njit(make_reducer(), boundscheck=False)
+    else:
 
-    cache_version = 9
+        def careduce_fn(x):
+            return make_reducer()(x)
+
+        # A runtime branch would unify the contiguous result with the
+        # dynamically transposed fallback, giving consumers layout "A".
+        @overload(careduce_fn, jit_options=_jit_options())
+        def ov_careduce(x):
+            return make_reducer(layout=x.layout)
+
+    cache_version = 12
     careduce_key = sha256(
         str(
             (
                 type(op),
                 type(op.scalar_op),
                 axes,
+                ndim,
+                singleton_output,
                 input_dtype,
                 out_dtype,
                 acc_dtype,

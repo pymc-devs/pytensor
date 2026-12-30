@@ -244,7 +244,7 @@ class FusedElemwise(FinalizedOpFromGraph):
         ]
         outputs = self.fgraph.bind(tensor_inputs)
         outputs = [
-            scalar_from_tensor(out) if i in scalar_outputs else out
+            scalar_from_tensor(out.squeeze()) if i in scalar_outputs else out
             for i, out in enumerate(outputs)
         ]
         inner = FunctionGraph(inputs, outputs, clone=False)

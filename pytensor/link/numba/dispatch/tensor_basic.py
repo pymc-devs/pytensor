@@ -1,5 +1,5 @@
 from hashlib import sha256
-from textwrap import dedent, indent
+from textwrap import indent
 
 import numpy as np
 
@@ -359,30 +359,55 @@ def numba_funcify_ScalarizedJoin(op, node, **kwargs):
     return numba_basic.numba_njit(scalar_join), key
 
 
+class _SplitSizeError(ValueError):
+    """Format the mismatch in Python so Numba needn't compile integer formatting."""
+
+    def __str__(self):
+        if len(self.args) == 2:
+            total, expected = self.args
+            return f"Split sizes sum to {total}; expected {expected}"
+        # raise_with_op reconstructs the exception with an annotated message.
+        return super().__str__()
+
+
 @register_funcify_default_op_cache_key(Split)
-def numba_funcify_Split(op, **kwargs):
-    outputs = create_tuple_string([f"outputs[{i}]" for i in range(op.len_splits)])
-    split_src = dedent(
-        f"""
-        def split(x, sizes):
-            if len(sizes) != n_splits:
-                raise ValueError("Length of splits is not equal to n_splits")
-            if (sizes < 0).any():
-                raise ValueError("Split sizes cannot be negative")
-            split_indices = np.cumsum(sizes)
-            if split_indices[-1] != x.shape[axis]:
-                raise ValueError(
-                    f"Split sizes sum to {{split_indices[-1]}}; expected {{x.shape[axis]}}"
-                )
-            outputs = np.split(x, split_indices[:-1], axis=axis)
-            return {outputs}
-        """
-    )
+def numba_funcify_Split(op, node, **kwargs):
+    # Slice the leading axis to preserve C layout. On the last axis, work
+    # through transposed views so Numba also recognizes F-contiguous splits.
+    if op.axis == 0:
+        view = "x[{start}:{stop}]"
+    elif op.axis == node.inputs[0].ndim - 1:
+        view = "x.T[{start}:{stop}].T"
+    else:
+        view = "x[" + ":, " * op.axis + "{start}:{stop}]"
+
+    # The number of outputs is fixed. Keep the boundaries in scalar locals
+    # instead of allocating cumulative sums and a list of views in np.split.
+    offsets = ["offset0 = 0"]
+    outputs = []
+    for i in range(op.len_splits):
+        start, stop = f"offset{i}", f"offset{i + 1}"
+        offsets.append(f"{stop} = {start} + np.intp(sizes[{i}])")
+        outputs.append(view.format(start=start, stop=stop))
+
+    offsets_src = indent("\n".join(offsets), " " * 4)
+    split_src = f"""
+def split(x, sizes):
+    if len(sizes) != {op.len_splits}:
+        raise ValueError("Length of splits is not equal to n_splits")
+    for size in sizes:
+        if size < 0:
+            raise ValueError("Split sizes cannot be negative")
+{offsets_src}
+    if offset{op.len_splits} != x.shape[{op.axis}]:
+        raise _SplitSizeError(offset{op.len_splits}, x.shape[{op.axis}])
+    return {", ".join(outputs)}
+    """
     split_fn = compile_numba_function_src(
-        split_src, "split", {"np": np, "axis": op.axis, "n_splits": op.len_splits}
+        split_src, "split", {"np": np, "_SplitSizeError": _SplitSizeError}
     )
 
-    cache_version = 3
+    cache_version = 4
     return numba_basic.numba_njit(split_fn), cache_version
 
 
