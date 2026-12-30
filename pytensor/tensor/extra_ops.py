@@ -355,8 +355,7 @@ class CumOp(COp):
             one = as_tensor_variable(1).astype(x.dtype)
             safe_x = switch(is_zero, one, x)
             safe_grad = (
-                cumsum((fx * gi)[reverse_slicing], self.axis)[reverse_slicing]
-                / safe_x
+                cumsum((fx * gi)[reverse_slicing], self.axis)[reverse_slicing] / safe_x
             )
             prefix = cumprod(safe_x, axis=self.axis)
             tail = switch(first_zero, one, switch(pt_eq(zero_count, 0), one, x))
