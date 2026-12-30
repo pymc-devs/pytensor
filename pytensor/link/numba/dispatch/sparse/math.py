@@ -881,10 +881,20 @@ def numba_funcify_AddSparseSparse(op, node, **kwargs):
             z_indptr[major + 1] = nnz
         return constructor((z_data[:nnz], z_indices[:nnz], z_indptr), shape=x.shape)
 
-    cache_version = 1
-    cache_key = sha256(
-        str((AddSparseSparse, x_format, y_format, out_dtype, cache_version)).encode()
-    ).hexdigest()
+    x_canonical = x.static_has_canonical_format
+    # Converting y to x's format can reorder its indices.
+    y_canonical = y.static_has_canonical_format if x_format == y_format else None
+    cache_version = 2
+    key = (
+        type(op),
+        x_format,
+        y_format,
+        out_dtype,
+        x_canonical,
+        y_canonical,
+        cache_version,
+    )
+    cache_key = sha256(str(key).encode()).hexdigest()
 
     @numba_basic.numba_njit
     def add_sparse_sparse(x, y):
@@ -897,7 +907,9 @@ def numba_funcify_AddSparseSparse(op, node, **kwargs):
             else:
                 y = y.tocsc()
 
-        if x.has_canonical_format and y.has_canonical_format:
+        x_has_canonical = x.has_canonical_format if x_canonical is None else x_canonical
+        y_has_canonical = y.has_canonical_format if y_canonical is None else y_canonical
+        if x_has_canonical and y_has_canonical:
             return add_sparse_sparse_canonical(x, y)
 
         return add_sparse_sparse_general(x, y)
@@ -1069,12 +1081,20 @@ def numba_funcify_MultiplySparseSparse(op, node, **kwargs):
 
         return constructor((z_data[:nnz], z_indices[:nnz], z_indptr), shape=x.shape)
 
-    cache_version = 1
-    cache_key = sha256(
-        str(
-            (MultiplySparseSparse, x_format, y_format, out_dtype, cache_version)
-        ).encode()
-    ).hexdigest()
+    x_canonical = x.static_has_canonical_format
+    # Converting y to x's format can reorder its indices.
+    y_canonical = y.static_has_canonical_format if x_format == y_format else None
+    cache_version = 2
+    key = (
+        type(op),
+        x_format,
+        y_format,
+        out_dtype,
+        x_canonical,
+        y_canonical,
+        cache_version,
+    )
+    cache_key = sha256(str(key).encode()).hexdigest()
 
     @numba_basic.numba_njit
     def multiply_sparse_sparse(x, y):
@@ -1087,7 +1107,9 @@ def numba_funcify_MultiplySparseSparse(op, node, **kwargs):
             else:
                 y = y.tocsc()
 
-        if x.has_canonical_format and y.has_canonical_format:
+        x_has_canonical = x.has_canonical_format if x_canonical is None else x_canonical
+        y_has_canonical = y.has_canonical_format if y_canonical is None else y_canonical
+        if x_has_canonical and y_has_canonical:
             return multiply_sparse_sparse_canonical(x, y)
 
         return multiply_sparse_sparse_general(x, y)
@@ -1172,9 +1194,10 @@ def numba_funcify_StructuredAddSparseDenseVector(op, node, **kwargs):
     complex_dtype = np.issubdtype(np.dtype(out_dtype), np.complexfloating)
     out_format = z.type.format
 
-    cache_version = 1
+    x_canonical = node.inputs[0].static_has_canonical_format
+    cache_version = 2
     cache_key = sha256(
-        str((type(op), out_format, out_dtype, cache_version)).encode()
+        str((type(op), out_format, out_dtype, x_canonical, cache_version)).encode()
     ).hexdigest()
 
     if out_format == "csr":
@@ -1193,9 +1216,10 @@ def numba_funcify_StructuredAddSparseDenseVector(op, node, **kwargs):
     def finite_kernel(x, y):
         assert x.shape[1] == y.shape[0]
 
-        # Can't reasign like in `x = sum_duplicates(x)` because Numba cannot infer a common
+        is_canonical = x.has_canonical_format if x_canonical is None else x_canonical
+        # Can't reassign like in `x = sum_duplicates(x)` because Numba cannot infer a common
         # type when the original indices are readonly.
-        if x.has_canonical_format:
+        if is_canonical:
             x_data = x.data
             x_indices = x.indices.view(np.uint32)
             x_indptr = x.indptr.view(np.uint32)
@@ -1255,9 +1279,10 @@ def numba_funcify_StructuredAddSparseDenseVector(op, node, **kwargs):
     def nonfinite_kernel(x, y, nonfinite_columns):
         assert x.shape[1] == y.shape[0]
 
-        # Can't reasign like in `x = sum_duplicates(x)` because Numba cannot infer a common
+        is_canonical = x.has_canonical_format if x_canonical is None else x_canonical
+        # Can't reassign like in `x = sum_duplicates(x)` because Numba cannot infer a common
         # type when the original indices are readonly.
-        if x.has_canonical_format:
+        if is_canonical:
             x_data = x.data
             x_indices = x.indices.view(np.uint32)
             x_indptr = x.indptr.view(np.uint32)
