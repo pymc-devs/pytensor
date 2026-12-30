@@ -26,6 +26,7 @@ extensions = [
     "myst_nb",
     "generate_gallery",
     "sphinx_sitemap",
+    "sphinxext.rediraffe",
 ]
 
 # Don't auto-generate summary for class members.
@@ -356,9 +357,7 @@ nb_execution_mode = "off"
 nbsphinx_execute = "never"
 nbsphinx_allow_errors = True
 
-rediraffe_redirects = {
-    "index.md": "gallery.md",
-}
+rediraffe_redirects = {}
 
 # -- Bibtex config  -------------------------------------------------
 bibtex_bibfiles = ["references.bib"]
