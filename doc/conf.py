@@ -361,6 +361,11 @@ rediraffe_redirects = {
     "library/scalar/index.rst": "library/index.rst",
     "library/sparse/sandbox.rst": "library/sparse/index.rst",
     "library/tensor/io.rst": "library/tensor/index.rst",
+    "links.rst": "introduction.rst",
+    "extending/other_ops.rst": "extending/creating_an_op.rst",
+    "tutorial/symbolic_graphs.rst": "extending/graphstructures.rst",
+    "core_development_guide.rst": "dev_start_guide.rst",
+    "faq.rst": "troubleshooting.rst",
 }
 
 # -- Bibtex config  -------------------------------------------------

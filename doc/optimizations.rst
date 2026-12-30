@@ -267,3 +267,23 @@ Optimization                                              o4             o3  o2 
         Use this optimization if you are sure everything is valid in your graph.
 
     See :ref:`unsafe_rewrites`
+
+
+.. _unsafe_rewrites:
+
+Unsafe Rewrites
+===============
+
+
+Some PyTensor rewrites make the assumption that the user inputs are
+valid. What this means is that if the user provides invalid values (like
+incompatible shapes or indexing values that are out of bounds) and
+the rewrites are applied, the user error will get lost. Most of the
+time, the assumption is that the user inputs are valid. So it is good
+to have the rewrite applied, but losing the error is bad.
+The newest rewrite in PyTensor with such an assumption will add an
+assertion in the graph to keep the user error message. Computing
+these assertions could take some time. If you are sure everything is valid
+in your graph and want the fastest possible PyTensor, you can enable a
+rewrite that will remove the assertions with:
+``optimizer_including=local_remove_all_assert``

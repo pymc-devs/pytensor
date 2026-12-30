@@ -229,6 +229,39 @@ For a detailed list of the specific rewrites applied for each of these
 optimizers, see :ref:`optimizations`. Also, see :ref:`unsafe_rewrites` and
 :ref:`faster-pytensor-function-compilation` for other trade-off.
 
+.. _faster-pytensor-function-compilation:
+
+Faster PyTensor Function Compilation
+------------------------------------
+
+PyTensor function compilation can be time consuming. It can be sped up by setting
+the flag ``mode=FAST_COMPILE`` which instructs PyTensor to skip most
+rewrites and disables the generation of any c/cuda code. This is useful
+for quickly testing a simple idea.
+
+If C code is necessary, the flag
+``optimizer=fast_compile`` can be used instead. It instructs PyTensor to
+skip time consuming rewrites but still generate C code.
+
+Similarly using the flag ``optimizer_excluding=inplace`` will speed up
+compilation by preventing rewrites that replace operations with a
+version that reuses memory where it will not negatively impact the
+integrity of the operation. Such rewrites can be time
+consuming. However using this flag will result in greater memory usage
+because space must be allocated for the results which would be
+unnecessary otherwise. In short, using this flag will speed up
+compilation but it will also use more memory because
+``optimizer_excluding=inplace`` excludes inplace rewrites
+resulting in a trade off between speed of compilation and memory
+usage.
+
+Alternatively, if the graph is big, using the flag ``cycle_detection=fast``
+will speedup the computations by removing some of the inplace
+rewrites. This would allow pytensor to skip a time consuming cycle
+detection algorithm. If the graph is big enough,we suggest that you use
+this flag instead of ``optimizer_excluding=inplace``. It will result in a
+computation time that is in between fast compile and fast run.
+
 
 .. _using_debugmode:
 
