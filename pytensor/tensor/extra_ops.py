@@ -340,8 +340,34 @@ class CumOp(COp):
         if self.mode == "add":
             return [cumsum(gi[reverse_slicing], self.axis)[reverse_slicing]]
         elif self.mode == "mul":
-            fx = cumprod(x, axis=self.axis)
-            return [cumsum((fx * gi)[reverse_slicing], self.axis)[reverse_slicing] / x]
+            (fx,) = outputs
+            # ``cumprod(x)`` is zero from the first zero onward, so the usual
+            # identity reverse_cumsum(cumprod(x) * gi) / x divides 0 / 0 at
+            # that zero. Everywhere else it is still right: entries after the
+            # first zero have a zero in their prefix and must get a zero
+            # gradient. At the first zero the gradient is (product of the
+            # entries before it) * sum_k gi_k * prod(x between the first zero
+            # and k); a later zero makes the remaining products zero, as it
+            # should.
+            is_zero = pt_eq(x, 0)
+            zero_count = cumsum(is_zero.astype("int64"), axis=self.axis)
+            first_zero = is_zero & pt_eq(zero_count, 1)
+            one = as_tensor_variable(1).astype(x.dtype)
+            safe_x = switch(is_zero, one, x)
+            safe_grad = (
+                cumsum((fx * gi)[reverse_slicing], self.axis)[reverse_slicing]
+                / safe_x
+            )
+            prefix = cumprod(safe_x, axis=self.axis)
+            tail = switch(first_zero, one, switch(pt_eq(zero_count, 0), one, x))
+            tail_cumprod = cumprod(tail, axis=self.axis)
+            first_zero_grad = (
+                prefix
+                * cumsum((tail_cumprod * gi)[reverse_slicing], self.axis)[
+                    reverse_slicing
+                ]
+            )
+            return [switch(first_zero, first_zero_grad, safe_grad)]
         else:
             raise NotImplementedError(
                 f'{type(self).__name__}: unknown gradient for mode "{self.mode}"'

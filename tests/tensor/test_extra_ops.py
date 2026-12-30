@@ -262,6 +262,20 @@ class TestCumOp(utt.InferShapeTester):
             utt.verify_grad(self.op_class(axis=axis, mode="add"), [a], eps=4e-4)
             utt.verify_grad(self.op_class(axis=axis, mode="mul"), [a], eps=4e-4)
 
+    def test_grad_with_zeros(self):
+        # The gradient must be finite and exact at zero entries (issue #2822).
+        x = vector("x")
+        f = pytensor.function([x], pytensor.grad(cumprod(x).sum(), x))
+        cases = [
+            ([2.0, 0.0, 3.0], [1.0, 8.0, 0.0]),
+            ([0.0, 2.0, 3.0], [9.0, 0.0, 0.0]),
+            ([2.0, 0.0, 3.0, 0.0, 4.0], [1.0, 8.0, 0.0, 0.0, 0.0]),
+            ([2.0, 3.0, 4.0], [16.0, 10.0, 6.0]),
+        ]
+        for values, expected in cases:
+            result = f(np.array(values, dtype=config.floatX))
+            np.testing.assert_allclose(result, expected)
+
 
 class TestBinCount(utt.InferShapeTester):
     @pytest.mark.parametrize(
