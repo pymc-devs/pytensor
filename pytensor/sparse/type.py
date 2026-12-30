@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+from copy import copy
 from typing import Literal
 
 import numpy as np
@@ -110,16 +111,13 @@ class SparseTensorType(TensorType, HasDataType):
             isinstance(value, self.format_cls[self.format])
             and value.dtype == self.dtype
         ):
-            return value
-
-        if strict:
+            sp = value
+        elif strict:
             raise TypeError(
                 f"{value} is not sparse, or not the right dtype (is {value.dtype}, "
                 f"expected {self.dtype})"
             )
-
-        # The input format could be converted here
-        if allow_downcast:
+        elif allow_downcast:
             sp = self.format_cls[self.format](value, dtype=self.dtype)
         else:
             data = self.format_cls[self.format](value)
@@ -130,6 +128,17 @@ class SparseTensorType(TensorType, HasDataType):
 
         assert sp.format == self.format
 
+        # For valid sparse matrices, the dimensions bound indices and the
+        # number of stored entries bounds indptr.
+        if max(*sp.shape, len(sp.indices)) > np.iinfo(np.int32).max:
+            raise OverflowError("Sparse dimensions and nnz must fit in int32")
+        if sp.indices.dtype == np.int32 and sp.indptr.dtype == np.int32:
+            return sp
+
+        # A shallow copy shares the data and preserves the caller's index arrays.
+        sp = copy(sp)
+        sp.indices = sp.indices.astype("int32", copy=False)
+        sp.indptr = sp.indptr.astype("int32", copy=False)
         return sp
 
     @classmethod

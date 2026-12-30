@@ -479,6 +479,12 @@ class TestConversion:
         with pytest.raises(NotScalarConstantError):
             pt.get_underlying_scalar_constant_value(s, only_process_constants=True)
 
+    @pytest.mark.parametrize("format", ["csr", "csc"])
+    def test_sparse_from_dense_static_shape_overflow(self, format):
+        shape = (0, 2**32 + 3) if format == "csr" else (2**32 + 3, 0)
+        with pytest.raises(OverflowError, match="int32"):
+            SparseFromDense(format)(pt.dmatrix(shape=shape))
+
     def test_dense_from_sparse(self):
         # call dense_from_sparse
         for t in _mtypes:
@@ -588,6 +594,56 @@ class TestCsmProperties:
 
 
 class TestCsm:
+    def test_csm_constant_indices(self):
+        indices = pt.constant([0, 1], dtype="int64")
+        indptr = pt.constant([0, 1, 2], dtype="int64")
+        x = CSR(pt.dvector(), indices, indptr, (2, 2))
+        for v in x.owner.inputs[1:]:
+            assert isinstance(v, pt.TensorConstant)
+            assert v.dtype == "int32"
+
+        with pytest.raises(OverflowError, match="indices"):
+            CSR(pt.dvector(), pt.constant([0, 2**32 + 1]), indptr, (2, 2))
+
+    @pytest.mark.parametrize("format", ["csr", "csc"])
+    @pytest.mark.parametrize("dtype", ["int64", "uint64"])
+    def test_csm_index_width(self, format, dtype):
+        data = pt.dvector()
+        indices, indptr, shape = (pt.vector(dtype=dtype) for _ in range(3))
+        x = CSM(format)(data, indices, indptr, shape)
+        utt.assert_equal_computations(
+            x.owner.inputs[1:], [v.astype("int32") for v in (indices, indptr, shape)]
+        )
+
+        # CSMProperties(CSM(...)) may be rewritten to the constructor inputs.
+        f = pytensor.function(
+            [data, indices, indptr, shape],
+            [
+                sparse.dot(x, pt.constant([5.0, 7.0], dtype="float64")),
+                *csm_properties(x)[1:],
+            ],
+        )
+        args = [np.array(v, dtype=dtype) for v in ([0, 1], [0, 1, 2], [2, 2])]
+        values = np.array([2.0, 3.0])
+        result, *properties = f(values, *args)
+        np.testing.assert_array_equal(result, [10, 21])
+        for prop, original in zip(properties, args, strict=True):
+            np.testing.assert_array_equal(prop, original.astype("int32"), strict=True)
+
+        for i, name in enumerate(("indices", "indptr", "shape")):
+            bad = [v.copy() for v in args]
+            # Adding 2**32 preserves the low 32 bits of the original value.
+            bad[i][-1] += 2**32
+            with pytest.raises(OverflowError, match=f"{name}.*int32"):
+                CSM(format)(values, *bad)
+
+    @pytest.mark.parametrize("i, name", [(0, "indices"), (1, "indptr"), (2, "shape")])
+    def test_csm_invalid_vector(self, i, name):
+        args = [pt.ivector(), pt.ivector(), pt.ivector()]
+        args[i] = pt.dvector()
+        with pytest.raises(TypeError, match=f"{name} must be a vector of integers"):
+            CSR(pt.dvector(), *args)
+
     def test_csm_grad(self):
         sp_types = {"csc": scipy_sparse.csc_matrix, "csr": scipy_sparse.csr_matrix}
 
