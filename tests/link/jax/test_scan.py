@@ -415,6 +415,21 @@ def test_blockwise_scan():
     compare_jax_and_py([x, v, a_batched], [ys_batched], test_input_vals, jax_mode="JAX")
 
 
+def test_blockwise_scan_multiple_outputs():
+    x = pt.vector("x")
+    outs = scan(
+        lambda a, b: (a + 1, b + 2),
+        outputs_info=[x, x],
+        n_steps=2,
+        return_updates=False,
+    )
+    x_batched = pt.matrix("x_batched")
+    outs_batched = vectorize_graph(outs, {x: x_batched})
+
+    test_input_vals = [np.arange(6, dtype=config.floatX).reshape(2, 3)]
+    compare_jax_and_py([x_batched], outs_batched, test_input_vals, jax_mode="JAX")
+
+
 def test_higher_order_derivatives():
     ScanCompatibilityTests.check_higher_order_derivative(mode="JAX")
 

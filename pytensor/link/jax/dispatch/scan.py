@@ -234,11 +234,11 @@ def jax_funcify_Scan(op: Scan, node, **kwargs):
 
             return partial_traces
 
-        scan_outs_final = [
+        scan_outs_final = (
             *final_mit_mot,
             *get_partial_traces(traces),
             *final_untraced_sit_sot,
-        ]
+        )
 
         if len(scan_outs_final) == 1:
             scan_outs_final = scan_outs_final[0]
