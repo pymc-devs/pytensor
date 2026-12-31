@@ -52,13 +52,13 @@ def test_blockwise_eye_assumptions():
     n = pt.constant([3, 3])
     m = pt.constant([3, 3])
     for k, expected in (
-        ([2], FactState.UNKNOWN),
-        ([0, 2], FactState.UNKNOWN),
-        ([0], FactState.TRUE),
+        ([2], ORTHOGONAL.unknown),
+        ([0, 2], ORTHOGONAL.unknown),
+        ([0], ORTHOGONAL.true_value),
     ):
         result = eye(n, m, pt.constant(k))
         _, af = make_fgraph(result)
-        assert af.get(result, ORTHOGONAL) is expected
+        assert af.get(result, ORTHOGONAL) == expected
 
 
 def test_blockwise_subtensor_indexes_matrix_axes():
