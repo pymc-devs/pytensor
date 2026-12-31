@@ -12,5 +12,4 @@ User Guide
    optimizations
    troubleshooting
    glossary
-   links
    acknowledgement

@@ -730,10 +730,3 @@ process:
     (gdb)r pytest pytensor/
 
 `Quick guide to GDB <https://www.cs.cmu.edu/~gilpin/tutorial/>`_.
-
-Final Note
-==========
-
-This tutorial focuses on providing C implementations to `COp`s that manipulate
-PyTensor tensors. For more information about other PyTensor types, you can refer
-to the section :ref:`Alternate PyTensor Types <alternate_pytensor_types>`.

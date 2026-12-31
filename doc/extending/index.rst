@@ -45,7 +45,6 @@ with PyTensor itself.
     ctype
     inplace
     scan
-    other_ops
     using_params
     unittest
     extending_faq

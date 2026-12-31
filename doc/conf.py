@@ -26,6 +26,7 @@ extensions = [
     "myst_nb",
     "generate_gallery",
     "sphinx_sitemap",
+    "sphinxext.rediraffe",
 ]
 
 # Don't auto-generate summary for class members.
@@ -361,7 +362,14 @@ nbsphinx_execute = "never"
 nbsphinx_allow_errors = True
 
 rediraffe_redirects = {
-    "index.md": "gallery.md",
+    "library/scalar/index.rst": "library/index.rst",
+    "library/sparse/sandbox.rst": "library/sparse/index.rst",
+    "library/tensor/io.rst": "library/tensor/index.rst",
+    "links.rst": "introduction.rst",
+    "extending/other_ops.rst": "extending/creating_an_op.rst",
+    "tutorial/symbolic_graphs.rst": "extending/graphstructures.rst",
+    "core_development_guide.rst": "dev_start_guide.rst",
+    "faq.rst": "troubleshooting.rst",
 }
 
 # -- Bibtex config  -------------------------------------------------

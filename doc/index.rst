@@ -54,7 +54,6 @@ Roughly in order of what you'll want to check out:
 * :ref:`tutorial` -- Learn the basics.
 * :ref:`troubleshooting` -- Tips and tricks for common debugging.
 * :ref:`libdoc` -- PyTensor's functionality, module by module.
-* :ref:`faq` -- A set of commonly asked questions.
 * :ref:`optimizations` -- Guide to PyTensor's graph optimizations.
 * :ref:`extending` -- Learn to add a Type, Op, or graph optimization.
 * :ref:`dev_start_guide` -- How to contribute code to PyTensor.

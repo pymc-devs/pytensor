@@ -879,13 +879,6 @@ You can try it as follows:
 Final Note
 ----------
 
-The section :ref:`Other Ops <other_ops>` includes more instructions for the following specific cases:
-
- - :ref:`scalar_ops`
- - :ref:`sparse_ops`
- - :ref:`openmp_ops`
-
-
 For defining C-based :class:`COp` see :ref:`creating_a_c_op`.
 For defining implementations for other backends see :ref:`creating_a_numba_jax_op`.
 
