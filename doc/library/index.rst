@@ -58,6 +58,8 @@ Control flow
 See :ref:`looping_migration` to update code that uses the
 :ref:`legacy scan interface <lib_scan>`.
 
+.. autofunction:: pytensor.ifelse
+
 Convert to Variable
 ====================
 
