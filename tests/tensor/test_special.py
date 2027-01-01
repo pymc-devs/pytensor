@@ -10,6 +10,8 @@ from scipy.special import softmax as scipy_softmax
 from scipy.special import xlog1py as scipy_xlog1py
 from scipy.special import xlogy as scipy_xlogy
 
+import pytensor
+import pytensor.tensor as pt
 from pytensor import grad
 from pytensor.compile.maker import function
 from pytensor.configdefaults import config
@@ -523,3 +525,46 @@ def test_xlog1py_no_distribute_at_boundary():
     f = function([a, y], xlog1py(a / 2 - 1, y))
     out = f(np.int64(3), np.array([-1.0, 0.0, 1.0]))
     np.testing.assert_array_equal(out, np.array([-np.inf, 0.0, 0.5 * np.log(2.0)]))
+
+
+@pytest.mark.parametrize(
+    "op, ref_fn",
+    [
+        (xlogy, lambda x, y: x * pt.log(y)),
+        (xlog1py, lambda x, y: x * pt.log1p(y)),
+    ],
+)
+def test_xlogy_xlog1py_grad_broadcast(op, ref_fn):
+    x = pt.dvector("x")
+    a, b = pt.dscalars("a", "b")
+    y = pt.stack([a, b])[None, :]  # (1, 2)
+
+    out = op(x[:, None], y).sum()
+    ref_out = ref_fn(x[:, None], y).sum()
+
+    grads = pt.grad(out, [x, a, b])
+    ref_grads = pt.grad(ref_out, [x, a, b])
+
+    fn = pytensor.function([x, a, b], grads)
+    ref_fn_compiled = pytensor.function([x, a, b], ref_grads)
+
+    x_val = np.array([1.0, 2.0, 3.0])
+    a_val, b_val = 2.0, 3.0
+    for got, expected in zip(
+        fn(x_val, a_val, b_val), ref_fn_compiled(x_val, a_val, b_val)
+    ):
+        np.testing.assert_allclose(got, expected)
+
+    # Also check scalar-vs-matrix broadcasting (leading axes added)
+    s = pt.dscalar("s")
+    m = pt.dmatrix("m")
+    s_val = 2.5
+    m_val = np.array([[1.5, 2.5], [3.5, 4.5]])
+    for g_op, g_ref in [
+        (pt.grad(op(s, m).sum(), [s, m]), pt.grad(ref_fn(s, m).sum(), [s, m])),
+        (pt.grad(op(m, s).sum(), [m, s]), pt.grad(ref_fn(m, s).sum(), [m, s])),
+    ]:
+        f_op = pytensor.function([s, m], g_op)
+        f_ref = pytensor.function([s, m], g_ref)
+        for got, expected in zip(f_op(s_val, m_val), f_ref(s_val, m_val)):
+            np.testing.assert_allclose(got, expected)

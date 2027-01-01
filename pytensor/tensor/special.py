@@ -248,6 +248,22 @@ def betaln(a, b):
     return gammaln(a) + gammaln(b) - gammaln(a + b)
 
 
+def _reduce_broadcast_grad(grad, inp):
+    ndim_diff = grad.ndim - inp.ndim
+    if ndim_diff > 0:
+        grad = grad.sum(axis=tuple(range(ndim_diff)))
+    broadcast_axes = tuple(
+        i
+        for i, (inp_bcast, grad_bcast) in enumerate(
+            zip(inp.type.broadcastable, grad.type.broadcastable)
+        )
+        if inp_bcast and not grad_bcast
+    )
+    if broadcast_axes:
+        grad = grad.sum(axis=broadcast_axes, keepdims=True)
+    return grad
+
+
 class XLogY(FusibleSymbolicOp):
     """Compute x * log(y), returning 0 when x = 0.
 
@@ -269,7 +285,10 @@ class XLogY(FusibleSymbolicOp):
     def pullback(self, inputs, outputs, output_grads):
         x, y = inputs
         (gz,) = output_grads
-        return [gz * log(y), gz * x / y]
+        return [
+            _reduce_broadcast_grad(gz * log(y), x),
+            _reduce_broadcast_grad(gz * x / y, y),
+        ]
 
 
 _xlogy = XLogY()
@@ -306,7 +325,10 @@ class XLog1PY(FusibleSymbolicOp):
     def pullback(self, inputs, outputs, output_grads):
         x, y = inputs
         (gz,) = output_grads
-        return [gz * log1p(y), gz * x / (1 + y)]
+        return [
+            _reduce_broadcast_grad(gz * log1p(y), x),
+            _reduce_broadcast_grad(gz * x / (1 + y), y),
+        ]
 
 
 _xlog1py = XLog1PY()
